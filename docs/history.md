@@ -26,7 +26,8 @@ Where to look for the other halves of the record:
 
 ## Contents
 
-- [The first live post-open read — five defects, 2026-11-16](#the-first-live-post-open-read-five-defects-2026-11-16) *(newest, placed first)*
+- [The NVDA stop that moved down — the plan engine, 2026-12-15](#the-nvda-stop-that-moved-down-the-plan-engine-2026-12-15) *(newest, placed first)*
+- [The first live post-open read — five defects, 2026-11-16](#the-first-live-post-open-read-five-defects-2026-11-16)
 - [Rule 1 — fan-out, `capCost`, and the `_instr` contamination rule](#rule-1-fan-out-capcost-and-the-_instr-contamination-rule)
 - [Rule 2 — the `1-5` day-of-week failure](#rule-2-the-1-5-day-of-week-failure)
 - [Rule 2 — why the UTC range widened 13-22 → 12-22 on 2026-09-01](#rule-2-why-the-utc-range-widened-13-22-→-12-22-on-2026-09-01)
@@ -56,6 +57,63 @@ Where to look for the other halves of the record:
 - [Data: real vs. stubbed, and the POP caption](#data-real-vs-stubbed-and-the-pop-caption)
 - [`return ''` in a render helper — the full audit](#return-''-in-a-render-helper-the-full-audit)
 - [Appendix — the pre-compaction wording of the rules that stayed](#appendix-the-pre-compaction-wording-of-the-rules-that-stayed)
+
+---
+
+## The NVDA stop that moved down — the plan engine, 2026-12-15
+
+**The incident.** `analysis:NVDA` read *"BUY … stop below 124"* on 2026-12-14 and *"BUY …
+stop below 118"* on 2026-12-15. Re-read from Yahoo daily bars on 2026-12-15 (saved as
+`fixtures/plan-NVDA-2026-12-15.chart.json`):
+
+| session | low | close | note |
+|---|---|---|---|
+| 2026-11-20 | 124.50 | 125.53 | the 20-session low through the Dec 11 pass |
+| 2026-12-11 | 123.88 | 127.53 | the 20-session low **at the Dec 14 pass** — not the Nov 20 low, as first reported |
+| 2026-12-14 | **123.54** | **123.62** | traded and closed below 124; the 20-session low at the Dec 15 pass |
+
+The Dec 14 stop was traded through and closed through; the Dec 15 pass reissued BUY with
+118, a figure that appeared nowhere in its prompt. **Four causes**: no prior call in the
+prompt; the stop anchored to `computeSR`'s 20-session low, which in a downtrend moves
+down by construction (123.88 → 123.54 in one session); the stop as model free text; and
+nothing comparing price with the prior stop.
+
+**The design** (ARCHITECTURE.md *"The plan record"*): plan state in code, rating by the
+model, never merged. `plan:{TICKER}` because `analysis:`'s 2d TTL loses a Friday record
+by Monday. Stop = refClose ∓ 2 × Wilder ATR14; a once-per-day ratchet that never loosens;
+the breach evaluated **before** the model call so the prompt can state it; three honest
+outcomes after a stop-out (re-entry naming what changed / HOLD naming the level / the
+evidence turned); and three flags stored beside — never overriding — the rating.
+
+**What the engine would have done.** At the Dec 14 pass it issues `refClose 127.53
+(2026-12-11) − 2 × ATR14 10.09` = **107.34**, which the Dec 14 low did **not** reach. That
+is not a claim that the ATR stop is better: a 2 × ATR stop on a name with a 10-point ATR
+is wide, and whether that width is right is a calibration question nothing here measures.
+The defect fixed is that the stop now has a stated basis, persists, cannot loosen, and a
+hit is reported.
+
+**Found while building it — three things that were true before this change:**
+
+1. **1Y momentum never rendered in the nightly prompt.** `range=1y` returns ~251 daily
+   bars and 1Y needs 253 (`closes.length > 252`). Both writers now fetch `range=2y` — the
+   same one fetch.
+2. **`refreshTickerAnalysis` filtered closes, highs, lows and volumes for nulls
+   independently**, so one null field on one bar misaligned the arrays. Both writers now
+   take their price context from `tickerEvidence()` over index-aligned bars.
+   (`handleWatchlistBatch` still filters independently for its own RSI/SR — untouched,
+   since its output is the wire.)
+3. **The ratchet test's first draft reported the ratchet loosening on real bars** — NVDA's
+   Nov 24 BUY at 138.60 "dropped" to 115.70. It had not: the Dec 4 low 136.51 stopped the
+   plan and the driver's same-side re-entry issued a fresh one. Monotonicity is a property
+   of ONE plan (`issuedPt` run), and the check now asserts it per plan and names each
+   stop-out. A check that reads a correct re-entry as a loosened stop would have pushed
+   the next session toward "fixing" the re-entry.
+
+**Measured cost** (rule #1; `plan.check.mjs` §15 drives the real `refreshTickerAnalysis`
+ALONE with stubbed I/O): ext 4 · bindings 7 (6 + the once-per-isolate `yahoo:crumb` read)
+= capCost 11 on a cold isolate, **10 warm**, against **6** before. At the 60-name
+`sweepUniverse` cap: 360 → 600 inside the 06:00 snapshot invocation. The synthesis path
+adds 3 bindings (plan get, analysis get, plan put) and 0 external fetches.
 
 ---
 

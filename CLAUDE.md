@@ -323,10 +323,10 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 **`plan` imports NAMED function exports** too, and hands every engine call its clock.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
-144 / 287 / 87 / 113 / 139 / 80 / 235 / 246 / 862 / 234 / 117** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 80 / 235 / 246 / 862 / 234 / 219** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan — **2,992** (plan 117 new on 2026-12-15, offline on fixed
+printtape / postopen / plan — **3,094** (plan 219 new on 2026-12-15, offline on fixed
 clocks so its floor IS its fixed count; printtape 543 → 862 on 2026-09-03, the two-gate
 restructure; daily-slots 55 → 138 and longarch 241 → 246 on 2026-11-13, the post-open
 slot; postopen 234 new and daily-slots 138 → 139 on 2026-11-16, the post-open defects —
@@ -475,7 +475,14 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
 - **`analysis:{TICKER}`: never read the key directly — go through
   `readAnalysisRecord()`**, or a legacy record reads as unanalysed and re-spends. Core
   `rating · confidence · recommendation · drivers[] · summary`; `factors{}`/`thesis` are
-  synthesis-only and **omitted, never nulled**
+  synthesis-only and **omitted, never nulled**. Both writers also require
+  `changedSince`/`basisAfterStop` (2026-12-15) — **outside** the `ok` core, since older
+  records lack them. **Both prompts take price context from `tickerEvidence()` and the
+  prior call from `analysisPlanContext()`** — do not re-add a writer-local copy, and never
+  label `computeSR`'s output *Support*/*Resistance* in a prompt (it is the 20-session
+  low/high; the wire names `support`/`resist` stay). The `flags{}` sit beside the rating
+  and **never alter it**. A check that lifts `readAnalysisRecord` by source must also lift
+  `ANALYSIS_BASIS_AFTER_STOP`
 - **`plan:{TICKER}` IS CODE'S, THE RATING IS THE MODEL'S — never merge them.** Plan state
   (open/stopped/closed/unknown, the stop, the breach) is decided by the pure plan engine
   with no model judgment, and **nothing may override, cap or rewrite a rating from it** —

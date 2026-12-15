@@ -64,7 +64,12 @@ function grabObjConst(name) {
   return src.slice(i, k) + ';';
 }
 
+/* `readAnalysisRecord` validates `basisAfterStop` against this list (2026-12-15). */
+const basisConst = (src.match(/const ANALYSIS_BASIS_AFTER_STOP = \[[^\]]*\];/) || [])[0];
+if (!basisConst) throw new Error('missing const ANALYSIS_BASIS_AFTER_STOP');
+
 const M = new Function([
+  basisConst,
   grabObjConst('AI_FACTOR_SCHEMA'), grabObjConst('AI_SYNTHESIS_SCHEMA'),
   grabObjConst('ANALYSIS_SCHEMA'),
   grab('readAnalysisRecord'), grab('analysisRecordPayload'),
@@ -307,9 +312,20 @@ console.log('\n== 6. Both schemas agree on the required core ===================
       row(`nightly requires ${f}`, nightly.includes(f), true);
       row(`synth requires ${f}`,   synth.includes(f), true);
     }
-    row('nightly required IS the core exactly', eq([...nightly].sort(), [...CORE].sort()), true);
-    row('synth adds exactly factors + thesis',
-        eq(synth.filter(f => !CORE.includes(f)).sort(), ['factors', 'thesis']), true);
+    /* EXTENDED 2026-12-15, not loosened: both writers now also require the two
+       plan-protocol fields (`changedSince`, `basisAfterStop`), and they are named
+       here exactly, so any OTHER field added to either schema still fails. They
+       are not part of the read CORE — `readAnalysisRecord().ok` does not need
+       them, because every record written before 2026-12-15 lacks them. */
+    const PLAN_FIELDS = ['basisAfterStop', 'changedSince'];
+    row('nightly required IS the core + the plan fields exactly',
+        eq([...nightly].sort(), [...CORE, ...PLAN_FIELDS].sort()), true);
+    row('synth adds exactly factors + thesis (+ the plan fields)',
+        eq(synth.filter(f => !CORE.includes(f) && !PLAN_FIELDS.includes(f)).sort(), ['factors', 'thesis']), true);
+    row('the plan fields are required by BOTH schemas',
+        PLAN_FIELDS.every(f => nightly.includes(f) && synth.includes(f)), true);
+    row('ok does not depend on the plan fields (pre-2026-12-15 records stay ok)',
+        M.readAnalysisRecord(CANONICAL).ok && M.readAnalysisRecord(CANONICAL).changedSince === null, true);
     for (const k of ['trend', 'pattern', 'action']) {
       row(`synth schema drops ${k}`, k in M.AI_SYNTHESIS_SCHEMA.properties, false);
     }

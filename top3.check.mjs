@@ -101,6 +101,8 @@ const M = new Function([
   grabConst('TOP3_SYSTEMIC_FAIL_RUN'),
   grabConst('TOP3_ANCHORS'), grabConst('TOP3_WEIGHTS'), grabConst('TOP3_WEIGHT_TOTAL'),
   grabConst('TOP3_SCORE_INPUTS'), grabConst('TOP3_GATE_ORDER'), grabConst('TOP3_DOMAIN_STATUSES'),
+  // readAnalysisRecord validates basisAfterStop against this list (2026-12-15).
+  grabConst('ANALYSIS_BASIS_AFTER_STOP'),
   grab('readAnalysisRecord'),
   grab('top3GatesDeclared'), grab('top3Subscores'), grab('top3GateCandidate'),
   grab('top3Contract'), grab('top3Entry'),

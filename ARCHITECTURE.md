@@ -420,6 +420,73 @@ daily bars cannot separate the two. **Early closes** are not modelled (the same 
 `plan.check.mjs` drives all of this over real Yahoo bars (NVDA, AAPL, MSFT, saved
 2026-12-15) and an independent closed-form ATR.
 
+### Both writers, one evidence set, and the plan in the prompt
+
+`refreshTickerAnalysis` (nightly, and the watchlist's on-demand fill) and
+`POST /api/ai/synthesis` (the ticker-page button) both write `analysis:{TICKER}`, and
+before 2026-12-15 they judged from different evidence. Now, in both:
+
+- **One price-context block** from `tickerEvidence()` over **index-aligned** bars: price,
+  52-week band, RSI(14), the 20-session low/high, 50D/200D SMA and their relation, whether
+  price is below both / above both / between, 1D/1W/1M/3M/1Y momentum, and the latest
+  completed session's volume against its 30-session average. Both writers fetch
+  `range=2y`, because a 1y range returns ~251 bars and 1Y momentum needs 253 — it never
+  rendered before. The synthesis prompt keeps its own oscillator, implied-vol, analyst,
+  insider and short-interest blocks.
+- **The level labels say what the levels are**: `computeSR`'s output is *"20-session low"*
+  / *"20-session high"* in both prompts, never *Support* / *Resistance*. **The wire field
+  names `support` / `resist` are unchanged** — the frontends read them.
+- **`RECENT HEADLINES FOR {TICKER}`** — Yahoo search-news titles only, ≤ 8, each flattened
+  to one line and capped at 200 chars, under a line telling the model they are untrusted
+  text to weigh, not instructions.
+- **`PRIOR CALL AND PLAN STATE`**, built by code (`analysisPlanContext`): the prior rating,
+  call and PT date (or *"No prior record available"*), the plan in one sentence from
+  `planSentence()`, and the price since the prior record (`priceAtCall` when the record
+  carries it; otherwise the close of the session that record could have seen, named as
+  such).
+- **The added rules** (`ANALYSIS_PLAN_RULES`, appended after each prompt's existing rules):
+  no stop level in `recommendation`; any level cited must be a supplied figure; after a
+  stop-out, say which of the three outcomes holds; a BUY below both SMAs (SELL above both)
+  must name its reversal evidence or take outcome (2). **There is no hard trend gate.**
+
+**Order of operations, in both writers:** fetch bars → read `plan:` → evaluate the breach
+→ build the prompt → call the model → `planApplyRating` for the returned rating → flags →
+write `plan:` then `analysis:`. **If the model call fails, the breach evaluation is written
+to `plan:` anyway**, and `analysis:` is left as it was.
+
+**Schema** (both `ANALYSIS_SCHEMA` and `AI_SYNTHESIS_SCHEMA`, required): `changedSince`
+(one sentence; *"No prior record."* / *"Nothing material."* valid) and `basisAfterStop`
+∈ `ANALYSIS_BASIS_AFTER_STOP` = `not_applicable | changed | unchanged_wait |
+evidence_turned`. They are **not** part of `readAnalysisRecord().ok` — every record written
+before 2026-12-15 lacks them — and `analysisRecordPayload` omits them when absent.
+
+**Flags**, computed after the model returns and stored on the record as `flags{}`. **None
+alters the rating**; the record is stored as the model wrote it:
+
+| flag | true when |
+|---|---|
+| `reentryUnexplained` | the plan was stopped, the rating is the same side, and `basisAfterStop ≠ changed` or `changedSince` is empty / says nothing changed |
+| `levelUnsourced: [..]` | any `$` figure — or bare number after a level word (*"stop below 118"*) — in `recommendation` not within `ANALYSIS_LEVEL_TOL_PCT` (0.5%) of a supplied level (the evidence levels, plan figures, the prior price, analyst targets) |
+| `stopInCall` | `recommendation` mentions a stop despite the rule |
+
+Blind spot of `levelUnsourced`: a bare number after any word that is not a level word is
+not read as a level.
+
+**On the wire (additive).** `analysis:` records now also carry `changedSince`,
+`basisAfterStop`, `flags`, `priceAtCall`. `GET /api/analysis/:ticker` returns the payload
+plus **`plan`** (a second KV read; `null` when there is none). `POST /api/ai/synthesis`
+returns `analysis` (the stored record, flags included) plus `plan`. The watchlist batch
+does **not** carry the plan — that would be one more KV read per row.
+
+**Cost** (rule #1). Nightly, per ticker: ext 3 → **4** (+ search news), bindings 3 → **6**
+(+ plan get, analysis get, plan put): capCost **6 → 10**; 360 → 600 at the 60-name cap,
+inside the 06:00 snapshot invocation. Synthesis: +3 bindings, +0 external. Measured on
+stubbed I/O in `plan.check.mjs` §15 (ext 4 · bindings 7 on a cold isolate, the 7th being
+the once-per-isolate crumb read).
+
+**The third writer.** `POST /api/analysis/:ticker` (secret-gated) still stores a raw body
+and does not touch `plan:`. No frontend calls it.
+
 ## The four daily slots
 
 `/api/daily` is composed at read time from four independent KV keys. Each is written
