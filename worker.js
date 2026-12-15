@@ -1452,6 +1452,321 @@ function computeSR(highs, lows) {
   };
 }
 
+/* ── THE PLAN ENGINE — `plan:{TICKER}` (2026-12-15) ───────────────────────────
+ * WHY IT EXISTS. Measured on NVDA: the verdict read "BUY … stop below 124" on
+ * 2026-12-14 and "BUY … stop below 118" on 2026-12-15. The Dec 14 session traded
+ * to 123.54 and closed 123.62, so that stop was HIT, and the next pass reissued
+ * BUY with a lower stop instead of saying so. Four causes, all removed here or
+ * in the two analysis writers:
+ *   - each pass was a fresh Claude call that never saw the prior call or stop;
+ *   - the stop was anchored to `computeSR`'s 20-session low, which in a downtrend
+ *     moves down BY CONSTRUCTION — every new low is the new "support";
+ *   - the stop was model free text (118 was no figure in the prompt);
+ *   - nothing compared price with the prior stop.
+ *
+ * TWO FACTS, NEVER MERGED. Plan state (is there a plan, what is its stop, was
+ * the stop traded through) is decided HERE, in code, with no model judgment.
+ * The RATING stays the model's full analysis of all the evidence every day; the
+ * plan state is handed to it as evidence. Nothing in this block overrides, caps
+ * or rewrites a rating — a stop-out does not by itself turn BUY into HOLD.
+ *
+ * PURE. No KV, no fetch, no clock read: the caller passes `{ todayPt, todayEt,
+ * etHour, nowMs }` (`planClock()` builds it in the writers). `todayEt` and
+ * `etHour` exist only to tell a forming bar from a settled one — the bar's `d`
+ * is its ET session date, and comparing it to the PT date between 9pm and
+ * midnight PT would mark a settled bar as forming.
+ *
+ * THE BREACH TEST SCANS ONLY BARS AFTER `checkedThrough`, and that is what makes
+ * the ratchet honest. A tightened stop applies to sessions AFTER the session it
+ * was computed from; re-testing every bar since issue against today's tighter
+ * stop would "breach" on a low that was above the stop in force that day.
+ * `checkedThrough` starts at the reference session (`refPt`) and advances only
+ * over COMPLETED bars, so a forming bar is re-tested on the next pass and its
+ * final low is never skipped. The forming bar IS tested — a traded low is a
+ * traded low — it just never advances the cursor.
+ *
+ * The reference session itself is never tested: when a plan is issued after
+ * the close, `refClose` is that day's close and its low happened BEFORE the
+ * plan existed. Pre-open (the 06:00 nightly pass) this is identical to "every
+ * bar on or after issuedPt", because the reference session is the prior one.
+ * BLIND SPOT: a plan issued intraday has its reference at yesterday's close and
+ * tests today's forming bar in full, including any part of the session that
+ * traded before issue. Daily bars cannot separate the two; no intraday feed. */
+const PLAN_SCHEMA          = 1;
+const PLAN_STOP_ATR_MULT   = 2;
+const PLAN_ATR_PERIOD      = 14;
+const PLAN_HISTORY_MAX     = 10;
+const PLAN_TTL             = 90 * 86_400;   // 7,776,000s — refreshed on every write
+const PLAN_STATES          = ['none', 'open', 'stopped', 'closed', 'unknown'];
+const PLAN_SIDES           = ['BUY', 'SELL'];
+
+const planR = (v, dp = 2) => (v == null || !Number.isFinite(v)) ? null : Number(v.toFixed(dp));
+const planFmt = v => (v == null || !Number.isFinite(v)) ? 'n/a' : (Math.round(v * 100) / 100).toFixed(2);
+
+/** Index-aligned daily bars `{d, o, h, l, c, v}` from a Yahoo v8 chart result.
+ *  A bar survives on a finite CLOSE and keeps whatever of o/h/l/v it has — a null
+ *  low is carried as null, never filled with the close, because the breach test
+ *  must be able to say "this session's low is unknown" rather than test a stand-in.
+ *  `d` is the ET session date. A repeated date keeps the LAST occurrence. */
+function planBarsFromChart(result) {
+  const ts = result?.timestamp;
+  const q  = result?.indicators?.quote?.[0] || {};
+  if (!Array.isArray(ts)) return [];
+  const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' });
+  const fin = v => (typeof v === 'number' && Number.isFinite(v)) ? v : null;
+  const out = [];
+  for (let i = 0; i < ts.length; i++) {
+    const c = fin(q.close?.[i]);
+    if (c == null || !Number.isFinite(ts[i])) continue;
+    const bar = { d: fmt.format(new Date(ts[i] * 1000)), o: fin(q.open?.[i]), h: fin(q.high?.[i]),
+                  l: fin(q.low?.[i]), c, v: fin(q.volume?.[i]) };
+    if (out.length && out[out.length - 1].d === bar.d) out[out.length - 1] = bar;
+    else out.push(bar);
+  }
+  return out;
+}
+
+/** Completed sessions vs today's forming bar. The last bar is FORMING when it is
+ *  dated today (ET) and the 4:00pm ET bell has not rung — the same settle hour
+ *  `swingChannel` uses. An unknown hour reads as forming: the safe direction,
+ *  since a forming bar wrongly treated as settled would set a reference close
+ *  from a partial session. */
+function planSplitBars(bars, { todayEt, etHour } = {}) {
+  if (!Array.isArray(bars) || !bars.length) return { completed: [], partial: null };
+  const last = bars[bars.length - 1];
+  const settled = Number.isFinite(etHour) && etHour >= SWING_SETTLE_ET_HOUR;
+  const forming = last.d === todayEt && !settled;
+  return forming ? { completed: bars.slice(0, -1), partial: last } : { completed: bars, partial: null };
+}
+
+/** Wilder ATR over COMPLETED bars. Seed = mean of the first `period` true ranges,
+ *  then ATR_t = (ATR_{t-1}·(period−1) + TR_t) / period through the last bar.
+ *  Runs over the contiguous tail after the LAST bar missing a high or low, so a
+ *  gap is never bridged with an invented range. Fewer than period + 1 usable
+ *  bars → null WITH a reason, never a short-window stand-in. */
+function planAtr(completed, period = PLAN_ATR_PERIOD) {
+  const all = Array.isArray(completed) ? completed : [];
+  let start = 0;
+  for (let i = all.length - 1; i >= 0; i--) {
+    if (all[i].h == null || all[i].l == null) { start = i + 1; break; }
+  }
+  const s = all.slice(start);
+  if (s.length < period + 1) {
+    return { atr: null, bars: s.length, from: s[0]?.d ?? null, through: s[s.length - 1]?.d ?? null,
+      reason: `ATR${period} needs ${period + 1} completed sessions with a high and low; ${s.length} available`
+        + (start > 0 ? ` after the gap at ${all[start - 1].d}` : '') };
+  }
+  const tr = i => Math.max(s[i].h - s[i].l, Math.abs(s[i].h - s[i - 1].c), Math.abs(s[i].l - s[i - 1].c));
+  let atr = 0;
+  for (let i = 1; i <= period; i++) atr += tr(i);
+  atr /= period;
+  for (let i = period + 1; i < s.length; i++) atr = (atr * (period - 1) + tr(i)) / period;
+  return { atr, bars: s.length, from: s[0].d, through: s[s.length - 1].d, reason: null };
+}
+
+/** The stop a plan would be issued with today. BUY: refClose − 2 × ATR14; SELL:
+ *  refClose + 2 × ATR14; refClose = the last COMPLETED close. No ATR → no stop,
+ *  stated: `stop: null` plus `stopReason`. Never invented from another figure. */
+function planStopFor(side, completed) {
+  const ref = Array.isArray(completed) && completed.length ? completed[completed.length - 1] : null;
+  if (!PLAN_SIDES.includes(side)) {
+    return { stop: null, refClose: null, refPt: null, atr14: null, stopBasis: null, stopReason: 'HOLD carries no plan' };
+  }
+  if (!ref) {
+    return { stop: null, refClose: null, refPt: null, atr14: null, stopBasis: null,
+      stopReason: 'no completed session to take a reference close from' };
+  }
+  const a = planAtr(completed);
+  if (a.atr == null) {
+    return { stop: null, refClose: planR(ref.c), refPt: ref.d, atr14: null, stopBasis: null, stopReason: a.reason };
+  }
+  const sign = side === 'BUY' ? -1 : 1;
+  const stop = planR(ref.c + sign * PLAN_STOP_ATR_MULT * a.atr);
+  return {
+    stop, refClose: planR(ref.c), refPt: ref.d, atr14: planR(a.atr, 4),
+    stopBasis: `refClose ${planFmt(ref.c)} (${ref.d}) ${sign < 0 ? '−' : '+'} ${PLAN_STOP_ATR_MULT} × ATR14 ${planFmt(a.atr)}`,
+    stopReason: null,
+  };
+}
+
+/** Normalise a stored `plan:` record. Strict schema equality, like every other
+ *  feature record here: a mismatch reads as absent. */
+function readPlanRecord(raw) {
+  if (!raw || typeof raw !== 'object' || raw.schema !== PLAN_SCHEMA) return null;
+  if (!PLAN_STATES.includes(raw.state)) return null;
+  return raw;
+}
+
+/** Scan the bars after `checkedThrough` for a trade through the stop. */
+function planScan(plan, completed, partial) {
+  const bars = partial ? [...completed, partial] : completed;
+  if (plan.stop == null) return { tested: false, reason: plan.stopReason || 'no stop to test' };
+  const from = plan.checkedThrough ?? plan.refPt ?? null;
+  if (!from) return { unknown: true, reason: 'the plan carries no reference session to scan from' };
+  if (!bars.length) return { unknown: true, reason: 'no daily bars available' };
+  if (bars[0].d > from) {
+    return { unknown: true, reason: `bars begin ${bars[0].d}, after the last session checked (${from})` };
+  }
+  let through = from;
+  for (const b of bars) {
+    if (b.d <= from) continue;
+    const isPartial = b === partial;
+    const ext = plan.side === 'BUY' ? b.l : b.h;
+    if (ext == null) {
+      return { unknown: true, reason: `the ${b.d} session has no ${plan.side === 'BUY' ? 'low' : 'high'} in the bars` };
+    }
+    const hit = plan.side === 'BUY' ? ext < plan.stop : ext > plan.stop;
+    if (hit) {
+      return {
+        breach: true, breachPt: b.d, breachExtreme: planR(ext), breachClose: planR(b.c),
+        breachPartial: isPartial,
+        // A forming bar's close is not a close — through or not is unknowable yet.
+        closedThrough: isPartial ? null : (plan.side === 'BUY' ? b.c < plan.stop : b.c > plan.stop),
+      };
+    }
+    if (!isPartial) through = b.d;
+  }
+  return { tested: true, checkedThrough: through };
+}
+
+/** PRE-MODEL: evaluate the prior plan against today's bars. This runs BEFORE the
+ *  Claude call so the prompt can state a stop-out as a fact. Returns the plan as
+ *  it stands now (null when there is none). Stopped and closed plans carry
+ *  unchanged; an `unknown` plan is re-tested, because "the bars were missing
+ *  yesterday" is not a reason to stop looking today. */
+function planEvaluate(prior, bars, ctx = {}) {
+  const p = readPlanRecord(prior);
+  if (!p) return null;
+  if (p.state !== 'open' && p.state !== 'unknown') return { ...p };
+  const base = { ...p, evaluatedPt: ctx.todayPt ?? null };
+  const { completed, partial } = planSplitBars(bars, ctx);
+  const s = planScan(p, completed, partial);
+  if (s.unknown) return { ...base, state: 'unknown', unknownReason: s.reason };
+  if (s.breach) {
+    return { ...base, state: 'stopped', unknownReason: null, breachPt: s.breachPt, breachExtreme: s.breachExtreme,
+      breachClose: s.breachClose, breachPartial: s.breachPartial, closedThrough: s.closedThrough };
+  }
+  return { ...base, state: 'open', unknownReason: null,
+    ...(s.tested ? { checkedThrough: s.checkedThrough } : {}) };
+}
+
+function planPriorStopBlock(p) {
+  return { side: p.side, stop: p.stop, issuedPt: p.issuedPt, breachPt: p.breachPt ?? null,
+    breachExtreme: p.breachExtreme ?? null, breachClose: p.breachClose ?? null,
+    closedThrough: p.closedThrough ?? null };
+}
+
+/** POST-MODEL: apply the returned rating to the evaluated plan. The rating is
+ *  the model's; this only records what it implies for the plan. Returns the plan
+ *  to store, or null when there is nothing to store (no plan before, HOLD now). */
+function planApplyRating(evaluated, rating, bars, ctx = {}) {
+  const side  = PLAN_SIDES.includes(rating) ? rating : null;
+  const p     = evaluated ? { ...evaluated } : null;
+  const state = p?.state ?? 'none';
+  const today = ctx.todayPt ?? null;
+  const stamp = obj => ({ ...obj, schema: PLAN_SCHEMA, evaluatedPt: today, updatedTs: ctx.nowMs ?? null });
+  const { completed } = planSplitBars(bars, ctx);
+
+  const issue = (extra = {}) => {
+    const s = planStopFor(side, completed);
+    return stamp({
+      side, state: 'open', issuedPt: today, refPt: s.refPt, refClose: s.refClose, atr14: s.atr14,
+      stop: s.stop, stopBasis: s.stopBasis, stopReason: s.stopReason,
+      checkedThrough: s.refPt, ratchetPt: today,
+      stopHistory: s.stop != null ? [{ pt: today, stop: s.stop, basis: s.stopBasis, kind: 'issue' }] : [],
+      reentry: false, priorStop: null, superseded: null,
+      breachPt: null, breachExtreme: null, breachClose: null, breachPartial: null, closedThrough: null,
+      closedReason: null, closedPt: null, unknownReason: null,
+      ...extra,
+    });
+  };
+  const close = why => stamp({ ...p, state: 'closed', closedPt: today, closedReason: why });
+  const supersededBlock = c => ({ side: c.side, stop: c.stop, issuedPt: c.issuedPt,
+    closedPt: c.closedPt, closedReason: c.closedReason });
+
+  if (state === 'none' || state === 'closed') {
+    if (side) return issue(state === 'closed' ? { superseded: supersededBlock(p) } : {});
+    return p ? stamp(p) : null;
+  }
+
+  if (state === 'stopped') {
+    if (!side) return stamp(p);                                   // stays stopped, stop-out visible
+    return issue({ reentry: side === p.side, priorStop: planPriorStopBlock(p) });
+  }
+
+  // open or unknown
+  if (side !== p.side) {
+    const why = `rating moved from ${p.side} to ${rating || 'no rating'} on ${today}`
+      + (state === 'unknown' ? ` while the stop test was unknown (${p.unknownReason})` : '')
+      + ' — a rating change, not a stop-out';
+    const closed = close(why);
+    return side ? issue({ superseded: supersededBlock(closed) }) : closed;
+  }
+  if (state === 'unknown') return stamp(p);                     // cannot ratchet what cannot be tested
+
+  /* Same side, still open: THE RATCHET — once per PT date. A second write on
+     the same date (nightly pass, then the ticker-page button) must not move the
+     stop, the issue date or the reference close; `ratchetPt` is that guard. */
+  if (p.issuedPt === today || p.ratchetPt === today) return stamp(p);
+  const c = planStopFor(side, completed);
+  const next = { ...p, ratchetPt: today };
+  if (c.stop == null) return stamp({ ...next, ...(p.stop == null ? { stopReason: c.stopReason } : {}) });
+  const tighter = p.stop == null ? true : (side === 'BUY' ? c.stop > p.stop : c.stop < p.stop);
+  if (!tighter) return stamp(next);
+  const hist = [...(p.stopHistory || []),
+    { pt: today, stop: c.stop, basis: c.stopBasis, kind: p.stop == null ? 'set' : 'ratchet', from: p.stop }];
+  return stamp({
+    ...next, stop: c.stop, stopBasis: c.stopBasis, stopReason: null,
+    // The cursor moves to the new stop's reference session: the tighter stop
+    // applies only to sessions after the one it was computed from.
+    checkedThrough: c.refPt > (p.checkedThrough || '') ? c.refPt : p.checkedThrough,
+    stopHistory: hist.slice(-PLAN_HISTORY_MAX),
+  });
+}
+
+/** One plain sentence describing the plan, for both prompts. Built by code. */
+function planSentence(plan) {
+  if (!plan || plan.state === 'none') return 'No BUY or SELL plan is on record for this ticker.';
+  const issued = `The ${plan.side} plan issued ${plan.issuedPt}`;
+  const stopTxt = plan.stop != null ? `had a stop at ${planFmt(plan.stop)}` : `has no computed stop (${plan.stopReason || 'no reason recorded'})`;
+  const dir = plan.side === 'BUY' ? 'below' : 'above';
+  switch (plan.state) {
+    case 'open':
+      return plan.stop != null ? `${issued} ${stopTxt}. It is still open.` : `${issued} ${stopTxt}, so whether it was traded through cannot be tested. It is open.`;
+    case 'stopped': {
+      const ext = `traded to ${planFmt(plan.breachExtreme)}`;
+      const how = plan.breachPartial
+        ? `The ${plan.breachPt} session, still trading, has ${ext}, ${dir} it.`
+        : plan.closedThrough
+          ? `The ${plan.breachPt} session ${ext} and closed at ${planFmt(plan.breachClose)}, ${dir} it.`
+          : `The ${plan.breachPt} session ${ext}, ${dir} it, and closed back at ${planFmt(plan.breachClose)}.`;
+      return `${issued} ${stopTxt}. ${how} That entry is stopped out.`;
+    }
+    case 'closed':
+      return `${issued} ${stopTxt}. It was closed on ${plan.closedPt}: ${plan.closedReason}.`;
+    case 'unknown':
+      return `${issued} ${stopTxt}. Whether it has been traded through cannot be determined: ${plan.unknownReason}. Do not assume it is intact.`;
+    default:
+      return 'Plan state unreadable.';
+  }
+}
+
+/** The clock the plan engine is handed. The ONLY place in this feature that
+ *  reads the time, so every engine function stays testable on a fixed clock. */
+function planClock(now = new Date()) {
+  return {
+    todayPt: ptDate(now),
+    todayEt: new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(now),
+    etHour:  Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', hourCycle: 'h23' }).format(now)),
+    nowMs:   now.getTime(),
+  };
+}
+
+/* Named FUNCTION exports for plan.check.mjs — every named export must be a
+   function or workerd refuses to boot. */
+export { planBarsFromChart, planSplitBars, planAtr, planStopFor, readPlanRecord, planEvaluate,
+         planApplyRating, planSentence, planClock };
+
 /* ── EMA cross analysis (golden / death cross) ───────────────────────────────
  * Seeded with the SMA of the first `period` closes, then smoothed forward.
  * Callers feed ~3y of daily closes: EMA200 needs a long runway before the seed

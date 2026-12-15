@@ -313,19 +313,21 @@ sends `Origin: null`, which the Worker rejects along with every other absent ori
 Serve over http locally (`npx http-server -p 8123`); `http://localhost:*` and
 `http://127.0.0.1:*` are allowlisted.
 
-There is no build step. **Nineteen check scripts** (`*.check.mjs`) cover `worker.js`.
+There is no build step. **Twenty check scripts** (`*.check.mjs`) cover `worker.js`.
 Every one **prints computed vs expected** rather than asserting, and extracts what it
 tests **from `worker.js` by source**, because every named export there must be a
 function or `workerd` refuses to boot. **`longarch` and `printtape` also IMPORT the
 default export**, which is the ES-module parse `node --check` cannot perform.
 **`postopen` imports NAMED function exports** and installs its fetch stub and fixed
 `Date` BEFORE the import, because INSTR captures `globalThis.fetch` at module load.
+**`plan` imports NAMED function exports** too, and hands every engine call its clock.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
-144 / 287 / 87 / 113 / 139 / 80 / 235 / 246 / 862 / 234** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 80 / 235 / 246 / 862 / 234 / 117** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen — **2,875** (printtape 543 → 862 on 2026-09-03, the two-gate
+printtape / postopen / plan — **2,992** (plan 117 new on 2026-12-15, offline on fixed
+clocks so its floor IS its fixed count; printtape 543 → 862 on 2026-09-03, the two-gate
 restructure; daily-slots 55 → 138 and longarch 241 → 246 on 2026-11-13, the post-open
 slot; postopen 234 new and daily-slots 138 → 139 on 2026-11-16, the post-open defects —
 `postopen` is offline on a fixed clock, so its floor IS its fixed count). A full run on
@@ -474,7 +476,17 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
   `readAnalysisRecord()`**, or a legacy record reads as unanalysed and re-spends. Core
   `rating · confidence · recommendation · drivers[] · summary`; `factors{}`/`thesis` are
   synthesis-only and **omitted, never nulled**
-- `moves:`, `mood:state`, `radar:`, `top3:`, `incomerow:`, `printtape:` schema checks
+- **`plan:{TICKER}` IS CODE'S, THE RATING IS THE MODEL'S — never merge them.** Plan state
+  (open/stopped/closed/unknown, the stop, the breach) is decided by the pure plan engine
+  with no model judgment, and **nothing may override, cap or rewrite a rating from it** —
+  a stop-out does not by itself turn BUY into HOLD. It lives in its own key because
+  `analysis:`'s 2d TTL loses a Friday record by Monday; `PLAN_TTL` is 90d, refreshed on
+  every write. **A stop may tighten and never loosen**, at most once per PT date, and
+  the breach scan reads bars **after `checkedThrough`** only — re-testing every bar
+  since issue against a tightened stop fabricates a breach. Missing bars are
+  **`unknown`, never `open`**. Schema, transitions and gaps: ARCHITECTURE.md *"The plan
+  record"*
+- `moves:`, `mood:state`, `radar:`, `top3:`, `incomerow:`, `printtape:`, `plan:` schema checks
   stay **strict equality**; `calib:pooled` lives in the cron and must never move
 - **A REFUSAL IS A DISTINCT STATE FROM AN EMPTY RESULT**: radar returns
   `candidates: null` and **never caches a refusal**, `top3`'s `entries: []` means the

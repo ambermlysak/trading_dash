@@ -341,6 +341,85 @@ in this codebase and shipped:
    never consulted. Now date-gated: a sibling is cleared only when it demonstrably
    belongs to an earlier PT day. See CLAUDE.md's named failure mode of the same name.
 
+29. **A stop is a fact computed in code, and a stop that was hit stays hit.**
+   Measured 2026-12-15 on NVDA: the per-ticker verdict read *"BUY … stop below 124"*
+   on Dec 14 and *"BUY … stop below 118"* on Dec 15. The Dec 14 session traded to
+   **123.54** and closed **123.62** (Yahoo daily bars, `fixtures/plan-NVDA-2026-12-15.chart.json`),
+   so the stop was traded through, and the next pass reissued BUY with a lower stop
+   instead of saying so. Four causes: each pass was a fresh Claude call that never saw
+   the prior call; the stop was anchored to `computeSR`'s 20-session low, which in a
+   downtrend moves down **by construction** (that low was 123.88 — the Dec 11 low — at
+   the Dec 14 pass, and 123.54 at the Dec 15 pass); the stop was model free text (118
+   was no figure in the prompt); and nothing compared price with the prior stop. The
+   fix is the plan engine below. **Plan state is code; the rating stays the model's.**
+
+## The plan record — `plan:{TICKER}` (2026-12-15)
+
+Two facts about a ticker, kept in two keys and **never merged**:
+
+| | decided by | key | retention |
+|---|---|---|---|
+| **the rating** — BUY / HOLD / SELL, the call, the drivers | the model, from all the evidence, every pass | `analysis:{TICKER}` | 2d |
+| **the plan** — is there one, its stop, was the stop traded through | code, no model judgment | `plan:{TICKER}` | `PLAN_TTL` 90d, refreshed on every write |
+
+**The plan cannot live in the analysis record**: that key's 2-day TTL means a Friday
+record is gone by Monday's pass, and a stop must survive a weekend. Nothing in the plan
+engine overrides, caps or rewrites a rating — a stop-out does **not** by itself turn a
+BUY into a HOLD. The engine is pure (`planBarsFromChart`, `planSplitBars`, `planAtr`,
+`planStopFor`, `planEvaluate`, `planApplyRating`, `planSentence`); the writers hand it
+a clock from `planClock()`.
+
+**The stop.** At issue: BUY `refClose − PLAN_STOP_ATR_MULT (2) × ATR14`, SELL `+`, where
+`refClose` is the last **completed** session's close and ATR14 is Wilder over completed
+sessions (seed = mean of the first 14 true ranges). Fewer than 15 completed bars → no ATR,
+and the plan is stored with `stop: null` and a `stopReason` — **no stop is invented**.
+`stopBasis` states the formula with its inputs (`refClose 127.53 (2026-12-11) − 2 × ATR14 10.09`).
+
+**The ratchet.** While open and the rating stays on the same side, the candidate stop is
+recomputed once per PT date (`ratchetPt`) and `max(prior, candidate)` kept for a BUY,
+`min` for a SELL. **A stop may tighten and may never loosen.** Each change goes into
+`stopHistory` (≤ 10) with its date and basis. A second write on the same PT date — the
+06:00 nightly pass, then the ticker-page button — moves nothing: issue date, reference
+close and stop are idempotent.
+
+**The breach.** BUY breached when a bar's low `< stop`, SELL when its high `> stop`. The
+scan covers bars **after `checkedThrough`**, which starts at the reference session and
+advances over completed bars only. That cursor is what makes the ratchet honest: a
+tightened stop applies to sessions after the one it was computed from, so re-testing
+every bar since issue against today's tighter stop would "breach" on a low that was
+above the stop in force that day. **The forming bar IS tested** (a traded low is a traded
+low) — its `closedThrough` is `null`, not `false`, because the session has not closed —
+but it never advances the cursor. Bars that are missing, do not reach back to the
+cursor, or lack the needed low/high give **`unknown` with a reason, never `open`**.
+
+**States** `none · open · stopped · closed · unknown`, transitions:
+
+| prior | rating | result |
+|---|---|---|
+| none / closed | BUY or SELL | new `open`, `reentry: false` |
+| open, not breached | same side | `open`, ratchet applied |
+| open, breached | (evaluated **before** the model is called) | `stopped` |
+| stopped | same side | new `open`, `reentry: true`, `priorStop` = old stop + breach date + extreme; stop computed fresh |
+| stopped | HOLD | stays `stopped`, the stop-out visible |
+| stopped | opposite side | new `open`, `reentry: false`, `priorStop` carried |
+| open / unknown | HOLD or opposite | `closed` with `closedReason` (*a rating change, not a stop-out*), then a new plan if directional, with `superseded` |
+| unknown | same side | stays `unknown` — what cannot be tested cannot be ratcheted |
+| none | HOLD | nothing stored |
+
+**Record** (schema 1): `schema · side · state · issuedPt · refPt · refClose · atr14 · stop ·
+stopBasis · stopReason · checkedThrough · ratchetPt · stopHistory[≤10] · reentry ·
+priorStop · superseded · breachPt · breachExtreme · breachClose · breachPartial ·
+closedThrough · closedReason · closedPt · unknownReason · evaluatedPt · updatedTs`.
+`readPlanRecord` is strict-schema: a mismatch reads as absent.
+
+**Known gaps.** A plan issued **intraday** has its reference at yesterday's close and tests
+today's forming bar in full, including any part of the session that traded before issue —
+daily bars cannot separate the two. **Early closes** are not modelled (the same gap as
+`scheduled()`): after a 1:00pm ET close the bar reads as forming until 4:00pm ET.
+
+`plan.check.mjs` drives all of this over real Yahoo bars (NVDA, AAPL, MSFT, saved
+2026-12-15) and an independent closed-form ATR.
+
 ## The four daily slots
 
 `/api/daily` is composed at read time from four independent KV keys. Each is written
