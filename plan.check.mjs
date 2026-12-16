@@ -1141,7 +1141,7 @@ console.log('\n== 26. The ranges, today so far, the move since the stop-out, the
 console.log('\n== 27. No rule picks a rating; the two added flags; windows are not levels ==\n');
 {
   const TREND = '- A BUY with price below both the 50D and 200D SMA, or a SELL above both, is a call against the trend. If you make one, say so in the summary and name what it rests on: reversal evidence in the price action, or fundamentals, valuation or news strong enough to outweigh the trend. An oversold or overbought reading alone is not reversal evidence. The trend is one input; weigh it with the rest.';
-  const DEFS = "- BUY: the evidence favours a move up that is worth acting on now or at the level you name. SELL: the evidence favours a move down, or an existing position should be exited. HOLD: no directional edge now — this covers both 'keep what you have' and 'stay out and wait'. If the call is HOLD, say in the recommendation which of the two you mean.";
+  const DEFS = "- BUY: the evidence favours a move up that is worth acting on now or at the level you name. SELL: the evidence favours a move down, or an existing position should be exited. HOLD: no directional edge now — this covers both 'keep what you have' and 'stay out and wait'. HOLD is for evidence that conflicts or gives no direction. If the evidence as a whole points down, rate SELL; if it points up, rate BUY — whether or not anyone holds the name. If the call is HOLD, say in the recommendation which of the two you mean.";
   const SCALE = '- confidence: an integer from 0 to 100.';
   const OUT3 = '(1) something has changed since the stop-out that supports a new entry — name it; (2) the thesis stands but nothing has changed — rate HOLD and name the supplied level that would make it actionable; (3) the evidence itself has turned — name which evidence.';
   const count = (x, y) => x.split(y).length - 1;
@@ -1173,6 +1173,12 @@ console.log('\n== 27. No rule picks a rating; the two added flags; windows are n
   for (const [label, r] of [['trend rule', TREND], ['rating definitions', DEFS], ['confidence scale', SCALE]]) {
     row(`${label}: word for word, once each, no stop-out`, both(cases.none[0]).map(p => count(p, r)).join('/'), '1/1');
     row(`${label}: word for word, once each, stopped`, st.map(p => count(p, r)).join('/'), '1/1');
+  }
+  const SYM = "HOLD is for evidence that conflicts or gives no direction. If the evidence as a whole points down, rate SELL; if it points up, rate BUY — whether or not anyone holds the name.";
+  for (const [k, ps] of [['no stop-out', both(cases.none[0])], ['stopped', st]]) {
+    row(`HOLD boundary, ${k}: word for word, once each`, ps.map(p => count(p, SYM)).join('/'), '1/1');
+    row(`HOLD boundary, ${k}: straight after the HOLD definition`, ps.every(p => p.includes("and 'stay out and wait'. " + SYM)), true);
+    row(`HOLD boundary, ${k}: before the trend rule`, ps.every(p => p.indexOf(SYM) >= 0 && p.indexOf(SYM) < p.indexOf(TREND)), true);
   }
   row('definitions come before the trend rule', [...st, ...both(cases.none[0])].every(p => p.indexOf(DEFS) < p.indexOf(TREND)), true);
   row('the old ending is gone', st.some(p => /honest answer/.test(p)), false);
@@ -1215,5 +1221,5 @@ console.log('\n== 27. No rule picks a rating; the two added flags; windows are n
 }
 
 process.exit(reportVerdict({
-  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 490,
+  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 496,
 }));

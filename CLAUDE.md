@@ -323,13 +323,13 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 **`plan` imports NAMED function exports** too, and hands every engine call its clock.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
-144 / 287 / 87 / 113 / 139 / 111 / 235 / 246 / 862 / 234 / 490** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 111 / 235 / 246 / 862 / 234 / 496** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan — **3,396** (plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 on
+printtape / postopen / plan — **3,402** (plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
 80 → 108 → 111 the same day, its new §8 importing the default export to drive the real batch
-and analysis handlers; the last full run that day observed 3,465 with 3 failing, all
+and analysis handlers; the last full run that day observed 3,472 with 3 failing, all
 `earnings-timing`'s live tape; printtape 543 → 862 on 2026-09-03, the two-gate
 restructure; daily-slots 55 → 138 and longarch 241 → 246 on 2026-11-13, the post-open
 slot; postopen 234 new and daily-slots 138 → 139 on 2026-11-16, the post-open defects —
@@ -823,7 +823,11 @@ last eight, whose evidence is in [`docs/history.md`](docs/history.md).
   input; a rule may require it to state its basis.** The trend rule ended "outcome (2) is the
   honest answer", and outcome (2) says rate HOLD, so a stop-out instruction reached names
   with no stop-out: on 2026-12-16 NVDA went **BUY 62 → HOLD 68** and gave the rule back as
-  its reason ("oversold in a downtrend is not reversal evidence").
+  its reason ("oversold in a downtrend is not reversal evidence"). **The HOLD boundary is
+  stated symmetrically, on the evidence as a whole** (points down → SELL, points up → BUY,
+  conflicts or gives no direction → HOLD): a one-sided version would push ratings one way.
+  Stop-out outcome (2)'s "rate HOLD" is deliberate: it applies only after the model has
+  itself decided nothing changed.
 - **A STOP RECOMPUTED DAILY FROM A TRAILING LOW IS NOT A STOP.** In a downtrend the
   20-session low moves down by construction, so the level retreats ahead of price and is
   never reported as hit. NVDA's call said *"stop below 124"* on 2026-12-14, that session

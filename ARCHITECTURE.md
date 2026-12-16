@@ -522,7 +522,10 @@ before 2026-12-15 they judged from different evidence. Now, in both:
   `not_applicable` and its prompt never mentions an outcome.
 - **The ratings are defined by direction** (`ANALYSIS_RATING_RULES`, near the top of both rule
   lists): BUY a move up, SELL a move down or an exit, HOLD no directional edge now, meaning
-  either "keep" or "stay out", and the recommendation must say which. SELL is a directional
+  either "keep" or "stay out", and the recommendation must say which. HOLD is for evidence
+  that conflicts or gives no direction; evidence that as a whole points down is SELL and up
+  is BUY, whether or not anyone holds the name. That boundary was added on 2026-12-16 after
+  INTC returned a "stay-out HOLD" at 68 on an almost wholly bearish summary. SELL is a directional
   claim because the top-3 ranking maps it to puts. Confidence is stated as 0 to 100: the
   nightly prompt never gave a scale, and 3 of 10 live answers on 2026-12-16 came back as 6.
 - **There is no hard trend gate, in code or in wording.**

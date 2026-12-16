@@ -7489,8 +7489,10 @@ function analysisOnModelFailure(pc) {
    forbid one, on the strength of one input.
 
    Rating definitions: once, near the top of each prompt's rules. SELL is a
-   directional claim, so "stay out, no edge" belongs to HOLD. */
-const ANALYSIS_RATING_RULES = `- BUY: the evidence favours a move up that is worth acting on now or at the level you name. SELL: the evidence favours a move down, or an existing position should be exited. HOLD: no directional edge now — this covers both 'keep what you have' and 'stay out and wait'. If the call is HOLD, say in the recommendation which of the two you mean.`;
+   directional claim, so "stay out, no edge" belongs to HOLD. The HOLD boundary is
+   SYMMETRIC and rests on the evidence as a whole: without it INTC's all-bearish
+   summary came back as a "stay-out HOLD" (2026-12-16). Never state one side only. */
+const ANALYSIS_RATING_RULES = `- BUY: the evidence favours a move up that is worth acting on now or at the level you name. SELL: the evidence favours a move down, or an existing position should be exited. HOLD: no directional edge now — this covers both 'keep what you have' and 'stay out and wait'. HOLD is for evidence that conflicts or gives no direction. If the evidence as a whole points down, rate SELL; if it points up, rate BUY — whether or not anyone holds the name. If the call is HOLD, say in the recommendation which of the two you mean.`;
 const ANALYSIS_CONFIDENCE_SCALE = '- confidence: an integer from 0 to 100.';
 
 /** The rules both prompts add after their own. The stop-out rules are rendered ONLY
