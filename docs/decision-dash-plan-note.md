@@ -25,15 +25,24 @@ from the other.
 `state` is `none` (analysed, never rated BUY or SELL), `open`, `stopped`, or `closed` (the
 rating changed; not a stop-out).
 
-**Fields to render:** `side` · `stop` (null means none could be computed) · `stopBasis` ·
+**Fields to render:** `side` · `stop` (null means none could be computed) · `stopBasis` · `refKind` ·
 `issuedPt` · `breachPt` · `breachExtreme` · `closedThrough` (`null` = that session has not
 closed, not "no") · `reentry` with `priorStop` · `stopHistory` · `checkedThrough` · `asOf`.
+
+**`refKind`** says what the plan was issued from: `'close'` (the last completed close),
+`'live'` (issued while the market was open, from the price at that moment) or `null` (no
+reference, or no BUY/SELL plan). It describes the issue and does not change when the stop
+tightens. **`stopBasis` always describes the current stop**, as text to show as it is:
+`live price 456.62 at issue − 2 × ATR14 35.61` or `refClose 415.79 (2026-12-15) − 2 × ATR14
+35.61`. Do not rebuild it from `refKind`. The reference price itself, `refClose`, is on the two
+single-ticker endpoints only, and for `'live'` it is that live price despite its name.
 
 **Show `asOf`.** The state is as of the last analysis run. The Worker does not re-test the
 stop on read, so a stop hit since then still says `open`.
 
 **Beside the call, when present:** `changedSince`, `basisAfterStop`, and
-`flags {reentryUnexplained, levelUnsourced[], stopInCall}`. They are omitted on older
+`flags {reentryUnexplained, levelUnsourced[], levelMislabelled[], stopInCall,
+confidenceScaleSuspect, counterTrend}` (`counterTrend` is omitted without a 200D average). They are omitted on older
 records; absent means "predates the field", not "no flags". `schemaEra: 'canonical-plan'`
 marks records that have them (on `GET /api/analysis` only).
 

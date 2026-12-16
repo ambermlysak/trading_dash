@@ -393,7 +393,7 @@ console.log('\n== 8. The plan on the wire - the real handlers, stubbed I/O =====
       async delete(k) { ops.push(`delete ${k}`); m.delete(k); },
       async list() { return { keys: [], list_complete: true }; } };
   };
-  const STOPPED = { schema: 1, side: 'BUY', state: 'stopped', issuedPt: '2026-12-11', refClose: 125.57, stop: 124,
+  const STOPPED = { schema: 1, side: 'BUY', state: 'stopped', issuedPt: '2026-12-11', refClose: 125.57, refKind: 'live', stop: 124,
     stopBasis: 'b', checkedThrough: '2026-12-11', stopHistory: [{ pt: '2026-12-11', stop: 124, kind: 'issue' }],
     reentry: false, priorStop: null, breachPt: '2026-12-14', breachExtreme: 123.54, breachClose: 123.62,
     closedThrough: true, unknownReason: null, updatedTs: TS, lastCall: { rating: 'BUY', ptDate: '2026-12-14' }, prevCall: null };
@@ -407,7 +407,8 @@ console.log('\n== 8. The plan on the wire - the real handlers, stubbed I/O =====
     ...Object.fromEntries(SYMS.map(s => [`analysis:${s}`, s === 'HAVE' ? NEW_REC : CANONICAL])),
     'plan:HAVE': STOPPED,
     'plan:UNK': { ...STOPPED, state: 'unknown', breachPt: null, breachExtreme: null, closedThrough: null, unknownReason: 'no daily bars available' },
-    'plan:OLDSC': { ...STOPPED, schema: 0 } });
+    'plan:OLDSC': { ...STOPPED, schema: 0 },
+    'plan:FA': { ...STOPPED, refKind: undefined } });
   const env = { REC_LOG: kv, AI_GATE_SECRET: 's' };
   const call = (path, init = {}) => W.default.fetch(new Request('https://w.dev/api' + path, { ...init,
     headers: { Origin: 'http://localhost:8123', ...(init.headers || {}) } }), env, { waitUntil() {} });
@@ -422,11 +423,13 @@ console.log('\n== 8. The plan on the wire - the real handlers, stubbed I/O =====
   row('one analysis: read per row', anGets, 15);
   row('one plan: read per row, no more', planGets, 15);
   row('the batch writes nothing here', ops.some(o => /^(put|delete) (analysis|plan):/.test(o)), false);
-  const PLAN_KEYS = ['state', 'side', 'stop', 'stopBasis', 'issuedPt', 'reentry', 'priorStop', 'breachPt',
+  const PLAN_KEYS = ['state', 'side', 'stop', 'stopBasis', 'refKind', 'issuedPt', 'reentry', 'priorStop', 'breachPt',
     'breachExtreme', 'closedThrough', 'stopHistory', 'checkedThrough', 'asOf'];
   for (const s of ['HAVE', 'NONE', 'BROKE', 'UNK', 'OLDSC']) console.log(`     ${pad(s, 6)}${j(S[s].plan)}`);
-  row('plan present: exactly the thirteen fields', eq(Object.keys(S.HAVE.plan).sort(), [...PLAN_KEYS].sort()), true);
+  row('plan present: exactly the fourteen fields', eq(Object.keys(S.HAVE.plan).sort(), [...PLAN_KEYS].sort()), true);
   row('plan present: the stop-out', `${S.HAVE.plan.state}/${S.HAVE.plan.stop}/${S.HAVE.plan.breachPt}/${S.HAVE.plan.breachExtreme}`, 'stopped/124/2026-12-14/123.54');
+  row('batch row: refKind', S.HAVE.plan.refKind, 'live');
+  row('batch row: a record without refKind ships null, not a guess', `${S.FA.plan.refKind}/${'refKind' in S.FA.plan}`, 'null/true');
   row('asOf = the record updatedTs', S.HAVE.plan.asOf, TS);
   row('lastCall / prevCall stay off the row', ['lastCall', 'prevCall'].some(k => k in S.HAVE.plan || k in S.HAVE), false);
   row('no plan: key: plan is null', S.NONE.plan, null);
@@ -447,7 +450,8 @@ console.log('\n== 8. The plan on the wire - the real handlers, stubbed I/O =====
   row('GET analysis: schemaEra names the new shape', have.schemaEra, 'canonical-plan');
   row('GET analysis: the same flags', j(have.flags), j(NEW_REC.flags));
   row('GET analysis: levelMislabelled, whole', j(have.flags.levelMislabelled), j(NEW_REC.flags.levelMislabelled));
-  row('GET analysis: the same thirteen plan fields', PLAN_KEYS.every(k => j(have.plan[k]) === j(S.HAVE.plan[k])), true);
+  row('GET analysis: the same fourteen plan fields', PLAN_KEYS.every(k => j(have.plan[k]) === j(S.HAVE.plan[k])), true);
+  row('GET analysis: refKind beside refClose', `${have.plan.refClose}/${have.plan.refKind}`, '125.57/live');
   row('GET analysis: lastCall is served here', have.plan.lastCall?.rating, 'BUY');
   const none = await (await call('/analysis/NONE')).json();
   row('GET analysis: older record keeps era canonical, plan null', `${none.schemaEra}/${none.plan}`, 'canonical/null');
@@ -472,5 +476,5 @@ console.log('\n== 8. The plan on the wire - the real handlers, stubbed I/O =====
 }
 
 process.exit(reportVerdict({
-  label: 'analysis record shape', comparisons: t.comparisons, failures: t.failures, minComparisons: 113,
+  label: 'analysis record shape', comparisons: t.comparisons, failures: t.failures, minComparisons: 116,
 }));

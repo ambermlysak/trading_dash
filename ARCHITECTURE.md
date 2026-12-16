@@ -370,10 +370,19 @@ BUY into a HOLD. The engine is pure (`planBarsFromChart`, `planSplitBars`, `plan
 a clock from `planClock()`.
 
 **The stop.** At issue: BUY `refClose − PLAN_STOP_ATR_MULT (2) × ATR14`, SELL `+`, where
-`refClose` is the last **completed** session's close and ATR14 is Wilder over completed
+`refClose` is the last **completed** session's close (`refKind: 'close'`) and ATR14 is Wilder over completed
 sessions (seed = mean of the first 14 true ranges). Fewer than 15 completed bars → no ATR,
 and the plan is stored with `stop: null` and a `stopReason` — **no stop is invented**.
 `stopBasis` states the formula with its inputs (`refClose 127.53 (2026-12-11) − 2 × ATR14 10.09`).
+
+**Issued or re-entered mid-session (2026-12-16), the reference is the live price**: `refClose`
+holds the price the prompt showed, `refKind` is `'live'`, `refPt` is the issue date, and
+`stopBasis` reads `live price 456.62 at issue − 2 × ATR14 35.61`. ATR14 still uses completed
+sessions only. That AMD call had taken its stop from the prior close, 415.79, on a day the
+stock was up 9.8%: 344.56, 24.5% below the price it bought at. It is now 385.39 (15.6%).
+With neither a quote nor a forming bar the completed close is used and `refKind` says so.
+`checkedThrough` still starts at the last completed session, so the issue day's close is
+tested. Pre-open and post-close issues, the ratchet and `lastCall.refClose` are unchanged.
 
 **The ratchet.** While open and the rating stays on the same side, the candidate stop is
 recomputed once per PT date (`ratchetPt`) and `max(prior, candidate)` kept for a BUY,
@@ -392,7 +401,7 @@ already ran, the once-per-date rule still holds and the post-close write changes
 Issue and re-entry are not ratchets and still set a stop at any hour.
 
 **The breach.** BUY breached when a bar's low `< stop`, SELL when its high `> stop`. The
-scan covers bars **after `checkedThrough`**, which starts at the reference session (at the
+scan covers bars **after `checkedThrough`**, which starts at the last completed session (at the
 issue date for a post-close issue) and advances over completed bars only. That cursor is what makes the ratchet honest: a
 tightened stop applies to sessions after the one it was computed from, so re-testing
 every bar since issue against today's tighter stop would "breach" on a low that was
@@ -416,7 +425,7 @@ cursor, or lack the needed low/high give **`unknown` with a reason, never `open`
 | none | HOLD | `none`, carrying only the call (2026-12-16; nothing was stored before) |
 
 **Record** (schema 1): `schema · side · state · issuedPt · issuedInSession · refPt ·
-refClose · atr14 · stop · stopBasis · stopReason · checkedThrough · ratchetPt ·
+refClose · refKind · atr14 · stop · stopBasis · stopReason · checkedThrough · ratchetPt ·
 stopHistory[≤10] · reentry · priorStop · superseded · breachPt · breachExtreme ·
 breachClose · breachPartial · closedThrough · closedReason · closedPt · unknownReason ·
 evaluatedPt · updatedTs · lastCall · prevCall`. A `none` record carries only `schema ·
@@ -472,6 +481,16 @@ and nothing is reconstructed: the block says plan tracking began on that date.
 - The watchlist batch still filters its own closes, highs and lows for nulls
   **independently** for its RSI and support/resistance, so one null field misaligns them.
   Deliberately left for a separate task.
+- `refClose` / `refKind` describe the **issue**. After a ratchet only `stop` and `stopBasis` move.
+- Mid-session, if Yahoo has not yet added today's bar, the 1D/1W/1M/3M/1Y momentum counts back
+  one session too far.
+- Mid-session the printed 50D/200D values include the forming bar; their direction does not.
+- *"Price since the prior call"* starts from the last completed close at that call, so for a
+  mid-session call it is not the price the call was made at (the line says which it is).
+- `levelUnsourced` and `stopInCall` read the recommendation only, not the summary.
+- Nothing checks that the recommendation and summary agree (INTC 2026-12-16: *"revisit under
+  $49.16"* beside *"a break of $49.16 flips it to outright SELL"*).
+- The `plan:` row in the `worker-internals` skill does not list `refKind`.
 
 `plan.check.mjs` drives all of this over real Yahoo bars (NVDA, AAPL, MSFT, saved
 2026-12-15) and an independent closed-form ATR.
@@ -483,7 +502,9 @@ and nothing is reconstructed: the block says plan tracking began on that date.
 before 2026-12-15 they judged from different evidence. Now, in both:
 
 - **One price-context block** from `tickerEvidence()` over **index-aligned** bars: price,
-  52-week band, RSI(14), the 20- and 5-session low/high, 50D/200D SMA and their relation, whether
+  52-week band, RSI(14), the 20- and 5-session low/high, 50D/200D SMA with each one's direction
+  (*"rising"* / *"falling"* / *"flat"* over the last 5 **completed** sessions, flat under 0.1%;
+  *"not available"* with too few sessions) and their relation, whether
   price is below both / above both / between, 1D/1W/1M/3M/1Y momentum, and the latest
   completed session's volume against its 30-day average, **dated** (*"volume on 2026-12-15
   (last completed session) was 0.91x the 30-day average"*; *"is not available"* when that bar
@@ -558,7 +579,7 @@ alters the rating**; the record is stored as the model wrote it:
 | `levelMislabelled: [{field, price, named, matches[]}]` | `recommendation` or `summary` writes a price beside a supplied level's label, that label's figure is different, and the price is another supplied level's (NVDA 2026-12-16: *"20-session high $134.39"*, the 5-session high). Compared at the precision written, not at 0.5%. Blind spot: other words between the label and the price |
 | `stopInCall` | `recommendation` mentions a stop despite the rule |
 | `confidenceScaleSuspect` | the returned confidence is ≤ 10, which looks like an answer out of 10. The number is stored as returned |
-| `counterTrend` | BUY with the last **completed** close below both the 50D and 200D SMA, or SELL with it above both. The SMAs are of completed closes too, so mid-session they can differ slightly from the two printed in the prompt, which include the forming bar. `false` for HOLD; **omitted** when either SMA is unavailable |
+| `counterTrend` | BUY with the price below both the 50D and 200D SMA, or SELL with it above both, decided from the three figures **as printed in that prompt**, so it cannot contradict the prompt's own sentence. (It used the last completed close until 2026-12-16, when AMD read `true` at a live price above its 200D.) `false` for HOLD; **omitted** when either SMA is unavailable |
 
 `levelUnsourced` skips numbers that name a window (*"20-session high"*, *"50D"*, *"52W"*) and
 percentages (*"under 4.80%"*). Blind spot: a bare number after any word that is not a level word is
@@ -571,7 +592,7 @@ not. All three endpoints ship the plan through one function, `planWire()`:
 
 | endpoint | `plan` |
 |---|---|
-| `GET /api/watchlist/batch`, each row | `state · side · stop · stopBasis · issuedPt · reentry · priorStop · breachPt · breachExtreme · closedThrough · stopHistory · checkedThrough · asOf`, plus the row's own `changedSince` / `basisAfterStop` / `flags`. No `lastCall` / `prevCall` |
+| `GET /api/watchlist/batch`, each row | `state · side · stop · stopBasis · refKind · issuedPt · reentry · priorStop · breachPt · breachExtreme · closedThrough · stopHistory · checkedThrough · asOf`, plus the row's own `changedSince` / `basisAfterStop` / `flags`. No `lastCall` / `prevCall` |
 | `GET /api/analysis/:ticker` | the same block plus every other stored field, `lastCall` and `prevCall` included |
 | `POST /api/ai/synthesis/:ticker` | the same as `GET /api/analysis`, beside `analysis` |
 

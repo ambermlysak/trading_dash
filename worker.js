@@ -1480,7 +1480,7 @@ function computeSR(highs, lows) {
  * the ratchet honest. A tightened stop applies to sessions AFTER the session it
  * was computed from; re-testing every bar since issue against today's tighter
  * stop would "breach" on a low that was above the stop in force that day.
- * `checkedThrough` starts at the reference session (`refPt`) and advances only
+ * `checkedThrough` starts at the last completed session and advances only
  * over COMPLETED bars, so a forming bar is re-tested on the next pass and its
  * final low is never skipped. The forming bar IS tested — a traded low is a
  * traded low — it just never advances the cursor.
@@ -1594,26 +1594,33 @@ function planAtr(completed, period = PLAN_ATR_PERIOD) {
 }
 
 /** The stop a plan would be issued with today. BUY: refClose − 2 × ATR14; SELL:
- *  refClose + 2 × ATR14; refClose = the last COMPLETED close. No ATR → no stop,
- *  stated: `stop: null` plus `stopReason`. Never invented from another figure. */
-function planStopFor(side, completed) {
-  const ref = Array.isArray(completed) && completed.length ? completed[completed.length - 1] : null;
+ *  refClose + 2 × ATR14. refClose = the last COMPLETED close (`refKind: 'close'`),
+ *  unless `live` ({price, pt}) is given, which only a MID-SESSION ISSUE does: then it
+ *  is the price the model was shown (`refKind: 'live'`, `refPt` = the issue date).
+ *  Without that, AMD bought at 456.62 took its stop from the prior close, 415.79,
+ *  and sat 25% away (2026-12-16). ATR14 is completed sessions either way. No ATR →
+ *  no stop, stated: `stop: null` plus `stopReason`. Never invented. */
+function planStopFor(side, completed, live = null) {
+  const last = Array.isArray(completed) && completed.length ? completed[completed.length - 1] : null;
+  const ref  = Number.isFinite(live?.price) ? { c: planR(live.price), d: live.pt, kind: 'live' }
+    : last ? { c: last.c, d: last.d, kind: 'close' } : null;
   if (!PLAN_SIDES.includes(side)) {
-    return { stop: null, refClose: null, refPt: null, atr14: null, stopBasis: null, stopReason: 'HOLD carries no plan' };
+    return { stop: null, refClose: null, refKind: null, refPt: null, atr14: null, stopBasis: null, stopReason: 'HOLD carries no plan' };
   }
   if (!ref) {
-    return { stop: null, refClose: null, refPt: null, atr14: null, stopBasis: null,
+    return { stop: null, refClose: null, refKind: null, refPt: null, atr14: null, stopBasis: null,
       stopReason: 'no completed session to take a reference close from' };
   }
   const a = planAtr(completed);
   if (a.atr == null) {
-    return { stop: null, refClose: planR(ref.c), refPt: ref.d, atr14: null, stopBasis: null, stopReason: a.reason };
+    return { stop: null, refClose: planR(ref.c), refKind: ref.kind, refPt: ref.d, atr14: null, stopBasis: null, stopReason: a.reason };
   }
   const sign = side === 'BUY' ? -1 : 1;
   const stop = planR(ref.c + sign * PLAN_STOP_ATR_MULT * a.atr);
   return {
-    stop, refClose: planR(ref.c), refPt: ref.d, atr14: planR(a.atr, 4),
-    stopBasis: `refClose ${planFmt(ref.c)} (${ref.d}) ${sign < 0 ? '−' : '+'} ${PLAN_STOP_ATR_MULT} × ATR14 ${planFmt(a.atr)}`,
+    stop, refClose: planR(ref.c), refKind: ref.kind, refPt: ref.d, atr14: planR(a.atr, 4),
+    stopBasis: `${ref.kind === 'live' ? `live price ${planFmt(ref.c)} at issue` : `refClose ${planFmt(ref.c)} (${ref.d})`}`
+      + ` ${sign < 0 ? '−' : '+'} ${PLAN_STOP_ATR_MULT} × ATR14 ${planFmt(a.atr)}`,
     stopReason: null,
   };
 }
@@ -1641,7 +1648,7 @@ function planWire(raw, { error = null, full = false } = {}) {
   if (!p) return { state: 'unknown', reason: `the stored plan record is not readable as schema ${PLAN_SCHEMA}` };
   return {
     ...(full ? p : {}),
-    state: p.state, side: p.side ?? null, stop: p.stop ?? null, stopBasis: p.stopBasis ?? null,
+    state: p.state, side: p.side ?? null, stop: p.stop ?? null, stopBasis: p.stopBasis ?? null, refKind: p.refKind ?? null,
     issuedPt: p.issuedPt ?? null, reentry: p.reentry ?? false, priorStop: p.priorStop ?? null,
     breachPt: p.breachPt ?? null, breachExtreme: p.breachExtreme ?? null, closedThrough: p.closedThrough ?? null,
     stopHistory: p.stopHistory ?? [], checkedThrough: p.checkedThrough ?? null, asOf: p.updatedTs ?? null,
@@ -1792,16 +1799,23 @@ function planApplyRating(evaluated, rating, bars, ctx = {}) {
   const state = p?.state ?? 'none';
   const today = ctx.todayPt ?? null;
   const stamp = obj => ({ ...obj, schema: PLAN_SCHEMA, evaluatedPt: today, updatedTs: ctx.nowMs ?? null });
-  const { completed } = planSplitBars(bars, ctx);
+  const { completed, partial } = planSplitBars(bars, ctx);
 
   const issue = (extra = {}) => {
-    const s = planStopFor(side, completed);
+    // Mid-session the reference is the price the prompt showed: the live quote, else
+    // the forming bar's close (`tickerEvidence`'s own fallback). Neither → the close.
+    const inSession = planSessionInProgress(ctx);
+    const livePx = !inSession ? null : Number.isFinite(ctx.livePrice) ? ctx.livePrice : (partial?.c ?? null);
+    const s = planStopFor(side, completed, livePx != null ? { price: livePx, pt: today } : null);
+    // The breach cursor follows the BARS, not the reference: for a live reference
+    // `refPt` is today, and starting there would skip the issue day's close test.
+    const lastBar = completed.length ? completed[completed.length - 1].d : null;
     return stamp({
-      side, state: 'open', issuedPt: today, issuedInSession: planSessionInProgress(ctx), refPt: s.refPt, refClose: s.refClose, atr14: s.atr14,
+      side, state: 'open', issuedPt: today, issuedInSession: inSession, refPt: s.refPt, refClose: s.refClose, refKind: s.refKind, atr14: s.atr14,
       stop: s.stop, stopBasis: s.stopBasis, stopReason: s.stopReason,
       // Issued after the close: the whole issue-day session predates the plan, so the
       // cursor starts past it whether or not its bar is in the payload.
-      checkedThrough: s.refPt != null && planAfterClose(ctx) ? today : s.refPt, ratchetPt: today,
+      checkedThrough: lastBar != null && planAfterClose(ctx) ? today : lastBar, ratchetPt: today,
       stopHistory: s.stop != null ? [{ pt: today, stop: s.stop, basis: s.stopBasis, kind: 'issue' }] : [],
       reentry: false, priorStop: null, superseded: null,
       breachPt: null, breachExtreme: null, breachClose: null, breachPartial: null, closedThrough: null,
@@ -7310,6 +7324,8 @@ const ANALYSIS_BASIS_AFTER_STOP = ['not_applicable', 'changed', 'unchanged_wait'
 const ANALYSIS_HEADLINES_MAX    = 8;
 const ANALYSIS_LEVEL_TOL_PCT    = 0.5;    // a cited level within 0.5% of a supplied one is sourced
 const ANALYSIS_TTL              = 172_800; // analysis:{TICKER} retention — unchanged, 2d
+const SMA_DIR_SESSIONS          = 5;      // an average's direction is read over this many completed sessions
+const SMA_DIR_FLAT_PCT          = 0.1;    // a change smaller than this is "flat"
 
 /** Price, 52-week band, RSI, the 20-session range, 50D/200D SMA and their
  *  relation, 1D/1W/1M/3M/1Y momentum and relative volume — from INDEX-ALIGNED
@@ -7355,12 +7371,22 @@ function tickerEvidence(chartResult, clock = {}) {
     ? "Today's volume is not supplied; do not characterise today's move by volume." : null;
   const versus = (p, a, b) => (p == null || a == null || b == null) ? null
     : (p < a && p < b) ? 'below-both' : (p > a && p > b) ? 'above-both' : 'between';
-  const trend  = versus(price, s50, s200);
-  // For the counterTrend flag only: the last COMPLETED close against SMAs of
-  // completed closes, so one session's answer does not move with a forming bar.
+  // From the figures AS PRINTED below. The counterTrend flag reads this same answer,
+  // so neither the sentence nor the flag can contradict the numbers the model saw.
+  const shown  = v => v == null ? null : Number(planFmt(v));
+  const trend  = versus(shown(price), shown(s50), shown(s200));
+  // Direction of each average over the last 5 COMPLETED sessions: its value at the
+  // last completed close against its value 5 sessions earlier. Under 0.1% is flat.
   const cc     = completed.map(b => b.c);
-  const smaC   = n => cc.length >= n ? cc.slice(-n).reduce((a, b) => a + b, 0) / n : null;
-  const closeTrend = versus(cc.length ? cc[cc.length - 1] : null, smaC(50), smaC(200));
+  const smaDirOf = n => {
+    if (cc.length < n + SMA_DIR_SESSIONS) return { dir: null, from: null, to: null };
+    const avg = end => cc.slice(end - n, end).reduce((a, b) => a + b, 0) / n;
+    const to = avg(cc.length), from = avg(cc.length - SMA_DIR_SESSIONS), chg = (to - from) / from * 100;
+    return { dir: Math.abs(chg) < SMA_DIR_FLAT_PCT ? 'flat' : chg > 0 ? 'rising' : 'falling', from, to };
+  };
+  const smaDir = { s50: smaDirOf(50), s200: smaDirOf(200) };
+  const dirTxt = d => d.dir ? `, ${d.dir} over the last ${SMA_DIR_SESSIONS} completed sessions`
+    : ', direction not available (too few completed sessions)';
   const m = { d1: pct(price, at(1)), w1: pct(price, at(5)), m1: pct(price, at(21)),
               m3: pct(price, at(63)), y1: pct(price, at(252)) };
   const $ = v => `$${planFmt(v)}`;
@@ -7369,8 +7395,8 @@ function tickerEvidence(chartResult, clock = {}) {
     price != null && `Price ${$(price)}`,
     w52l != null && w52h != null && `52W range ${$(w52l)}–${$(w52h)}${bandPos != null ? ` (sitting ${bandPos}% up the band)` : ''}`,
     rsi != null && `RSI(14) ${rsi}`,
-    s50 != null && `50D SMA ${$(s50)}`,
-    s200 != null && `200D SMA ${$(s200)}`,
+    s50 != null && `50D SMA ${$(s50)}${dirTxt(smaDir.s50)}`,
+    s200 != null && `200D SMA ${$(s200)}${dirTxt(smaDir.s200)}`,
     s50 != null && s200 != null && `50D is ${pct(s50, s200) >= 0 ? 'above' : 'below'} 200D by ${Math.abs(pct(s50, s200))}%`,
     trend === 'below-both' && 'Price is below both the 50D and 200D SMA',
     trend === 'above-both' && 'Price is above both the 50D and 200D SMA',
@@ -7397,7 +7423,7 @@ function tickerEvidence(chartResult, clock = {}) {
   ].filter(([, v]) => fin(v) != null).map(([label, value]) => ({ label, value }));
 
   return {
-    bars, price, livePrice: fin(meta.regularMarketPrice), w52h, w52l, bandPos, rsi, sr, sr5, s50, s200, trend, closeTrend, momentum: m, rvol, levels,
+    bars, price, livePrice: fin(meta.regularMarketPrice), w52h, w52l, bandPos, rsi, sr, sr5, s50, s200, smaDir, trend, momentum: m, rvol, levels,
     technicals: ['TECHNICALS AND PRICE ACTION', priceCtx ? priceCtx + '.' : 'Unavailable.', rangeCtx].filter(Boolean).join('\n'),
     momentumBlock: [`MOMENTUM\n${momentumCtx || 'Unavailable.'}`, volNote].filter(Boolean).join('\n'),
   };
@@ -7583,7 +7609,7 @@ function analysisMislabelled(text, levels, field) {
 /** POST-MODEL flags. None of them alters the rating; the record is stored as the
  *  model wrote it, with these beside it. */
 const ANALYSIS_CONFIDENCE_SUSPECT_MAX = 10;   // a 0-10 answer to a 0-100 question looks like this
-function analysisFlags(result, { plan, levels, closeTrend = null }) {
+function analysisFlags(result, { plan, levels, trend = null }) {
   const rec = typeof result?.recommendation === 'string' ? result.recommendation : '';
   const changed = typeof result?.changedSince === 'string' ? result.changedSince.trim() : '';
   const saysNothing = !changed || ANALYSIS_NOTHING_RX.test(changed);
@@ -7598,10 +7624,11 @@ function analysisFlags(result, { plan, levels, closeTrend = null }) {
                             ...analysisMislabelled(result?.summary, levels, 'summary')];
   const stopInCall = /\bstop(?:s|ped|-loss|\s+loss|\s+out)?\b/i.test(rec);
   const confidenceScaleSuspect = Number.isFinite(result?.confidence) && result.confidence <= ANALYSIS_CONFIDENCE_SUSPECT_MAX;
-  // A computed fact, not a judgment: never fed back to the model. Omitted, not
-  // false, when either SMA is unavailable.
-  const counterTrend = closeTrend == null ? null
-    : (result?.rating === 'BUY' && closeTrend === 'below-both') || (result?.rating === 'SELL' && closeTrend === 'above-both');
+  // A computed fact, not a judgment: never fed back to the model. `trend` is the
+  // prompt's own answer, from its printed price and SMAs. Omitted, not false, when
+  // either SMA is unavailable.
+  const counterTrend = trend == null ? null
+    : (result?.rating === 'BUY' && trend === 'below-both') || (result?.rating === 'SELL' && trend === 'above-both');
   return { reentryUnexplained, levelUnsourced, levelMislabelled, stopInCall, confidenceScaleSuspect,
            ...(counterTrend == null ? {} : { counterTrend }) };
 }
@@ -7611,8 +7638,9 @@ function analysisFinalize(result, pc, evidence, clock) {
   const bars = evidence?.bars || [];
   // An unreadable plan record is left alone, never overwritten by a fresh issue.
   const plan = pc.planError ? null
-    : planWithCall(planApplyRating(pc.evaluated, result?.rating, bars, clock), pc.priorPlan, result, bars, clock);
-  const flags = analysisFlags(result, { plan: pc.evaluated, levels: pc.levels, closeTrend: evidence?.closeTrend ?? null });
+    : planWithCall(planApplyRating(pc.evaluated, result?.rating, bars, { ...clock, livePrice: evidence?.livePrice ?? null }),
+        pc.priorPlan, result, bars, clock);
+  const flags = analysisFlags(result, { plan: pc.evaluated, levels: pc.levels, trend: evidence?.trend ?? null });
   const record = { ...result, flags, priceAtCall: evidence?.price ?? null, ts: clock.nowMs ?? Date.now() };
   return { plan, record };
 }

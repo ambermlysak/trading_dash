@@ -323,13 +323,13 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 **`plan` imports NAMED function exports** too, and hands every engine call its clock.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
-144 / 287 / 87 / 113 / 139 / 113 / 235 / 246 / 862 / 234 / 533** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 603** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan — **3,441** (plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 on
+printtape / postopen / plan — **3,514** (plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
-80 → 108 → 111 → 113 the same day, its new §8 importing the default export to drive the real batch
-and analysis handlers; the last full run that day observed 3,511 with 3 failing, all
+80 → 108 → 111 → 113 → 116 the same day, its new §8 importing the default export to drive the real batch
+and analysis handlers; the last full run that day observed 3,584 with 3 failing, all
 `earnings-timing`'s live tape; printtape 543 → 862 on 2026-09-03, the two-gate
 restructure; daily-slots 55 → 138 and longarch 241 → 246 on 2026-11-13, the post-open
 slot; postopen 234 new and daily-slots 138 → 139 on 2026-11-16, the post-open defects —
@@ -487,7 +487,9 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
   ranges are COMPLETED sessions only**, with today's forming bar on its own line; the wire
   and the watchlist batch keep their own `computeSR`, forming bar included. Any level added
   to a prompt joins the `levels` list in the same commit, or `levelUnsourced` flags a call
-  for citing it. **The relative-volume figure is the last COMPLETED session's and carries its date**:
+  for citing it. **Each SMA carries its direction over
+  the last 5 COMPLETED sessions** (`SMA_DIR_SESSIONS`, flat under `SMA_DIR_FLAT_PCT` 0.1%).
+  **The relative-volume figure is the last COMPLETED session's and carries its date**:
   undated, the model read it as today's and used it to dismiss today's move; mid-session the
   prompt also says today's volume is not supplied. **Yahoo's `debtToEquity` is a PERCENT**: label it so in every prompt. The `flags{}` sit beside the rating
   and **never alter it**. A check that lifts `readAnalysisRecord` by source must also lift
@@ -503,9 +505,13 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
   low and fabricated a stop-out); issue and re-entry are exempt. The breach scan reads bars **after `checkedThrough`** only — re-testing every bar
   since issue against a tightened stop fabricates a breach. Missing bars are
   **`unknown`, never `open`**. **Nothing purges the key** and no POST/DELETE route can
-  reach it; only the two analysis writers write it. Stop = last completed close ∓
-  `PLAN_STOP_ATR_MULT` (2) × ATR14, a width nothing has calibrated. Shape (schema 1):
-  `schema · side · state · issuedPt · issuedInSession · refPt · refClose · atr14 · stop ·
+  reach it; only the two analysis writers write it. Stop = `refClose` ∓
+  `PLAN_STOP_ATR_MULT` (2) × ATR14 of completed sessions, a width nothing has calibrated.
+  **`refClose` is the last completed close (`refKind: 'close'`), except for a plan issued or
+  re-entered MID-SESSION, where it is the price the prompt showed (`'live'`, `refPt` = the
+  issue date).** The cursor still starts at the last completed session, never at `refPt`.
+  `lastCall.refClose` stays a completed close. Shape (schema 1):
+  `schema · side · state · issuedPt · issuedInSession · refPt · refClose · refKind · atr14 · stop ·
   stopBasis · stopReason · checkedThrough · ratchetPt · stopHistory[≤10] · reentry ·
   priorStop · superseded · breachPt · breachExtreme · breachClose · breachPartial ·
   closedThrough · closedReason · closedPt · unknownReason · evaluatedPt · updatedTs ·
@@ -533,7 +539,8 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
   `reentryUnexplained`, `levelUnsourced[]`, `levelMislabelled[]` (a price beside the wrong
   supplied label, in the recommendation OR the summary), `stopInCall`, `confidenceScaleSuspect`
   (confidence ≤ `ANALYSIS_CONFIDENCE_SUSPECT_MAX`; the number is stored as returned) and
-  `counterTrend` (BUY with the last COMPLETED close below both SMAs, SELL above both;
+  `counterTrend` (BUY below both SMAs, SELL above both, **decided from the price and SMAs as
+  PRINTED in that prompt**, so it cannot contradict it;
   **omitted, not false**, without a 200D SMA).
   **Stop-out rules render only when the plan is stopped** (`analysisPlanRules`): no other
   prompt may contain "outcome" or "stopped out". `schemaEra: 'canonical-plan'` names records carrying them

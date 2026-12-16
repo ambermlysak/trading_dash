@@ -51,6 +51,8 @@
  *  27. No rule picks a rating: the trend rule, the rating definitions, stop-out rules only when
  *      stopped; counterTrend, confidenceScaleSuspect, and windows that are not levels.
  *  28. The HOLD basis, the dated volume line, levelMislabelled.
+ *  29. A mid-session issue references the live price; counterTrend reads the printed
+ *      figures; the direction of each average.
  */
 import fs from 'fs';
 import { tally, record, reportVerdict, populated } from './check-harness.mjs';
@@ -812,7 +814,7 @@ console.log('\n== 19. The issue day ============================================
   row('in progress: Christmas Day 08:00 PT', S('2026-12-25', 8), false);
 
   /* Synthetic days so the arithmetic is readable: flat 100s with a range of 2, so
-     ATR 2 and a BUY stop at 96. Today trades down to 90 early and is at 99 when
+     ATR 2 and a BUY stop at 96. Today trades down to 90 early and is at 100 when
      the plan is issued at 08:00 PT. */
   const base = line(30, 100, 0, 2, '2026-11-02');
   const D = '2026-12-14', N = '2026-12-15';
@@ -820,7 +822,7 @@ console.log('\n== 19. The issue day ============================================
   const bar = (d, l, c, h = 101) => ({ d, o: 100, h, l, c, v: 1 });
   const at8  = { todayPt: D, todayEt: D, etHour: 11, nowMs: RealDate.parse(D + 'T16:00:00Z') };
   const at11 = { todayPt: D, todayEt: D, etHour: 14, nowMs: RealDate.parse(D + 'T19:00:00Z') };
-  const issued = pass(null, [...hist, bar(D, 90, 99)], at8, A('BUY', 'x'), 99).plan;
+  const issued = pass(null, [...hist, bar(D, 90, 100)], at8, A('BUY', 'x'), 100).plan;
   console.log(`     issued 08:00 PT ${D}: stop ${issued.stop}, issuedInSession ${issued.issuedInSession}, day low so far 90`);
   row('issuedInSession recorded', issued.issuedInSession, true);
   row('stop = 100 − 2 × 2', issued.stop, 96);
@@ -849,11 +851,11 @@ console.log('\n== 19. The issue day ============================================
   const preSettled = E(preHit, [...hist, bar(D, 88, 94)], preOpen(N), 94);
   row('pre-open plan breach settles to the final low and close', `${preSettled.breachExtreme}/${preSettled.breachClose}/${preSettled.closedThrough}`, '88/94/true');
   // A re-entry issued mid-session follows the same rule.
-  const re = pass(preHit, [...hist, bar(D, 90, 99)], at8, A('BUY', 'x', { basisAfterStop: 'changed', changedSince: 'Reclaimed.' }), 99).plan;
+  const re = pass(preHit, [...hist, bar(D, 90, 100)], at8, A('BUY', 'x', { basisAfterStop: 'changed', changedSince: 'Reclaimed.' }), 100).plan;
   row('mid-session re-entry: issuedInSession true, open', `${re.state}/${re.reentry}/${re.issuedInSession}`, 'open/true/true');
   row('  ... not re-stopped by the low that stopped the first plan', E(re, [...hist, bar(D, 90, 99)], at11, 99).state, 'open');
   // SELL mirror.
-  const sell = pass(null, [...hist, bar(D, 99, 101, 110)], at8, A('SELL', 'x'), 101).plan;
+  const sell = pass(null, [...hist, bar(D, 99, 100, 110)], at8, A('SELL', 'x'), 100).plan;
   row('SELL mid-session: earlier high 110 > 104 not tested', `${sell.stop}/${E(sell, [...hist, bar(D, 99, 102, 110)], at11, 102).state}`, '104/open');
   row('SELL mid-session: live 105 > 104 stopped', E(sell, [...hist, bar(D, 99, 105, 110)], at11, 105).state, 'stopped');
 }
@@ -953,13 +955,14 @@ for (const side of ['BUY', 'SELL']) {
   row(`${side} a pre-open pass on Dec 15 tightens to the candidate`, step(p0, b0, preOpen(D1)).plan.stop, cand);
   // Issue and re-entry still set a stop mid-session.
   const iss = W.planApplyRating(null, side, view(b1), midSession(D1));
-  row(`${side} a mid-session ISSUE still sets a stop`, `${iss.stop}/${iss.issuedInSession}`, `${cand}/true`);
+  // From the live 115.5, not the Dec 14 close of 115; ATR 1.5 is unchanged.
+  row(`${side} a mid-session ISSUE still sets a stop, from the live price`, `${iss.stop}/${iss.issuedInSession}/${iss.refKind}`, `${M(115.5 - 2 * 1.5)}/true/live`);
 }
 
 console.log('\n== 24. A close through the stop on the issue day ============================\n');
 for (const side of ['BUY', 'SELL']) {
   /* Flat 100s, range 2: ATR 2, stop 96 (SELL 104, reflected about 100). Every plan
-     here is issued at 08:00 PT with price on the safe side, at 99 (SELL 101). */
+     here is issued at 08:00 PT with price at 100, the reference a mid-session issue uses. */
   const buy = side === 'BUY', M = v => buy ? v : 200 - v;
   const view = b => buy ? b : b.map(x => ({ ...x, o: M(x.o), h: M(x.l), l: M(x.h), c: M(x.c) }));
   const base = line(40, 100, 0, 2, '2026-11-02');
@@ -967,7 +970,7 @@ for (const side of ['BUY', 'SELL']) {
   const E = (p, bars, clock) => { const v = view(bars); return W.planEvaluate(p, v, { ...clock, livePrice: v.at(-1).c }); };
   const issueOn = (d, low) => {
     const hist = base.filter(b => b.d < d);
-    return { hist, p: W.planApplyRating(null, side, view([...hist, bar(d, low, 99)]), midSession(d)) };
+    return { hist, p: W.planApplyRating(null, side, view([...hist, bar(d, low, 100)]), midSession(d)) };
   };
   const say = e => `${e.state}/${e.breachPt}/${e.breachExtreme}/${e.breachClose}/${e.closedThrough}/${e.breachPartial}`;
   const D = '2026-12-14', N = '2026-12-15', N2 = '2026-12-16', N3 = '2026-12-17';
@@ -1057,7 +1060,7 @@ for (const side of ['BUY', 'SELL']) {
   // Unchanged: pre-open and mid-session issues, and a weekend issue (no session to exclude).
   const pre = W.planApplyRating(null, side, view(hist), preOpen(D));
   row(`${side} pre-open issue unchanged: the whole day is tested`, `${pre.checkedThrough}/${E(pre, back, preOpen(N)).state}`, '2026-12-11/stopped');
-  const mid = W.planApplyRating(null, side, view([...hist, bar(D, 90, 99)]), midSession(D));
+  const mid = W.planApplyRating(null, side, view([...hist, bar(D, 90, 100)]), midSession(D));
   row(`${side} mid-session issue unchanged: the close is tested`, `${mid.checkedThrough}/${E(mid, back, preOpen(N)).breachExtreme}`, `2026-12-11/${M(95)}`);
   const sat = W.planApplyRating(null, side, view(hist), afterBell('2026-12-12'));
   row(`${side} Saturday issue: cursor at Friday, Monday is tested`, `${sat.checkedThrough}/${E(sat, back, preOpen(N)).breachPt}`, `2026-12-11/${D}`);
@@ -1202,12 +1205,14 @@ console.log('\n== 27. No rule picks a rating; the two added flags; windows are n
     const rec = CT(k, r); row(`counterTrend: ${r}, close ${k}`, rec.flags.counterTrend, want); row('  ... rating as the model wrote it', rec.rating, r);
   }
   row('counterTrend: no 200D SMA → omitted, not false', 'counterTrend' in CT('short', 'BUY').flags, false);
-  // The last COMPLETED close decides, not the live bar: completed below both, live price above both.
+  // The price the prompt shows decides: completed close below both, live price above both.
   const liveUp = chart(SERIES.below); liveUp.timestamp.push(RealDate.parse('2026-12-15T17:00:00Z') / 1000);
   for (const a of Object.values(liveUp.indicators.quote[0])) if (a.length < liveUp.timestamp.length) a.push(130);
   liveUp.meta.regularMarketPrice = 130;
   const evUp = W.tickerEvidence(liveUp, midSession('2026-12-15'));
-  row('forming bar above both, last completed close below both', `${evUp.trend}/${evUp.closeTrend}`, 'above-both/below-both');
+  const pcUp = W.analysisPlanContext('X', { planRaw: null, evidence: evUp, clock: midSession('2026-12-15') });
+  const ctUp = r => W.analysisFinalize(A(r, 'x'), pcUp, evUp, midSession('2026-12-15')).record.flags.counterTrend;
+  row('live above both, last completed close below both: BUY / SELL', `${evUp.trend}/${ctUp('BUY')}/${ctUp('SELL')}`, 'above-both/false/true');
 
   const CS = c => W.analysisFlags({ rating: 'HOLD', confidence: c, recommendation: 'x' }, { plan: null, levels: [] }).confidenceScaleSuspect;
   for (const [c, want] of [[6, true], [10, true], [11, false], [62, false]]) row(`confidenceScaleSuspect at ${c}`, CS(c), want);
@@ -1278,6 +1283,106 @@ console.log('\n== 28. The HOLD basis, the dated volume line, levelMislabelled ==
   row('finalize: flagged, recommendation stored verbatim', `${rec.flags.levelMislabelled.length}/${rec.recommendation}`, `1/Wait for 20-session high $${ev15.sr5.resist.toFixed(2)}`);
 }
 
+console.log('\n== 29. Live reference at issue, counterTrend as printed, SMA direction ======\n');
+{
+  const $2 = v => '$' + (Math.round(v * 100) / 100).toFixed(2);
+  const big = n => JSON.parse(fs.readFileSync(`fixtures/plan-${n}.chart.json`, 'utf8')).chart.result[0];
+  /* AMD as Task 18 saw it at 12:24 PT on 2026-12-16: real Yahoo bars, fetched 12:30 PT,
+     with the forming bar and quote set back to the figures in that prompt. */
+  const D = '2026-12-16', MID = midSession(D), amd = big('AMD-2y-2026-12-16'), q = amd.indicators.quote[0], n = amd.timestamp.length;
+  q.close[n - 1] = 456.62; q.low[n - 1] = 429.73; q.high[n - 1] = 458.28; amd.meta.regularMarketPrice = 456.62;
+  const run = (chart, clock, rating, planRaw = null) => { const ev = W.tickerEvidence(chart, clock), pc = W.analysisPlanContext('AMD', { planRaw, evidence: ev, clock });
+    return { ev, pc, ...W.analysisFinalize(A(rating, 'x'), pc, ev, clock) }; };
+  const a = run(amd, MID, 'BUY');
+  row('fixture reproduces the Task 18 prompt', `${W.analysisEvidenceBlock(a.ev, a.pc).match(/Price \$[\d.]+\d/)[0]} / ${$2(a.ev.s50)} / ${$2(a.ev.s200)}`, 'Price $456.62 / $499.01 / $449.27');
+  // ATR14 by the closed form used in §2's independent check: weights, not a recursion.
+  const C = [...Array(n - 1).keys()].map(i => ({ h: q.high[i], l: q.low[i], c: q.close[i] }));
+  const tr = C.slice(1).map((b, i) => Math.max(b.h - b.l, Math.abs(b.h - C[i].c), Math.abs(b.l - C[i].c)));
+  const k = 13 / 14, rest = tr.slice(14), seed14 = tr.slice(0, 14).reduce((x, y) => x + y, 0) / 14;
+  const atr = seed14 * k ** rest.length + rest.reduce((x, v, i) => x + v * k ** (rest.length - 1 - i), 0) / 14;
+  console.log(`     old stop 344.56 (close 415.79, ${((1 - 344.56 / 456.62) * 100).toFixed(1)}% below) → new stop ${a.plan.stop} (${((1 - a.plan.stop / 456.62) * 100).toFixed(1)}% below) · ${a.plan.stopBasis}`);
+  near('the OLD stop, recomputed: 415.79 − 2 × ATR', q.close[n - 2] - 2 * atr, 344.56, 0.006);
+  near('the NEW stop: 456.62 − 2 × the same ATR', a.plan.stop, 456.62 - 2 * atr, 0.006);
+  row('stopBasis names the live price', a.plan.stopBasis, 'live price 456.62 at issue − 2 × ATR14 35.61');
+  row('refClose / refKind / refPt', `${a.plan.refClose}/${a.plan.refKind}/${a.plan.refPt}`, `456.62/live/${D}`);
+  row('cursor still at the last completed session', a.plan.checkedThrough, '2026-12-15');
+  row('refClose is the price the prompt showed', a.plan.refClose, a.record.priceAtCall);
+  row('lastCall.refClose keeps its meaning (completed close)', a.plan.lastCall.refClose, 415.79);
+  const sell = run(amd, MID, 'SELL').plan;
+  near('SELL mirror: 456.62 + 2 × ATR', sell.stop, 456.62 + 2 * atr, 0.006);
+  row('  ... basis', sell.stopBasis, 'live price 456.62 at issue + 2 × ATR14 35.61');
+
+  // The issue-day rule under a live reference. The day's low so far, 429.73, and any later low are not tested.
+  const at = live => W.planEvaluate(a.plan, a.ev.bars, { ...MID, livePrice: live });
+  const px = a.plan.stop;
+  row('same day, live above the stop: open', at(px + 0.01).state, 'open');
+  row('same day, live below the stop: stopped on the live price', `${at(px - 0.5).state}/${at(px - 0.5).breachExtreme}`, `stopped/${Math.round((px - 0.5) * 100) / 100}`);
+  const deep = [...a.ev.bars.slice(0, -1), { ...a.ev.bars.at(-1), l: 350 }];
+  row('same day, a low of 350 with live 456.62: open', W.planEvaluate(a.plan, deep, { ...MID, livePrice: 456.62 }).state, 'open');
+  const done = c => [...a.ev.bars.slice(0, -1), { ...a.ev.bars.at(-1), l: 350, c }];
+  const nx = c => W.planEvaluate(a.plan, done(c), preOpen('2026-12-17'));
+  row('next morning, closed above: open, cursor past the issue day', `${nx(450).state}/${nx(450).checkedThrough}`, `open/${D}`);
+  row('next morning, closed below: stopped on the close', `${nx(380).state}/${nx(380).breachPt}/${nx(380).breachExtreme}/${nx(380).closedThrough}`, `stopped/${D}/380/true`);
+  row('a second mid-session write leaves stop and reference alone', j(['stop', 'refClose', 'refKind', 'stopBasis'].map(f => run({ ...amd, meta: { ...amd.meta, regularMarketPrice: 470 } }, { ...MID, nowMs: MID.nowMs + 3.6e6 }, 'BUY', a.plan).plan[f])), j([a.plan.stop, 456.62, 'live', a.plan.stopBasis]));
+
+  // Re-entry mid-session: live too. Pre-open and post-close: the completed close.
+  const dead = { ...at(px - 0.5), breachPt: '2026-12-15', issuedPt: '2026-12-11' };
+  const re = run(amd, MID, 'BUY', dead).plan;
+  row('mid-session RE-ENTRY: live reference', `${re.reentry}/${re.refKind}/${re.refClose}/${re.stop}`, `true/live/456.62/${a.plan.stop}`);
+  const pre = run(trimChart(amd, '2026-12-15', amd.meta.regularMarketPrice), preOpen(D), 'BUY').plan;
+  row('pre-open issue: unchanged, the old stop', `${pre.stop}/${pre.refKind}/${pre.refPt}/${pre.stopBasis}`, '344.56/close/2026-12-15/refClose 415.79 (2026-12-15) − 2 × ATR14 35.61');
+  const post = run(amd, afterBell(D), 'BUY').plan;
+  row('post-close issue: that day\'s completed close', `${post.refClose}/${post.refKind}/${post.refPt}/${post.checkedThrough}`, `456.62/close/${D}/${D}`);
+  const noQuote = W.planApplyRating(null, 'BUY', a.ev.bars.slice(0, -1), MID);
+  row('mid-session, no quote and no forming bar: the close, and says so', `${noQuote.stop}/${noQuote.refKind}`, '344.56/close');
+  // The incident replay, pre-open passes Dec 9 to 15.
+  const rp = drive(BARS.NVDA, 'BUY', ['2026-12-09', '2026-12-10', '2026-12-11', '2026-12-14', '2026-12-15']);
+  console.log(`     NVDA replay: ${rp.seq.map(x => x.d + ' ' + x.stop).join(' · ')}`);
+  row('NVDA replay: the two stops are still 107.71 then 111.45', j([...new Set(rp.seq.map(x => x.stop))]), '[107.71,111.45]');
+  row('NVDA replay: refKind close throughout', rp.p.refKind, 'close');
+
+  // counterTrend against the figures printed in the same prompt.
+  const printed = ev => { const m = ev.technicals.match(/Price \$([\d.]+\d)\..*50D SMA \$([\d.]+\d),.*200D SMA \$([\d.]+\d),/); return m.slice(1).map(Number); };
+  const CTOF = (chart, clock, r) => { const x = run(chart, clock, r), [p, s, l] = printed(x.ev);
+    return { got: x.record.flags.counterTrend, want: r === 'BUY' ? p < s && p < l : p > s && p > l, p, s, l }; };
+  const preAmd = trimChart(amd, '2026-12-15', amd.meta.regularMarketPrice); preAmd.meta = { ...preAmd.meta, regularMarketPrice: 415.79 };
+  const hi = { ...amd, meta: { ...amd.meta, regularMarketPrice: 520 } };
+  for (const [name, c, k2, r, want] of [['AMD mid-session BUY, price above the 200D', amd, MID, 'BUY', false], ['AMD pre-open BUY, below both', preAmd, preOpen(D), 'BUY', true],
+    ['AMD SELL at 520, above both', hi, MID, 'SELL', true], ['AMD BUY at 520', hi, MID, 'BUY', false]]) {
+    const x = CTOF(c, k2, r); row(`${name} (${x.p} vs ${x.s} / ${x.l})`, x.got, want); row('  ... same answer from the printed figures', x.got, x.want);
+  }
+  // A tie at the printed precision: 499.005 prints as the 50D does, so it is not "below" it.
+  const tie = W.tickerEvidence({ ...preAmd, meta: { ...preAmd.meta, regularMarketPrice: W.tickerEvidence(preAmd, preOpen(D)).s200 - 0.0001 } }, preOpen(D));
+  const [tp, , tl] = printed(tie);
+  row(`price printed equal to the 200D (${tp} / ${tl}): not "below both"`, `${tp === tl}/${tie.trend}`, 'true/between');
+  const short = { meta: { ...amd.meta }, timestamp: amd.timestamp.slice(-150), indicators: { quote: [Object.fromEntries(Object.entries(q).map(([f, v]) => [f, v.slice(-150)]))] } };
+  row('no 200D SMA: counterTrend omitted', 'counterTrend' in run(short, MID, 'BUY').record.flags, false);
+
+  // Direction. Recomputed by prefix sums over the raw close array, completed rows only.
+  const FMT = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' });
+  for (const [s, chart, day] of [['NVDA', big('NVDA-2y-2026-12-15'), '2026-12-15'], ['AMD', amd, D], ['AAPL', load('AAPL'), '2026-12-15'], ['MSFT', load('MSFT'), '2026-12-15']]) {
+    const cl = chart.indicators.quote[0].close.filter((c, i) => c != null && FMT.format(new RealDate(chart.timestamp[i] * 1000)) < day);
+    const P = cl.reduce((acc, c) => (acc.push(acc.at(-1) + c), acc), [0]), L = cl.length;
+    const ev = W.tickerEvidence(chart, midSession(day));
+    for (const [N, key] of [[50, 's50'], [200, 's200']]) {
+      const to = (P[L] - P[L - N]) / N, from = (P[L - 5] - P[L - 5 - N]) / N, chg = (to / from - 1) * 100;
+      const want = Math.abs(chg) < 0.1 ? 'flat' : chg > 0 ? 'rising' : 'falling';
+      near(`${s} ${N}D five sessions earlier`, ev.smaDir[key].from, from, 1e-6); near(`${s} ${N}D at the last completed close`, ev.smaDir[key].to, to, 1e-6);
+      row(`${s} ${N}D direction (${chg.toFixed(3)}%)`, ev.smaDir[key].dir, want);
+      row('  ... as rendered', ev.technicals.match(new RegExp(`(?<!\\d)${N}D SMA \\$[\\d.]+\\d, (\\w+) over the last 5 completed sessions`))?.[1], want);
+    }
+  }
+  const wild = JSON.parse(JSON.stringify(amd)); wild.indicators.quote[0].close[n - 1] = 9999;
+  row('the forming bar does not move it', j(W.tickerEvidence(wild, MID).smaDir), j(a.ev.smaDir));
+  const mkc = cl => ({ meta: { regularMarketPrice: cl.at(-1) }, timestamp: cl.map((_, i) => RealDate.parse('2026-12-14T21:00:00Z') / 1000 - (cl.length - 1 - i) * 86400),
+    indicators: { quote: [{ open: cl, high: cl, low: cl, close: cl, volume: cl.map(() => 1) }] } });
+  const dir50 = last => W.tickerEvidence(mkc([...Array(55).fill(100), ...Array(5).fill(last)]), preOpen('2026-12-15')).smaDir.s50;
+  for (const [last, want] of [[100.99, 'flat'], [101.01, 'rising'], [99.01, 'flat'], [98.99, 'falling']])   // five closes of x move a 50D at 100 by (x − 100)/10 %
+    row(`flat threshold: five closes at ${last} (${((last - 100) / 10).toFixed(3)}%)`, dir50(last).dir, want);
+  const thin = W.tickerEvidence(mkc(Array(52).fill(100)), preOpen('2026-12-15'));
+  row('50D exists but not 5 sessions ago: says so', `${thin.smaDir.s50.dir}/${/50D SMA \$100\.00, direction not available \(too few completed sessions\)\./.test(thin.technicals)}`, 'null/true');
+}
+
 process.exit(reportVerdict({
-  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 533,
+  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 603,
 }));
