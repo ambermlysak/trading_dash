@@ -323,13 +323,13 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 **`plan` imports NAMED function exports** too, and hands every engine call its clock.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
-144 / 287 / 87 / 113 / 139 / 108 / 235 / 246 / 862 / 234 / 359** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 108 / 235 / 246 / 862 / 234 / 387** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan — **3,262** (plan 219 new on 2026-12-15 and 219 → 281 → 359 on
+printtape / postopen / plan — **3,290** (plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
 80 → 108 the same day, its new §8 importing the default export to drive the real batch
-and analysis handlers; the last full run that day observed 3,333 with 3 failing, all
+and analysis handlers; the last full run that day observed 3,360 with 3 failing, all
 `earnings-timing`'s live tape; printtape 543 → 862 on 2026-09-03, the two-gate
 restructure; daily-slots 55 → 138 and longarch 241 → 246 on 2026-11-13, the post-open
 slot; postopen 234 new and daily-slots 138 → 139 on 2026-11-16, the post-open defects —
@@ -515,7 +515,10 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
   tests that day's low/high. While that session trades, the LIVE PRICE is tested; the first
   evaluation after its bar completes, however many days later, tests its **CLOSE**, once. A
   close through is a breach dated the issue day, `closedThrough: true`; a missing issue-day
-  bar is `unknown`. Issued pre-open, the whole day counts
+  bar is `unknown`. Issued pre-open, the whole day counts. **Issued or re-entered AFTER THE
+  CLOSE, no part of that day is ever tested**: `checkedThrough` starts at the issue date,
+  by rule and not by looking for the bar, which Yahoo can omit that evening and return by
+  morning
 - **A FAILED `plan:` READ IS NOT "NO PLAN".** The writers then store no plan at all, or a
   KV blip would replace a live stop with a fresh one. On the wire (`planWire`): `null` = no
   key; a bare `{state:'unknown', reason}` = unreadable; otherwise the stored plan, **as of

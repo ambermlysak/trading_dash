@@ -392,8 +392,8 @@ already ran, the once-per-date rule still holds and the post-close write changes
 Issue and re-entry are not ratchets and still set a stop at any hour.
 
 **The breach.** BUY breached when a bar's low `< stop`, SELL when its high `> stop`. The
-scan covers bars **after `checkedThrough`**, which starts at the reference session and
-advances over completed bars only. That cursor is what makes the ratchet honest: a
+scan covers bars **after `checkedThrough`**, which starts at the reference session (at the
+issue date for a post-close issue) and advances over completed bars only. That cursor is what makes the ratchet honest: a
 tightened stop applies to sessions after the one it was computed from, so re-testing
 every bar since issue against today's tighter stop would "breach" on a low that was
 above the stop in force that day. **The forming bar IS tested** (a traded low is a traded
@@ -445,6 +445,13 @@ is missing the plan is `unknown` with a reason until it returns. From the next s
 normal bar test applies. Issued pre-open, the whole issue-day bar counts. A re-entry issued
 mid-session follows the same rule.
 
+**Issued after the close (2026-12-16, `planAfterClose`).** A plan issued or re-entered once
+the session has closed never tests any part of that day, low, high or close: the session was
+over before the plan existed. `checkedThrough` starts at the **issue date** whether or not
+that day's bar is in the payload, so a bar Yahoo omits in the evening and returns by morning
+cannot stop the plan out. Testing starts with the next session. `refPt` still names the
+session the stop was computed from, which is the prior one when the bar was missing.
+
 **A breach caught mid-session settles later.** It is stored with `breachPartial: true` and
 `closedThrough: null`; the first pass that sees that session's completed bar fills in the
 close, `closedThrough` and the final extreme. The state stays `stopped` either way.
@@ -458,9 +465,6 @@ and nothing is reconstructed: the block says plan tracking began on that date.
 **Known gaps.**
 - After a mid-session issue, a trade through the stop that recovers before the next
   evaluation **that day** is not seen.
-- A plan **issued after the close** while that day's bar is missing from the payload takes
-  the prior session as its reference, so the next pass tests that day's whole bar, which
-  traded before the plan existed. The ratchet refuses in this case; issue does not.
 - The stored state is **as of the last write** (`asOf`). No endpoint re-tests it, so a stop
   traded through at 10am reads `open` on the watchlist until the next analysis runs.
 - **Early closes** are not modelled (the same gap as `scheduled()`): after a 1:00pm ET

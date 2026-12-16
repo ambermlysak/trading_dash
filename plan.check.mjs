@@ -46,6 +46,7 @@
  *  22. The NVDA replay, Dec 9 → Dec 15, with prevCall on each day.
  *  23. The ratchet is never applied mid-session; a post-close write uses that day's bar.
  *  24. The issue day's CLOSE is tested once its bar has completed, BUY and SELL.
+ *  25. A plan issued or re-entered after the close never tests the issue day.
  */
 import fs from 'fs';
 import { tally, record, reportVerdict, populated } from './check-harness.mjs';
@@ -1010,6 +1011,52 @@ for (const side of ['BUY', 'SELL']) {
   row(`${side} Friday issue, close held: Monday open, cursor at Friday`, `${fo.state}/${fo.checkedThrough}`, `open/${F}`);
 }
 
+console.log('\n== 25. Issued after the close: the issue day is never tested =================\n');
+for (const side of ['BUY', 'SELL']) {
+  /* Flat 100s, range 2: stop 96 from the prior session (SELL 104, reflected about 100). */
+  const buy = side === 'BUY', M = v => buy ? v : 200 - v;
+  const view = b => buy ? b : b.map(x => ({ ...x, o: M(x.o), h: M(x.l), l: M(x.h), c: M(x.c) }));
+  const bar = (d, l, c, h = 101) => ({ d, o: 100, h, l, c, v: 1 });
+  const E = (p, bars, clock) => { const v = view(bars); return W.planEvaluate(p, v, { ...clock, livePrice: v.at(-1).c }); };
+  const D = '2026-12-14', N = '2026-12-15', N2 = '2026-12-16';
+  const hist = line(40, 100, 0, 2, '2026-11-02').filter(b => b.d < D);
+
+  // The bar is missing at issue; by morning it is back, low 90 AND close 95 through the stop.
+  const p = W.planApplyRating(null, side, view(hist), afterBell(D));
+  row(`${side} bar missing at issue: reference is the prior session`, `${p.stop}/${p.refPt}/${p.issuedInSession}`, `${M(96)}/2026-12-11/false`);
+  row(`${side}   ... cursor starts at the issue date`, p.checkedThrough, D);
+  const back = [...hist, bar(D, 90, 95)];
+  const next = E(p, back, preOpen(N));
+  row(`${side}   ... low 90 and close 95 through 96: open on the next pass`, `${next.state}/${next.breachPt}`, 'open/null');
+  row(`${side}   ... and later the same evening`, E(p, back, afterBell(D)).state, 'open');
+  row(`${side}   ... and two sessions on`, E(p, [...back, bar(N, 98, 100)], preOpen(N2)).state, 'open');
+  const hit = E(next, [...back, bar(N, 95.5, 97)], preOpen(N2));
+  row(`${side}   ... the next session through the stop: stopped, dated it`, `${hit.state}/${hit.breachPt}/${hit.breachExtreme}/${hit.closedThrough}`, `stopped/${N}/${M(95.5)}/false`);
+  const skip = E(p, [...back, bar(N, 95.5, 97)], preOpen(N2));
+  row(`${side}   ... the same with no pass in between`, `${skip.state}/${skip.breachPt}`, `stopped/${N}`);
+
+  // The bar is present at issue: the reference close is that day's close.
+  const there = [...hist, bar(D, 90, 98)];
+  const q = W.planApplyRating(null, side, view(there), afterBell(D));
+  row(`${side} bar present at issue: reference and cursor are that day`, `${q.refPt}/${q.checkedThrough}`, `${D}/${D}`);
+  row(`${side}   ... same low 90 through the stop: open`, `${buy ? 90 < q.stop : 110 > q.stop}/${E(q, there, preOpen(N)).state}`, 'true/open');
+  const qh = E(q, [...there, bar(N, 90, 97)], preOpen(N2));
+  row(`${side}   ... the next session through it: stopped`, `${qh.state}/${qh.breachPt}`, `stopped/${N}`);
+
+  // A re-entry after the close follows the same rule.
+  const dead = E(W.planApplyRating(null, side, view(hist), preOpen(D)), back, afterBell(D));
+  const re = W.planApplyRating(dead, side, view(hist), afterBell(D));
+  row(`${side} post-close RE-ENTRY, bar missing: open on the next pass`, `${dead.state}/${re.reentry}/${E(re, back, preOpen(N)).state}`, 'stopped/true/open');
+
+  // Unchanged: pre-open and mid-session issues, and a weekend issue (no session to exclude).
+  const pre = W.planApplyRating(null, side, view(hist), preOpen(D));
+  row(`${side} pre-open issue unchanged: the whole day is tested`, `${pre.checkedThrough}/${E(pre, back, preOpen(N)).state}`, '2026-12-11/stopped');
+  const mid = W.planApplyRating(null, side, view([...hist, bar(D, 90, 99)]), midSession(D));
+  row(`${side} mid-session issue unchanged: the close is tested`, `${mid.checkedThrough}/${E(mid, back, preOpen(N)).breachExtreme}`, `2026-12-11/${M(95)}`);
+  const sat = W.planApplyRating(null, side, view(hist), afterBell('2026-12-12'));
+  row(`${side} Saturday issue: cursor at Friday, Monday is tested`, `${sat.checkedThrough}/${E(sat, back, preOpen(N)).breachPt}`, `2026-12-11/${D}`);
+}
+
 process.exit(reportVerdict({
-  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 359,
+  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 387,
 }));

@@ -1503,6 +1503,11 @@ function computeSR(highs, lows) {
  * BLIND SPOT: an intraday trade through the stop after a mid-session issue that
  * recovers before the next evaluation that day is not seen.
  *
+ * ISSUED AFTER THE CLOSE (2026-12-16). That session is over before the plan exists,
+ * so no part of its bar is ever tested, low, high or close. `checkedThrough` starts
+ * at the ISSUE DATE by rule, not by looking for the bar: Yahoo can omit the day's
+ * bar that evening and return it by morning, and `refPt` is then the prior session.
+ *
  * THE RATCHET IS NEVER APPLIED MID-SESSION (2026-12-16, `planMayRatchet`). A stop
  * tightened at 11am would be tested against that day's whole bar, so a low from
  * before the tightening would read as a breach, indistinguishable from a real
@@ -1655,6 +1660,14 @@ function planSessionInProgress(ctx = {}) {
     && min >= POSTOPEN_OPEN_PT_MIN && min < MOOD_PRECLOSE_PT_HOUR * 60;
 }
 
+/** Has the cash session of PT date `ctx.todayPt` already closed? False on a day
+ *  with no session, so a weekend write is neither mid-session nor post-close. */
+function planAfterClose(ctx = {}) {
+  const min = ptMinutesOfDay(ctx.nowMs);
+  return min != null && !!ctx.todayPt && min >= MOOD_PRECLOSE_PT_HOUR * 60
+    && tradingDayStatus(ctx.todayPt, isoDow(ctx.todayPt)).open;
+}
+
 /** May this write tighten (or first set) an already-open plan's stop? Never while
  *  the session is trading: see THE RATCHET IS NEVER APPLIED MID-SESSION above.
  *  After the close it needs that day's completed bar. Without it the candidate
@@ -1662,10 +1675,7 @@ function planSessionInProgress(ctx = {}) {
  *  pass would test today's whole bar against a stop set after it had traded. */
 function planMayRatchet(completed, ctx = {}) {
   if (planSessionInProgress(ctx)) return false;
-  const min = ptMinutesOfDay(ctx.nowMs);
-  const afterClose = min != null && ctx.todayPt && min >= MOOD_PRECLOSE_PT_HOUR * 60
-    && tradingDayStatus(ctx.todayPt, isoDow(ctx.todayPt)).open;
-  return !afterClose || completed[completed.length - 1]?.d === ctx.todayPt;
+  return !planAfterClose(ctx) || completed[completed.length - 1]?.d === ctx.todayPt;
 }
 
 /** Scan the bars after `checkedThrough` for a trade through the stop. `ctx`
@@ -1789,7 +1799,9 @@ function planApplyRating(evaluated, rating, bars, ctx = {}) {
     return stamp({
       side, state: 'open', issuedPt: today, issuedInSession: planSessionInProgress(ctx), refPt: s.refPt, refClose: s.refClose, atr14: s.atr14,
       stop: s.stop, stopBasis: s.stopBasis, stopReason: s.stopReason,
-      checkedThrough: s.refPt, ratchetPt: today,
+      // Issued after the close: the whole issue-day session predates the plan, so the
+      // cursor starts past it whether or not its bar is in the payload.
+      checkedThrough: s.refPt != null && planAfterClose(ctx) ? today : s.refPt, ratchetPt: today,
       stopHistory: s.stop != null ? [{ pt: today, stop: s.stop, basis: s.stopBasis, kind: 'issue' }] : [],
       reentry: false, priorStop: null, superseded: null,
       breachPt: null, breachExtreme: null, breachClose: null, breachPartial: null, closedThrough: null,

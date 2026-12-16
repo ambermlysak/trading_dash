@@ -143,6 +143,10 @@ known gaps by the follow-up above; neither had been seen live.
 - **The check's own clock was wrong in summer.** `preOpen()` hardcoded 14:00Z, which is 07:00
   PDT, so §3's June/July AAPL "pre-open" passes ran mid-session. Nothing read the clock before
   a ratchet, so nothing showed it until this change refused to tighten there.
+- **The same defect at issue, fixed next (§25).** A plan issued after the close while Yahoo
+  lacked that day's bar took the prior session as its reference, so the next pass tested a
+  session that had ended before the plan existed. The fix is a rule about the clock, not a
+  check for the bar: a post-close issue starts its cursor at the issue date.
 
 **The replay.** A BUY at every 06:00 PT pass, Dec 9 → Dec 15, real bars: issued 2026-12-09
 at 107.71, tightened to **111.45** on Dec 10, unchanged since, never hit, `prevCall` one
