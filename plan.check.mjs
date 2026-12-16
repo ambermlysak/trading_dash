@@ -48,6 +48,8 @@
  *  24. The issue day's CLOSE is tested once its bar has completed, BUY and SELL.
  *  25. A plan issued or re-entered after the close never tests the issue day.
  *  26. The completed-session ranges, today's line, the move since the stop-out, the added rules.
+ *  27. No rule picks a rating: the trend rule, the rating definitions, stop-out rules only when
+ *      stopped; counterTrend, confidenceScaleSuspect, and windows that are not levels.
  */
 import fs from 'fs';
 import { tally, record, reportVerdict, populated } from './check-harness.mjs';
@@ -492,7 +494,7 @@ const pc15 = W.analysisPlanContext('NVDA', { planRaw: seedC(), evidence: ev15, c
 const block15 = W.analysisEvidenceBlock(ev15, pc15);
 const nightly15 = W.buildNightlyAnalysisPrompt('NVDA', {
   evidenceBlock: block15, priorBlock: pc15.block, headlinesBlock: W.analysisHeadlinesBlock('NVDA', ['Nvidia slides as chip stocks retreat']),
-  fundCtx: 'Sector: Technology', sentimentCtx: 'Analyst mean target $180', macroCtx: '', econCtx: '', sector: 'Technology' });
+  fundCtx: 'Sector: Technology', sentimentCtx: 'Analyst mean target $180', macroCtx: '', econCtx: '', sector: 'Technology', stopped: pc15.stopped });
 const synth15 = W.buildSynthesisPrompt('NVDA', SYN_FACTS(ev15, pc15));
 {
   console.log(pc15.block.split('\n').map(l => '     | ' + l).join('\n'));
@@ -513,7 +515,7 @@ const synth15 = W.buildSynthesisPrompt('NVDA', SYN_FACTS(ev15, pc15));
   for (const r of ['- The stop is computed separately, by code, and shown beside your call. Do not state a stop level in "recommendation".',
                    '- Any price level you cite must be one of the figures supplied above.',
                    'you must say which: (1) something has changed since the stop-out',
-                   '- A BUY with price below both the 50D and 200D SMA, or a SELL above both, must name the reversal evidence']) {
+                   '- A BUY with price below both the 50D and 200D SMA, or a SELL above both, is a call against the trend.']) {
     row(`both prompts carry: ${r.slice(2, 44)}…`, nightly15.includes(r) && synth15.includes(r), true);
   }
   // Every rule that was there stays.
@@ -607,7 +609,7 @@ console.log('\n== 14. The flags, on hand-built model outputs ===================
   const fin = W.analysisFinalize({ ...base, changedSince: 'Nothing material.', recommendation: 'Buy, stop below 118' }, pc15, ev15, DEC15);
   row('finalize: rating stored as the model wrote it', fin.record.rating, 'BUY');
   row('finalize: recommendation stored verbatim', fin.record.recommendation, 'Buy, stop below 118');
-  row('finalize: flags stored beside it', j(fin.record.flags), j({ reentryUnexplained: true, levelUnsourced: [118], stopInCall: true }));
+  row('finalize: flags stored beside it', j(fin.record.flags), j({ reentryUnexplained: true, levelUnsourced: [118], stopInCall: true, confidenceScaleSuspect: false, counterTrend: true }));
   row('finalize: plan re-entered, reentry true', `${fin.plan.state}/${fin.plan.reentry}`, 'open/true');
   row('finalize: priceAtCall = the price shown', fin.record.priceAtCall, 123.62);
 }
@@ -1136,6 +1138,82 @@ console.log('\n== 26. The ranges, today so far, the move since the stop-out, the
   row('no new level on either stored record', /sr5|5-session|stopped-out/i.test(JSON.stringify(fin)), false);
 }
 
+console.log('\n== 27. No rule picks a rating; the two added flags; windows are not levels ==\n');
+{
+  const TREND = '- A BUY with price below both the 50D and 200D SMA, or a SELL above both, is a call against the trend. If you make one, say so in the summary and name what it rests on: reversal evidence in the price action, or fundamentals, valuation or news strong enough to outweigh the trend. An oversold or overbought reading alone is not reversal evidence. The trend is one input; weigh it with the rest.';
+  const DEFS = "- BUY: the evidence favours a move up that is worth acting on now or at the level you name. SELL: the evidence favours a move down, or an existing position should be exited. HOLD: no directional edge now — this covers both 'keep what you have' and 'stay out and wait'. If the call is HOLD, say in the recommendation which of the two you mean.";
+  const SCALE = '- confidence: an integer from 0 to 100.';
+  const OUT3 = '(1) something has changed since the stop-out that supports a new entry — name it; (2) the thesis stands but nothing has changed — rate HOLD and name the supplied level that would make it actionable; (3) the evidence itself has turned — name which evidence.';
+  const count = (x, y) => x.split(y).length - 1;
+  const both = pc => {
+    const block = W.analysisEvidenceBlock(ev15, pc);
+    return [W.buildNightlyAnalysisPrompt('NVDA', { evidenceBlock: block, priorBlock: pc.block, headlinesBlock: W.analysisHeadlinesBlock('NVDA', []),
+      fundCtx: '', sentimentCtx: '', macroCtx: '', econCtx: '', sector: null, stopped: pc.stopped }), W.buildSynthesisPrompt('NVDA', SYN_FACTS(ev15, pc))];
+  };
+  const CTX = o => W.analysisPlanContext('NVDA', { evidence: ev15, clock: DEC15, ...o });
+  // Every plan state that is not a stop-out. Each is confirmed before its prompts are read.
+  const cases = {
+    none:       [CTX({ planRaw: null }), 'none'],
+    open:       [CTX({ planRaw: seedC({ stop: 50 }) }), 'open'],
+    'open re-entry': [CTX({ planRaw: seedC({ stop: 50, reentry: true, priorStop: { side: 'BUY', stop: 124, issuedPt: '2026-12-09', breachPt: '2026-12-10', breachExtreme: 120 } }) }), 'open'],
+    closed:     [CTX({ planRaw: seedC({ state: 'closed', closedPt: '2026-12-14', closedReason: 'the rating changed' }) }), 'closed'],
+    unknown:    [W.analysisPlanContext('NVDA', { planRaw: seedC(), evidence: { ...ev15, bars: [] }, clock: DEC15 }), 'unknown'],
+  };
+  const BAD = /outcome|stopped out/i;
+  for (const [name, [pc, want]] of Object.entries(cases)) {
+    const [n, y] = both(pc);
+    row(`${name}: state`, pc.evaluated?.state ?? 'none', want);
+    row(`${name}: "outcome" or "stopped out" in nightly/synthesis`, `${BAD.test(n)}/${BAD.test(y)}`, 'false/false');
+    row(`${name}: basisAfterStop is stated as not_applicable`, [n, y].every(p => count(p, '- "basisAfterStop": "not_applicable".') === 1), true);
+  }
+  const un = both(CTX({ planRaw: null, planError: 'KV 500' }));
+  row('unreadable plan: neither word in either', un.some(p => BAD.test(p)), false);
+  const st = both(pc15);
+  row('stopped: the three outcomes, unchanged, once in each', st.map(p => count(p, OUT3)).join('/'), '1/1');
+  for (const [label, r] of [['trend rule', TREND], ['rating definitions', DEFS], ['confidence scale', SCALE]]) {
+    row(`${label}: word for word, once each, no stop-out`, both(cases.none[0]).map(p => count(p, r)).join('/'), '1/1');
+    row(`${label}: word for word, once each, stopped`, st.map(p => count(p, r)).join('/'), '1/1');
+  }
+  row('definitions come before the trend rule', [...st, ...both(cases.none[0])].every(p => p.indexOf(DEFS) < p.indexOf(TREND)), true);
+  row('the old ending is gone', st.some(p => /honest answer/.test(p)), false);
+  const rulesOf = p => p.slice(p.indexOf(DEFS)).split('\n');
+  console.log('     nightly rules, no stop-out:\n' + rulesOf(both(cases.none[0])[0]).map(l => '     | ' + l).join('\n'));
+
+  // counterTrend. SMAs recomputed here from hand-built closes, 200 bars.
+  const bar = (c, i) => ({ d: '2026-01-01', c, h: c, l: c, v: 1, i });
+  const chart = cl => ({ meta: { regularMarketPrice: cl.at(-1) }, timestamp: cl.map((_, i) => RealDate.parse('2026-12-14T21:00:00Z') / 1000 - (cl.length - 1 - i) * 86400),
+    indicators: { quote: [{ open: cl, high: cl, low: cl, close: cl, volume: cl.map(() => 1) }] } });
+  const flat = (n, v) => Array(n).fill(v);
+  const mean = (a, n) => a.slice(-n).reduce((x, y) => x + y, 0) / n;
+  const SERIES = { below: [...flat(150, 100), ...flat(49, 90), 80], between: [...flat(150, 100), ...flat(49, 80), 90],
+                   above: [...flat(150, 100), ...flat(49, 110), 120], short: [...flat(149, 100), ...flat(50, 80)] };
+  const CT = (k, rating) => { const ev = W.tickerEvidence(chart(SERIES[k]), DEC15), pc = W.analysisPlanContext('X', { planRaw: null, evidence: ev, clock: DEC15 });
+    return W.analysisFinalize(A(rating, 'x'), pc, ev, DEC15).record; };
+  for (const k of Object.keys(SERIES)) console.log(`     ${k}: close ${SERIES[k].at(-1)}, 50D ${mean(SERIES[k], 50).toFixed(2)}, 200D ${SERIES[k].length >= 200 ? mean(SERIES[k], 200).toFixed(2) : `n/a (${SERIES[k].length} bars)`}`);
+  for (const [k, r, want] of [['below', 'BUY', true], ['between', 'BUY', false], ['above', 'BUY', false], ['above', 'SELL', true],
+                              ['between', 'SELL', false], ['below', 'SELL', false], ['below', 'HOLD', false], ['above', 'HOLD', false]]) {
+    const rec = CT(k, r); row(`counterTrend: ${r}, close ${k}`, rec.flags.counterTrend, want); row('  ... rating as the model wrote it', rec.rating, r);
+  }
+  row('counterTrend: no 200D SMA → omitted, not false', 'counterTrend' in CT('short', 'BUY').flags, false);
+  // The last COMPLETED close decides, not the live bar: completed below both, live price above both.
+  const liveUp = chart(SERIES.below); liveUp.timestamp.push(RealDate.parse('2026-12-15T17:00:00Z') / 1000);
+  for (const a of Object.values(liveUp.indicators.quote[0])) if (a.length < liveUp.timestamp.length) a.push(130);
+  liveUp.meta.regularMarketPrice = 130;
+  const evUp = W.tickerEvidence(liveUp, midSession('2026-12-15'));
+  row('forming bar above both, last completed close below both', `${evUp.trend}/${evUp.closeTrend}`, 'above-both/below-both');
+
+  const CS = c => W.analysisFlags({ rating: 'HOLD', confidence: c, recommendation: 'x' }, { plan: null, levels: [] }).confidenceScaleSuspect;
+  for (const [c, want] of [[6, true], [10, true], [11, false], [62, false]]) row(`confidenceScaleSuspect at ${c}`, CS(c), want);
+  row('finalize: confidence 6 is stored as 6', W.analysisFinalize({ ...A('HOLD', 'x'), confidence: 6 }, pc15, ev15, DEC15).record.confidence, 6);
+
+  const LV = [{ label: '20-session high', value: 459.13 }, { label: '50D SMA', value: 333.79 }];
+  const U = r => j(W.analysisFlags({ rating: 'BUY', recommendation: r }, { plan: null, levels: LV }).levelUnsourced);
+  for (const [r, want] of [['Buy here; add on break above 20-session high $459.13', '[]'], ['Hold; wait for a reclaim of 5-session low', '[]'],
+                           ['Buy above 20 session high', '[]'], ['Buy on close back above 50D $333.79', '[]'], ['Buy above 200DMA', '[]'],
+                           ['Buy above 52W high', '[]'], ['Add only if the 10Y breaks under 4.80%', '[]'],
+                           ['buy at $20', '[20]'], ['Buy above 20', '[20]'], ['Buy above 50D $250', '[250]']]) row(`"${r}"`, U(r), want);
+}
+
 process.exit(reportVerdict({
-  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 432,
+  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 490,
 }));

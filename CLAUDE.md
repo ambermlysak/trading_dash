@@ -323,13 +323,13 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 **`plan` imports NAMED function exports** too, and hands every engine call its clock.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
-144 / 287 / 87 / 113 / 139 / 108 / 235 / 246 / 862 / 234 / 432** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 111 / 235 / 246 / 862 / 234 / 490** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan — **3,335** (plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 on
+printtape / postopen / plan — **3,396** (plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
-80 → 108 the same day, its new §8 importing the default export to drive the real batch
-and analysis handlers; the last full run that day observed 3,405 with 3 failing, all
+80 → 108 → 111 the same day, its new §8 importing the default export to drive the real batch
+and analysis handlers; the last full run that day observed 3,465 with 3 failing, all
 `earnings-timing`'s live tape; printtape 543 → 862 on 2026-09-03, the two-gate
 restructure; daily-slots 55 → 138 and longarch 241 → 246 on 2026-11-13, the post-open
 slot; postopen 234 new and daily-slots 138 → 139 on 2026-11-16, the post-open defects —
@@ -527,8 +527,13 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
   KV blip would replace a live stop with a fresh one. On the wire (`planWire`): `null` = no
   key; a bare `{state:'unknown', reason}` = unreadable; otherwise the stored plan, **as of
   `asOf`** — no endpoint re-tests it, so a stop hit since the last write still reads `open`
-- **The three flags** beside a rating, none of which alters it: `reentryUnexplained`,
-  `levelUnsourced[]`, `stopInCall`. `schemaEra: 'canonical-plan'` names records carrying them
+- **The five flags** beside a rating, none of which alters it or is fed back to the model:
+  `reentryUnexplained`, `levelUnsourced[]`, `stopInCall`, `confidenceScaleSuspect`
+  (confidence ≤ `ANALYSIS_CONFIDENCE_SUSPECT_MAX`; the number is stored as returned) and
+  `counterTrend` (BUY with the last COMPLETED close below both SMAs, SELL above both;
+  **omitted, not false**, without a 200D SMA).
+  **Stop-out rules render only when the plan is stopped** (`analysisPlanRules`): no other
+  prompt may contain "outcome" or "stopped out". `schemaEra: 'canonical-plan'` names records carrying them
 - **Both writers fetch `range=2y`**: 1Y momentum needs 253 bars and `1y` returns ~251.
   **Cost**: nightly **capCost 9 per ticker** (ext 4 + bindings 5), 540 at the 60-name cap;
   watchlist batch `2N + 1` KV reads, **31 at 15 symbols** (was 16), ext `2N + ceil(N/20)`
@@ -758,10 +763,10 @@ http servers left running between tasks.
 
 ## Named failure modes
 
-Sixteen failure modes are named in this repo, each from a specific incident. **The
+Seventeen failure modes are named in this repo, each from a specific incident. **The
 assertion is here; the narrative and post-mortem are in
 [`docs/failure-modes.md`](docs/failure-modes.md)** under the same heading, except the
-last seven, whose evidence is in [`docs/history.md`](docs/history.md).
+last eight, whose evidence is in [`docs/history.md`](docs/history.md).
 
 - **No hit rate goes on screen without its base rate**
 - **A single negative probe right after a deploy is UNCONFIRMED, not a failure**
@@ -812,6 +817,13 @@ last seven, whose evidence is in [`docs/history.md`](docs/history.md).
   failure reproduces, and it still says nothing. **A durable record beats a live tail**:
   a status folded into a KV record answers the question on every future occurrence,
   including the ones nobody is watching.
+- **THE PROMPT MUST NOT DO BY WORDING WHAT THE CODE IS FORBIDDEN TO DO.** Code may not
+  override, cap or rewrite a rating, and "do not rate it BUY" is a cap written in English.
+  **No rule may tell the model which rating to choose, or forbid one, on the strength of one
+  input; a rule may require it to state its basis.** The trend rule ended "outcome (2) is the
+  honest answer", and outcome (2) says rate HOLD, so a stop-out instruction reached names
+  with no stop-out: on 2026-12-16 NVDA went **BUY 62 → HOLD 68** and gave the rule back as
+  its reason ("oversold in a downtrend is not reversal evidence").
 - **A STOP RECOMPUTED DAILY FROM A TRAILING LOW IS NOT A STOP.** In a downtrend the
   20-session low moves down by construction, so the level retreats ahead of price and is
   never reported as hit. NVDA's call said *"stop below 124"* on 2026-12-14, that session

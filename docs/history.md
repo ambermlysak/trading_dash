@@ -158,6 +158,18 @@ multiple; and the only level above NVDA's price was 44% away. All four answers c
 confidence 62, which is what the model returned: neither writer defaults or clamps it, and 62
 was also the commonest figure in that morning's 33 records from the old prompt.
 
+**The rule that rated for the model, 2026-12-16** (ten calls, local, the nightly writer; eight
+names against that morning's old-prompt ratings, two with a seeded stop-out). NVDA went BUY 62
+→ HOLD 68, and its summary gave the trend rule back: "RSI 29.8 is oversold but oversold in a
+downtrend is not reversal evidence". The rule ended "outcome (2) is the honest answer", and
+outcome (2) says to rate HOLD. INTC went SELL 72 → HOLD 72 with the advice unchanged
+("Sell/avoid" → "Stay out"), because nothing defined the ratings. Three of the ten answers had
+confidence 6, as did four production records that day; the nightly prompt stated no scale.
+`levelUnsourced` read "above 20-session high" as a $20 level on two names. Fixed: the rule now
+asks for a basis and names no rating, the stop-out rules render only after a stop-out, the
+ratings and the scale are defined, and two flags were added. One answer per name: a single
+rating change is not a measured effect.
+
 **The replay.** A BUY at every 06:00 PT pass, Dec 9 → Dec 15, real bars: issued 2026-12-09
 at 107.71, tightened to **111.45** on Dec 10, unchanged since, never hit, `prevCall` one
 trading day behind throughout. The 124 in the incident was the model's number, not one this

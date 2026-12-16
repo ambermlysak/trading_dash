@@ -398,7 +398,7 @@ console.log('\n== 8. The plan on the wire - the real handlers, stubbed I/O =====
     reentry: false, priorStop: null, breachPt: '2026-12-14', breachExtreme: 123.54, breachClose: 123.62,
     closedThrough: true, unknownReason: null, updatedTs: TS, lastCall: { rating: 'BUY', ptDate: '2026-12-14' }, prevCall: null };
   const NEW_REC = { ...CANONICAL, changedSince: 'Nothing material.', basisAfterStop: 'unchanged_wait', priceAtCall: 123.62,
-    flags: { reentryUnexplained: false, levelUnsourced: [], stopInCall: false } };
+    flags: { reentryUnexplained: false, levelUnsourced: [], stopInCall: false, confidenceScaleSuspect: true, counterTrend: true } };
   const filler = Array.from({ length: 10 }, (_, i) => `F${String.fromCharCode(65 + i)}`);
   const SYMS = ['HAVE', 'NONE', 'BROKE', 'UNK', 'OLDSC', ...filler];
   const kv = mk({ 'yahoo:crumb': { crumb: 'c', cookie: '', ts: Date.now() },
@@ -435,11 +435,14 @@ console.log('\n== 8. The plan on the wire - the real handlers, stubbed I/O =====
   row('a failed plan read does not cost the row its call', S.BROKE.recommendation, CANONICAL.recommendation);
   row('a failed plan read does not queue a Claude call', body.analysisLoading, false);
   row('new record: changedSince / basisAfterStop on the row', `${S.HAVE.changedSince}/${S.HAVE.basisAfterStop}`, 'Nothing material./unchanged_wait');
-  row('new record: the three flags', j(S.HAVE.flags), j(NEW_REC.flags));
+  row('new record: every flag, confidenceScaleSuspect and counterTrend included', j(S.HAVE.flags), j(NEW_REC.flags));
+  row('batch row: confidenceScaleSuspect / counterTrend', `${S.HAVE.flags.confidenceScaleSuspect}/${S.HAVE.flags.counterTrend}`, 'true/true');
+  row('flags alter neither rating nor confidence', `${S.HAVE.rating}/${S.HAVE.confidence}`, `${CANONICAL.rating}/${CANONICAL.confidence}`);
   row('older record: omitted, not nulled', ['changedSince', 'basisAfterStop', 'flags'].some(k => k in S.NONE), false);
 
   const have = await (await call('/analysis/HAVE')).json();
   row('GET analysis: schemaEra names the new shape', have.schemaEra, 'canonical-plan');
+  row('GET analysis: the same flags', j(have.flags), j(NEW_REC.flags));
   row('GET analysis: the same thirteen plan fields', PLAN_KEYS.every(k => j(have.plan[k]) === j(S.HAVE.plan[k])), true);
   row('GET analysis: lastCall is served here', have.plan.lastCall?.rating, 'BUY');
   const none = await (await call('/analysis/NONE')).json();
@@ -465,5 +468,5 @@ console.log('\n== 8. The plan on the wire - the real handlers, stubbed I/O =====
 }
 
 process.exit(reportVerdict({
-  label: 'analysis record shape', comparisons: t.comparisons, failures: t.failures, minComparisons: 108,
+  label: 'analysis record shape', comparisons: t.comparisons, failures: t.failures, minComparisons: 111,
 }));

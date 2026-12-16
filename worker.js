@@ -7344,9 +7344,14 @@ function tickerEvidence(chartResult, clock = {}) {
   const vols   = completed.map(b => b.v).filter(v => v != null);
   const avgVol = vols.length >= 30 ? vols.slice(-30).reduce((a, b) => a + b, 0) / 30 : null;
   const rvol   = (avgVol && vols.length) ? Math.round(vols[vols.length - 1] / avgVol * 100) / 100 : null;
-  const trend  = (price == null || s50 == null || s200 == null) ? null
-    : (price < s50 && price < s200) ? 'below-both'
-    : (price > s50 && price > s200) ? 'above-both' : 'between';
+  const versus = (p, a, b) => (p == null || a == null || b == null) ? null
+    : (p < a && p < b) ? 'below-both' : (p > a && p > b) ? 'above-both' : 'between';
+  const trend  = versus(price, s50, s200);
+  // For the counterTrend flag only: the last COMPLETED close against SMAs of
+  // completed closes, so one session's answer does not move with a forming bar.
+  const cc     = completed.map(b => b.c);
+  const smaC   = n => cc.length >= n ? cc.slice(-n).reduce((a, b) => a + b, 0) / n : null;
+  const closeTrend = versus(cc.length ? cc[cc.length - 1] : null, smaC(50), smaC(200));
   const m = { d1: pct(price, at(1)), w1: pct(price, at(5)), m1: pct(price, at(21)),
               m3: pct(price, at(63)), y1: pct(price, at(252)) };
   const $ = v => `$${planFmt(v)}`;
@@ -7383,7 +7388,7 @@ function tickerEvidence(chartResult, clock = {}) {
   ].filter(([, v]) => fin(v) != null).map(([label, value]) => ({ label, value }));
 
   return {
-    bars, price, livePrice: fin(meta.regularMarketPrice), w52h, w52l, bandPos, rsi, sr, sr5, s50, s200, trend, momentum: m, rvol, levels,
+    bars, price, livePrice: fin(meta.regularMarketPrice), w52h, w52l, bandPos, rsi, sr, sr5, s50, s200, trend, closeTrend, momentum: m, rvol, levels,
     technicals: ['TECHNICALS AND PRICE ACTION', priceCtx ? priceCtx + '.' : 'Unavailable.', rangeCtx].filter(Boolean).join('\n'),
     momentumBlock: `MOMENTUM\n${momentumCtx || 'Unavailable.'}`,
   };
@@ -7476,22 +7481,40 @@ function analysisOnModelFailure(pc) {
   return pc?.evaluated && pc.evaluated.state !== 'none' ? { plan: pc.evaluated, record: null } : null;
 }
 
-/** The rules both prompts add — every existing rule in each prompt stays. */
+/* THE PROMPT MUST NOT DO BY WORDING WHAT THE CODE IS FORBIDDEN TO DO (2026-12-16).
+   The trend rule used to end "outcome (2) is the honest answer", and outcome (2)
+   says to rate HOLD: a cap on BUY written in English, applied to names with no
+   stop-out at all. NVDA went BUY 62 → HOLD 68 and gave that rule back as its reason.
+   A rule may require the model to state its basis; it may not pick a rating, or
+   forbid one, on the strength of one input.
+
+   Rating definitions: once, near the top of each prompt's rules. SELL is a
+   directional claim, so "stay out, no edge" belongs to HOLD. */
+const ANALYSIS_RATING_RULES = `- BUY: the evidence favours a move up that is worth acting on now or at the level you name. SELL: the evidence favours a move down, or an existing position should be exited. HOLD: no directional edge now — this covers both 'keep what you have' and 'stay out and wait'. If the call is HOLD, say in the recommendation which of the two you mean.`;
+const ANALYSIS_CONFIDENCE_SCALE = '- confidence: an integer from 0 to 100.';
+
+/** The rules both prompts add after their own. The stop-out rules are rendered ONLY
+ *  when the plan is stopped, so no other ticker's prompt mentions an outcome. */
+function analysisPlanRules(stopped) {
+  return [ANALYSIS_PLAN_RULES, stopped ? ANALYSIS_STOPOUT_RULES : '- "basisAfterStop": "not_applicable".'].join('\n');
+}
 const ANALYSIS_PLAN_RULES = `- The stop is computed separately, by code, and shown beside your call. Do not state a stop level in "recommendation".
 - Any price level you cite must be one of the figures supplied above. Do not introduce a level of your own.
-- A stopped-out entry is evidence, not a verdict. Re-rate from all the evidence. Then one of three things is true, and you must say which: (1) something has changed since the stop-out that supports a new entry — name it; (2) the thesis stands but nothing has changed — rate HOLD and name the supplied level that would make it actionable; (3) the evidence itself has turned — name which evidence.
-- A BUY with price below both the 50D and 200D SMA, or a SELL above both, must name the reversal evidence it rests on. If you cannot name any, outcome (2) is the honest answer.
+- A BUY with price below both the 50D and 200D SMA, or a SELL above both, is a call against the trend. If you make one, say so in the summary and name what it rests on: reversal evidence in the price action, or fundamentals, valuation or news strong enough to outweigh the trend. An oversold or overbought reading alone is not reversal evidence. The trend is one input; weigh it with the rest.
 - "changedSince": what changed versus the prior record, in one sentence. "No prior record." and "Nothing material." are valid answers.
+- Do not add outside facts or explanations — accounting effects, industry spending, anything not stated above — even if you believe them true.`;
+const ANALYSIS_STOPOUT_RULES = `- A stopped-out entry is evidence, not a verdict. Re-rate from all the evidence. Then one of three things is true, and you must say which: (1) something has changed since the stop-out that supports a new entry — name it; (2) the thesis stands but nothing has changed — rate HOLD and name the supplied level that would make it actionable; (3) the evidence itself has turned — name which evidence.
 - After a stop-out, measure changedSince from the stop-out session, not from the prior call.
-- Do not add outside facts or explanations — accounting effects, industry spending, anything not stated above — even if you believe them true.
 - "basisAfterStop": "not_applicable" when the plan state above is not a stop-out; otherwise "changed" for outcome (1), "unchanged_wait" for outcome (2), "evidence_turned" for outcome (3).`;
 
 const ANALYSIS_NOTHING_RX = /^\s*(nothing\b|no (material |meaningful |significant )?change|no prior record|none\b|unchanged\b|n\/a\b)/i;
-const ANALYSIS_LEVEL_WORD_RX = /\b(?:at|to|near|above|below|under|over|into|toward|towards|through|reclaims?|reclaiming|breaks?|breaking|from|holds?|holding)\s+(\d{1,6}(?:\.\d+)?)(?!\s*%|\s*-?\s*(?:day|d|dma|sma|week|month)\b|\d)/gi;
+const ANALYSIS_LEVEL_WORD_RX = /\b(?:at|to|near|above|below|under|over|into|toward|towards|through|reclaims?|reclaiming|breaks?|breaking|from|holds?|holding)\s+(\d{1,6}(?:\.\d+)?)(?!\s*%|\s*-?\s*(?:sessions?|days?|weeks?|months?|years?|dma|sma|[dwmy])\b|\d|\.\d)/gi;
 
 /** Every price figure a call cites: `$`-prefixed numbers, and bare numbers that
- *  follow a level word ("stop below 118" carried no `$`). BLIND SPOT: a bare
- *  number after any other word is not read as a level. */
+ *  follow a level word ("stop below 118" carried no `$`). A number that names a
+ *  WINDOW is not a level: "above 20-session high", "below 50D", "above 52W high".
+ *  Nor is a percentage: the `\.\d` guard stops "under 4.80%" backtracking to 4.
+ *  BLIND SPOT: a bare number after any other word is not read as a level. */
 function analysisLevelsCited(text) {
   const s = typeof text === 'string' ? text : '';
   const out = new Set();
@@ -7502,7 +7525,8 @@ function analysisLevelsCited(text) {
 
 /** POST-MODEL flags. None of them alters the rating; the record is stored as the
  *  model wrote it, with these beside it. */
-function analysisFlags(result, { plan, levels }) {
+const ANALYSIS_CONFIDENCE_SUSPECT_MAX = 10;   // a 0-10 answer to a 0-100 question looks like this
+function analysisFlags(result, { plan, levels, closeTrend = null }) {
   const rec = typeof result?.recommendation === 'string' ? result.recommendation : '';
   const changed = typeof result?.changedSince === 'string' ? result.changedSince.trim() : '';
   const saysNothing = !changed || ANALYSIS_NOTHING_RX.test(changed);
@@ -7512,7 +7536,13 @@ function analysisFlags(result, { plan, levels }) {
   const levelUnsourced = analysisLevelsCited(rec)
     .filter(x => !vals.some(v => Math.abs(x - v) / v * 100 <= ANALYSIS_LEVEL_TOL_PCT));
   const stopInCall = /\bstop(?:s|ped|-loss|\s+loss|\s+out)?\b/i.test(rec);
-  return { reentryUnexplained, levelUnsourced, stopInCall };
+  const confidenceScaleSuspect = Number.isFinite(result?.confidence) && result.confidence <= ANALYSIS_CONFIDENCE_SUSPECT_MAX;
+  // A computed fact, not a judgment: never fed back to the model. Omitted, not
+  // false, when either SMA is unavailable.
+  const counterTrend = closeTrend == null ? null
+    : (result?.rating === 'BUY' && closeTrend === 'below-both') || (result?.rating === 'SELL' && closeTrend === 'above-both');
+  return { reentryUnexplained, levelUnsourced, stopInCall, confidenceScaleSuspect,
+           ...(counterTrend == null ? {} : { counterTrend }) };
 }
 
 /** POST-MODEL, PURE: apply the rating to the plan and build both records. */
@@ -7521,7 +7551,7 @@ function analysisFinalize(result, pc, evidence, clock) {
   // An unreadable plan record is left alone, never overwritten by a fresh issue.
   const plan = pc.planError ? null
     : planWithCall(planApplyRating(pc.evaluated, result?.rating, bars, clock), pc.priorPlan, result, bars, clock);
-  const flags = analysisFlags(result, { plan: pc.evaluated, levels: pc.levels });
+  const flags = analysisFlags(result, { plan: pc.evaluated, levels: pc.levels, closeTrend: evidence?.closeTrend ?? null });
   const record = { ...result, flags, priceAtCall: evidence?.price ?? null, ts: clock.nowMs ?? Date.now() };
   return { plan, record };
 }
@@ -7684,7 +7714,8 @@ ${analysisHeadlinesBlock(sym, f.news || [])}
 TASK:
 Return JSON matching the provided schema.
 - rating: BUY | HOLD | SELL
-- confidence: 0-100 integer. It reflects how strongly the evidence AGREES. Genuine
+${ANALYSIS_RATING_RULES}
+${ANALYSIS_CONFIDENCE_SCALE} It reflects how strongly the evidence AGREES. Genuine
   conflict between factors means a lower number, not a hedged recommendation.
 - recommendation: the single actionable line a PM would read in a table row — the
   call plus its trigger or level, at most 14 words. No hedging both ways.
@@ -7697,7 +7728,7 @@ Return JSON matching the provided schema.
   score 0-100 (0=very bearish, 50=neutral, 100=very bullish), a note under 8 words,
   and a 2-3 sentence narrative
 - thesis: 2 paragraphs, 60-100 words total, plain prose, no bullet points
-${ANALYSIS_PLAN_RULES}
+${analysisPlanRules(pc.stopped)}
 
 Base every claim on the data above. Where a figure is marked n/a or NOT AVAILABLE,
 say so rather than estimating it.`;
@@ -15772,7 +15803,7 @@ async function refreshTickerAnalysis(ticker, env) {
     const prompt = buildNightlyAnalysisPrompt(ticker, {
       evidenceBlock: analysisEvidenceBlock(evidence, pc), priorBlock: pc.block,
       headlinesBlock: analysisHeadlinesBlock(ticker, headlines),
-      fundCtx, sentimentCtx, macroCtx, econCtx, sector,
+      fundCtx, sentimentCtx, macroCtx, econCtx, sector, stopped: pc.stopped,
     });
 
     let analysis;
@@ -15794,7 +15825,7 @@ async function refreshTickerAnalysis(ticker, env) {
  *  check can build it from fixtures and compare its price-context block with
  *  the synthesis prompt's. */
 function buildNightlyAnalysisPrompt(ticker, { evidenceBlock, priorBlock, headlinesBlock, fundCtx, sentimentCtx,
-                                             macroCtx, econCtx, sector }) {
+                                             macroCtx, econCtx, sector, stopped = false }) {
   return `You are a senior portfolio manager. Weigh ALL the evidence below for ${ticker} and commit to ONE consolidated recommendation. Do not evaluate each category in isolation — decide what actually drives this name right now, let the dominant factors outweigh the noise, and say what you would do.
 
 ${evidenceBlock}
@@ -15817,12 +15848,13 @@ ${headlinesBlock}
 
 Rules:
 - Use ONLY the evidence above. Do not introduce news, earnings dates, or world events that are not stated here — your training data is stale and this is a live position.
+${ANALYSIS_RATING_RULES}
 - Weight the macro and geopolitical backdrop by how much it actually bears on THIS name and sector${sector ? ` (${sector})` : ''}; ignore it where it does not.
 - "recommendation" is the single actionable line a PM would read in a table row: the call plus its trigger or level, at most 14 words. No hedging both ways.
 - "drivers" lists the 2-4 factors that actually decided the call, most important first, 2-5 words each, each naming its category (e.g. "Momentum: 3M +18%", "Macro: CPI risk Wed").
-- "confidence" reflects how strongly the evidence agrees. Genuine conflict between factors means a lower number, not a hedged recommendation.
+${ANALYSIS_CONFIDENCE_SCALE} It reflects how strongly the evidence agrees. Genuine conflict between factors means a lower number, not a hedged recommendation.
 - "summary" is 2-3 sentences explaining the call and naming the main thing that would invalidate it.
-${ANALYSIS_PLAN_RULES}`;
+${analysisPlanRules(stopped)}`;
 }
 
 /* ── Economic calendar endpoint ──

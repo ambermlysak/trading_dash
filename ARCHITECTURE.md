@@ -514,10 +514,18 @@ before 2026-12-15 they judged from different evidence. Now, in both:
   **stop-out session's close** (`breachClose`), or says it is not determinable while that
   session still trades.
 - **The added rules** (`ANALYSIS_PLAN_RULES`, appended after each prompt's existing rules):
-  no stop level in `recommendation`; any level cited must be a supplied figure; after a
-  stop-out, say which of the three outcomes holds; a BUY below both SMAs (SELL above both)
-  must name its reversal evidence or take outcome (2); after a stop-out, `changedSince` is
-  measured from the stop-out session; no outside facts or explanations. **There is no hard trend gate.**
+  no stop level in `recommendation`; any level cited must be a supplied figure; a BUY below
+  both SMAs (SELL above both) is a call against the trend and must say so and name its basis,
+  with no rating chosen or forbidden; no outside facts or explanations. **Only when the plan
+  is stopped** (`ANALYSIS_STOPOUT_RULES`): say which of the three outcomes holds, and measure
+  `changedSince` from the stop-out session. Any other ticker is told `basisAfterStop` is
+  `not_applicable` and its prompt never mentions an outcome.
+- **The ratings are defined by direction** (`ANALYSIS_RATING_RULES`, near the top of both rule
+  lists): BUY a move up, SELL a move down or an exit, HOLD no directional edge now, meaning
+  either "keep" or "stay out", and the recommendation must say which. SELL is a directional
+  claim because the top-3 ranking maps it to puts. Confidence is stated as 0 to 100: the
+  nightly prompt never gave a scale, and 3 of 10 live answers on 2026-12-16 came back as 6.
+- **No hard gate, in code or in wording.** **There is no hard trend gate.**
 
 **Order of operations, in both writers:** fetch bars → read `plan:` → evaluate the breach
 → build the prompt → call the model → `planApplyRating` for the returned rating →
@@ -538,8 +546,11 @@ alters the rating**; the record is stored as the model wrote it:
 | `reentryUnexplained` | the plan was stopped, the rating is the same side, and `basisAfterStop ≠ changed` or `changedSince` is empty / says nothing changed |
 | `levelUnsourced: [..]` | any `$` figure — or bare number after a level word (*"stop below 118"*) — in `recommendation` not within `ANALYSIS_LEVEL_TOL_PCT` (0.5%) of a supplied level (the evidence levels, plan figures, the prior price, analyst targets) |
 | `stopInCall` | `recommendation` mentions a stop despite the rule |
+| `confidenceScaleSuspect` | the returned confidence is ≤ 10, which looks like an answer out of 10. The number is stored as returned |
+| `counterTrend` | BUY with the last **completed** close below both the 50D and 200D SMA, or SELL with it above both. The SMAs are of completed closes too, so mid-session they can differ slightly from the two printed in the prompt, which include the forming bar. `false` for HOLD; **omitted** when either SMA is unavailable |
 
-Blind spot of `levelUnsourced`: a bare number after any word that is not a level word is
+`levelUnsourced` skips numbers that name a window (*"20-session high"*, *"50D"*, *"52W"*) and
+percentages (*"under 4.80%"*). Blind spot: a bare number after any word that is not a level word is
 not read as a level.
 
 **On the wire (additive).** `analysis:` records now also carry `changedSince`,
