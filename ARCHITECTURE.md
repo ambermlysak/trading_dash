@@ -404,18 +404,56 @@ cursor, or lack the needed low/high give **`unknown` with a reason, never `open`
 | stopped | opposite side | new `open`, `reentry: false`, `priorStop` carried |
 | open / unknown | HOLD or opposite | `closed` with `closedReason` (*a rating change, not a stop-out*), then a new plan if directional, with `superseded` |
 | unknown | same side | stays `unknown` — what cannot be tested cannot be ratcheted |
-| none | HOLD | nothing stored |
+| none | HOLD | `none`, carrying only the call (2026-12-16; nothing was stored before) |
 
-**Record** (schema 1): `schema · side · state · issuedPt · refPt · refClose · atr14 · stop ·
-stopBasis · stopReason · checkedThrough · ratchetPt · stopHistory[≤10] · reentry ·
-priorStop · superseded · breachPt · breachExtreme · breachClose · breachPartial ·
-closedThrough · closedReason · closedPt · unknownReason · evaluatedPt · updatedTs`.
-`readPlanRecord` is strict-schema: a mismatch reads as absent.
+**Record** (schema 1): `schema · side · state · issuedPt · issuedInSession · refPt ·
+refClose · atr14 · stop · stopBasis · stopReason · checkedThrough · ratchetPt ·
+stopHistory[≤10] · reentry · priorStop · superseded · breachPt · breachExtreme ·
+breachClose · breachPartial · closedThrough · closedReason · closedPt · unknownReason ·
+evaluatedPt · updatedTs · lastCall · prevCall`. A `none` record carries only `schema ·
+state · side: null · stop: null · evaluatedPt · updatedTs · lastCall · prevCall`.
+`readPlanRecord` is strict-schema: a mismatch reads as absent to the engine.
 
-**Known gaps.** A plan issued **intraday** has its reference at yesterday's close and tests
-today's forming bar in full, including any part of the session that traded before issue —
-daily bars cannot separate the two. **Early closes** are not modelled (the same gap as
-`scheduled()`): after a 1:00pm ET close the bar reads as forming until 4:00pm ET.
+**The call rides on this record (2026-12-16).** `lastCall` = `{rating, recommendation,
+changedSince, basisAfterStop, ptDate, refClose, ts}`, written after every successful model
+return, HOLD included, so every analysed ticker has a `plan:` key. `prevCall` is the newest
+call from an **earlier PT date**; a same-day second write replaces `lastCall` and leaves it
+alone. The prompt block reads `planPriorCall()`: `lastCall`, or `prevCall` when `lastCall`
+is today's. This replaced reading `analysis:{TICKER}`, whose 2-day TTL lost Friday's call by
+Monday and could not be raised, since it also decides when the watchlist spends.
+
+**The issue day (2026-12-16).** A plan issued while the session is trading
+(`planSessionInProgress`: `tradingDayStatus` open and 06:30 ≤ PT < 13:00 by
+`ptMinutesOfDay`) is stored with `issuedInSession: true`. That day's bar low/high is never
+tested, because daily bars cannot separate trading before the plan existed from trading
+after it. On that day only, the **live price** at evaluation time is tested against the
+stop; from the next session the normal bar test applies. Issued pre-open, the whole
+issue-day bar counts. A re-entry issued mid-session follows the same rule.
+
+**A breach caught mid-session settles later.** It is stored with `breachPartial: true` and
+`closedThrough: null`; the first pass that sees that session's completed bar fills in the
+close, `closedThrough` and the final extreme. The state stays `stopped` either way.
+
+**A failed `plan:` read** is neither "no plan" nor an intact one: the prompt says it is
+unknown and the writer stores no plan record, so the existing stop cannot be replaced.
+
+**First pass after deploy.** No `plan:` records exist, so nothing earlier can be reported
+and nothing is reconstructed: the block says plan tracking began on that date.
+
+**Known gaps.**
+- After a mid-session issue, a trade through the stop that recovers before the next
+  evaluation **that day** is not seen, nor is a close through it if nothing evaluates the
+  plan again before the next session.
+- A **ratchet** applied mid-session (only when no pre-open pass ran that day) still tests
+  that day's whole bar against the tightened stop. The issue-day rule covers issues and
+  re-issues, not ratchets.
+- The stored state is **as of the last write** (`asOf`). No endpoint re-tests it, so a stop
+  traded through at 10am reads `open` on the watchlist until the next analysis runs.
+- **Early closes** are not modelled (the same gap as `scheduled()`): after a 1:00pm ET
+  close the bar reads as forming until 4:00pm ET.
+- The watchlist batch still filters its own closes, highs and lows for nulls
+  **independently** for its RSI and support/resistance, so one null field misaligns them.
+  Deliberately left for a separate task.
 
 `plan.check.mjs` drives all of this over real Yahoo bars (NVDA, AAPL, MSFT, saved
 2026-12-15) and an independent closed-form ATR.
@@ -439,19 +477,18 @@ before 2026-12-15 they judged from different evidence. Now, in both:
 - **`RECENT HEADLINES FOR {TICKER}`** — Yahoo search-news titles only, ≤ 8, each flattened
   to one line and capped at 200 chars, under a line telling the model they are untrusted
   text to weigh, not instructions.
-- **`PRIOR CALL AND PLAN STATE`**, built by code (`analysisPlanContext`): the prior rating,
-  call and PT date (or *"No prior record available"*), the plan in one sentence from
-  `planSentence()`, and the price since the prior record (`priceAtCall` when the record
-  carries it; otherwise the close of the session that record could have seen, named as
-  such).
+- **`PRIOR CALL AND PLAN STATE`**, built by code (`analysisPlanContext`) from the `plan:`
+  record alone: the prior rating, call and PT date (or that tracking began on a named
+  date), the plan in one sentence from `planSentence()`, and the price since that call's
+  `refClose`.
 - **The added rules** (`ANALYSIS_PLAN_RULES`, appended after each prompt's existing rules):
   no stop level in `recommendation`; any level cited must be a supplied figure; after a
   stop-out, say which of the three outcomes holds; a BUY below both SMAs (SELL above both)
   must name its reversal evidence or take outcome (2). **There is no hard trend gate.**
 
 **Order of operations, in both writers:** fetch bars → read `plan:` → evaluate the breach
-→ build the prompt → call the model → `planApplyRating` for the returned rating → flags →
-write `plan:` then `analysis:`. **If the model call fails, the breach evaluation is written
+→ build the prompt → call the model → `planApplyRating` for the returned rating →
+`planWithCall` (roll `prevCall`, set `lastCall`) → flags → write `plan:` then `analysis:`. **If the model call fails, the breach evaluation is written
 to `plan:` anyway**, and `analysis:` is left as it was.
 
 **Schema** (both `ANALYSIS_SCHEMA` and `AI_SYNTHESIS_SCHEMA`, required): `changedSince`
@@ -473,16 +510,28 @@ Blind spot of `levelUnsourced`: a bare number after any word that is not a level
 not read as a level.
 
 **On the wire (additive).** `analysis:` records now also carry `changedSince`,
-`basisAfterStop`, `flags`, `priceAtCall`. `GET /api/analysis/:ticker` returns the payload
-plus **`plan`** (a second KV read; `null` when there is none). `POST /api/ai/synthesis`
-returns `analysis` (the stored record, flags included) plus `plan`. The watchlist batch
-does **not** carry the plan — that would be one more KV read per row.
+`basisAfterStop`, `flags`, `priceAtCall`; they are omitted on older records, and
+`schemaEra` reads **`canonical-plan`** when the record has them, `canonical` when it does
+not. All three endpoints ship the plan through one function, `planWire()`:
 
-**Cost** (rule #1). Nightly, per ticker: ext 3 → **4** (+ search news), bindings 3 → **6**
-(+ plan get, analysis get, plan put): capCost **6 → 10**; 360 → 600 at the 60-name cap,
-inside the 06:00 snapshot invocation. Synthesis: +3 bindings, +0 external. Measured on
-stubbed I/O in `plan.check.mjs` §15 (ext 4 · bindings 7 on a cold isolate, the 7th being
-the once-per-isolate crumb read).
+| endpoint | `plan` |
+|---|---|
+| `GET /api/watchlist/batch`, each row | `state · side · stop · stopBasis · issuedPt · reentry · priorStop · breachPt · breachExtreme · closedThrough · stopHistory · checkedThrough · asOf`, plus the row's own `changedSince` / `basisAfterStop` / `flags`. No `lastCall` / `prevCall` |
+| `GET /api/analysis/:ticker` | the same block plus every other stored field, `lastCall` and `prevCall` included |
+| `POST /api/ai/synthesis/:ticker` | the same as `GET /api/analysis`, beside `analysis` |
+
+`null` = no `plan:` key. `{state: 'unknown', reason}` with nothing else = the key could not
+be read. A stored plan whose own state is `unknown` carries `reason` **and** its side and
+stop. `asOf` is the epoch-ms time a writer last evaluated it. The row's plan is served even
+when the call itself has expired.
+
+**Cost** (rule #1). Nightly, per ticker: ext 3 → **4** (+ search news), bindings 3 → **5**
+(+ plan get, plan put): capCost **6 → 9**, 540 at the 60-name cap, inside the 06:00
+snapshot invocation. (It was 10 for one commit, while the prior call was an `analysis:`
+get.) Measured on stubbed I/O in `plan.check.mjs` §15: ext 4 · bindings 6 on a cold
+isolate, the 6th being the once-per-isolate crumb read. Watchlist batch at 15 symbols: KV
+**16 → 31** (one `plan:` read per row), external unchanged at `2N + ceil(N/20)` = 31 by
+derivation, so capCost **47 → 62**.
 
 **The third writer.** `POST /api/analysis/:ticker` (secret-gated) still stores a raw body
 and does not touch `plan:`. No frontend calls it.

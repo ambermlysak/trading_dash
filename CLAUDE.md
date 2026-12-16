@@ -323,11 +323,14 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 **`plan` imports NAMED function exports** too, and hands every engine call its clock.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
-144 / 287 / 87 / 113 / 139 / 80 / 235 / 246 / 862 / 234 / 219** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 108 / 235 / 246 / 862 / 234 / 281** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan — **3,094** (plan 219 new on 2026-12-15, offline on fixed
-clocks so its floor IS its fixed count; printtape 543 → 862 on 2026-09-03, the two-gate
+printtape / postopen / plan — **3,184** (plan 219 new on 2026-12-15 and 219 → 281 on
+2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
+80 → 108 the same day, its new §8 importing the default export to drive the real batch
+and analysis handlers; a full run that day observed 3,255 with 3 failing, all
+`earnings-timing`'s live tape; printtape 543 → 862 on 2026-09-03, the two-gate
 restructure; daily-slots 55 → 138 and longarch 241 → 246 on 2026-11-13, the post-open
 slot; postopen 234 new and daily-slots 138 → 139 on 2026-11-16, the post-open defects —
 `postopen` is offline on a fixed clock, so its floor IS its fixed count). A full run on
@@ -491,8 +494,33 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
   every write. **A stop may tighten and never loosen**, at most once per PT date, and
   the breach scan reads bars **after `checkedThrough`** only — re-testing every bar
   since issue against a tightened stop fabricates a breach. Missing bars are
-  **`unknown`, never `open`**. Schema, transitions and gaps: ARCHITECTURE.md *"The plan
-  record"*
+  **`unknown`, never `open`**. **Nothing purges the key** and no POST/DELETE route can
+  reach it; only the two analysis writers write it. Stop = last completed close ∓
+  `PLAN_STOP_ATR_MULT` (2) × ATR14, a width nothing has calibrated. Shape (schema 1):
+  `schema · side · state · issuedPt · issuedInSession · refPt · refClose · atr14 · stop ·
+  stopBasis · stopReason · checkedThrough · ratchetPt · stopHistory[≤10] · reentry ·
+  priorStop · superseded · breachPt · breachExtreme · breachClose · breachPartial ·
+  closedThrough · closedReason · closedPt · unknownReason · evaluatedPt · updatedTs ·
+  lastCall · prevCall`. Transitions and gaps: ARCHITECTURE.md *"The plan record"*
+- **THE PRIOR CALL IS READ FROM THE PLAN RECORD, NEVER FROM `analysis:`** (2026-12-16).
+  `lastCall` `{rating, recommendation, changedSince, basisAfterStop, ptDate, refClose, ts}`
+  is the newest call; `prevCall` is the newest from an **earlier PT date**, so a same-day
+  second write still shows the previous day's. Every analysed ticker has a `plan:` record;
+  a HOLD with no history is `state: 'none'`. **Do not raise `ANALYSIS_TTL` to solve a
+  weekend gap**: its 2d is the watchlist's spend gate
+- **THE ISSUE-DAY RULE.** A plan issued or re-issued mid-session (`issuedInSession`,
+  decided by `planSessionInProgress` from `tradingDayStatus` + `ptMinutesOfDay`) does not
+  test that day's low/high; that day only, the LIVE PRICE is tested. Issued pre-open, the
+  whole day counts
+- **A FAILED `plan:` READ IS NOT "NO PLAN".** The writers then store no plan at all, or a
+  KV blip would replace a live stop with a fresh one. On the wire (`planWire`): `null` = no
+  key; a bare `{state:'unknown', reason}` = unreadable; otherwise the stored plan, **as of
+  `asOf`** — no endpoint re-tests it, so a stop hit since the last write still reads `open`
+- **The three flags** beside a rating, none of which alters it: `reentryUnexplained`,
+  `levelUnsourced[]`, `stopInCall`. `schemaEra: 'canonical-plan'` names records carrying them
+- **Both writers fetch `range=2y`**: 1Y momentum needs 253 bars and `1y` returns ~251.
+  **Cost**: nightly **capCost 9 per ticker** (ext 4 + bindings 5), 540 at the 60-name cap;
+  watchlist batch `2N + 1` KV reads, **31 at 15 symbols** (was 16), ext `2N + ceil(N/20)`
 - `moves:`, `mood:state`, `radar:`, `top3:`, `incomerow:`, `printtape:`, `plan:` schema checks
   stay **strict equality**; `calib:pooled` lives in the cron and must never move
 - **A REFUSAL IS A DISTINCT STATE FROM AN EMPTY RESULT**: radar returns
@@ -719,10 +747,10 @@ http servers left running between tasks.
 
 ## Named failure modes
 
-Fifteen failure modes are named in this repo, each from a specific incident. **The
+Sixteen failure modes are named in this repo, each from a specific incident. **The
 assertion is here; the narrative and post-mortem are in
 [`docs/failure-modes.md`](docs/failure-modes.md)** under the same heading, except the
-last six, whose evidence is in [`docs/history.md`](docs/history.md).
+last seven, whose evidence is in [`docs/history.md`](docs/history.md).
 
 - **No hit rate goes on screen without its base rate**
 - **A single negative probe right after a deploy is UNCONFIRMED, not a failure**
@@ -773,6 +801,12 @@ last six, whose evidence is in [`docs/history.md`](docs/history.md).
   failure reproduces, and it still says nothing. **A durable record beats a live tail**:
   a status folded into a KV record answers the question on every future occurrence,
   including the ones nobody is watching.
+- **A STOP RECOMPUTED DAILY FROM A TRAILING LOW IS NOT A STOP.** In a downtrend the
+  20-session low moves down by construction, so the level retreats ahead of price and is
+  never reported as hit. NVDA's call said *"stop below 124"* on 2026-12-14, that session
+  traded to 123.54 and closed 123.62, and the next pass said *"stop below 118"*. **A stop
+  must persist, state its basis, only tighten, and be tested against price before the next
+  call is made.**
 
 ## Verification standard
 

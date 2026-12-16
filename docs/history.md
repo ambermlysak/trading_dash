@@ -115,6 +115,32 @@ ALONE with stubbed I/O): ext 4 · bindings 7 (6 + the once-per-isolate `yahoo:cr
 `sweepUniverse` cap: 360 → 600 inside the 06:00 snapshot invocation. The synthesis path
 adds 3 bindings (plan get, analysis get, plan put) and 0 external fetches.
 
+**Follow-up, 2026-12-16 — the prior call, the issue day, and the wire.** Before anything was
+deployed, two gaps in the above were closed:
+
+- **Monday could not see Friday's call.** The plan survived the weekend but the call did
+  not: it was read from `analysis:`, TTL 2d. Raising that TTL was rejected because the same
+  48h decides when the watchlist's on-demand fill spends. The call moved onto the plan
+  record (`lastCall` / `prevCall`), which dropped the `analysis:` get: bindings **6 → 5**,
+  capCost **10 → 9** per ticker.
+- **A plan issued mid-session was tested against trading that happened before it existed.**
+  Now only the live price is tested on that day.
+
+Found on the way: a breach caught mid-session was carried unchanged, so the next day's
+prompt would have said the session was *"still trading"* with `closedThrough` null for good;
+and a failed `plan:` read was treated as "no plan", so one KV error would have replaced a
+live stop with a freshly issued one. Both fixed, both in `plan.check.mjs` (§19, §21, §15e).
+
+**The replay.** A BUY at every 06:00 PT pass, Dec 9 → Dec 15, real bars: issued 2026-12-09
+at 107.71, tightened to **111.45** on Dec 10, unchanged since, never hit, `prevCall` one
+trading day behind throughout. The 124 in the incident was the model's number, not one this
+engine would issue.
+
+**A vacuous pass, caught.** Verifying `index.html` in headless Chrome with and without the
+new fields first reported "DOM identical" while the page had crashed on a blocked chart CDN
+and the call had rendered zero times. The count of rendered calls printed beside the verdict
+is what exposed it.
+
 ---
 
 ## The first live post-open read — five defects, 2026-11-16
