@@ -148,6 +148,16 @@ known gaps by the follow-up above; neither had been seen live.
   session that had ended before the plan existed. The fix is a rule about the clock, not a
   check for the bar: a post-close issue starts its cursor at the issue date.
 
+**The first live look at the synthesis prompt, 2026-12-16** (four calls, local, NVDA and PANW
+with and without a seeded stop-out). The rules held: no stop in the call, no unsourced level,
+and both stop-outs answered `unchanged_wait`. Four things in the evidence misled the model and
+were fixed: it quoted the move since the prior call as the move since the stop-out (NVDA "a
+further 3.9%", really 0.4%); it explained figures with facts nobody supplied ("likely
+distorted by acquisition accounting"); it read an unlabelled Debt/Equity of 9.461 as a
+multiple; and the only level above NVDA's price was 44% away. All four answers carried
+confidence 62, which is what the model returned: neither writer defaults or clamps it, and 62
+was also the commonest figure in that morning's 33 records from the old prompt.
+
 **The replay.** A BUY at every 06:00 PT pass, Dec 9 → Dec 15, real bars: issued 2026-12-09
 at 107.71, tightened to **111.45** on Dec 10, unchanged since, never hit, `prevCall` one
 trading day behind throughout. The 124 in the incident was the model's number, not one this

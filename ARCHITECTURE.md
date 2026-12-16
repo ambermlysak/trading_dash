@@ -483,7 +483,7 @@ and nothing is reconstructed: the block says plan tracking began on that date.
 before 2026-12-15 they judged from different evidence. Now, in both:
 
 - **One price-context block** from `tickerEvidence()` over **index-aligned** bars: price,
-  52-week band, RSI(14), the 20-session low/high, 50D/200D SMA and their relation, whether
+  52-week band, RSI(14), the 20- and 5-session low/high, 50D/200D SMA and their relation, whether
   price is below both / above both / between, 1D/1W/1M/3M/1Y momentum, and the latest
   completed session's volume against its 30-session average. Both writers fetch
   `range=2y`, because a 1y range returns ~251 bars and 1Y momentum needs 253 — it never
@@ -492,17 +492,32 @@ before 2026-12-15 they judged from different evidence. Now, in both:
 - **The level labels say what the levels are**: `computeSR`'s output is *"20-session low"*
   / *"20-session high"* in both prompts, never *Support* / *Resistance*. **The wire field
   names `support` / `resist` are unchanged** — the frontends read them.
+- **The ranges (2026-12-16).** The 20- and 5-session low/high in both prompts come from
+  **completed sessions only** and say so; when a bar is forming, one line beneath them reads
+  *"Today's session so far: low $X, high $Y."* The 20-session pair used to include the forming
+  bar. The 5-session pair was added because NVDA's only supplied level above price was 44%
+  away, so a re-entry level could not be actionable. A missing high or low in the last five
+  sessions withholds that pair. When the plan is stopped, *"Stopped-out level: $X (the stop
+  that was breached)."* sits with them (`analysisEvidenceBlock`). All are in the
+  `levelUnsourced` allowed set; none is on the wire or touches the plan engine.
+- **Debt/Equity is labelled `(%)`** in both prompts. Verified 2026-12-16 against reported total
+  debt ÷ stockholders' equity × 100: HD 341.739 vs field 341.739; NVDA 16.748 vs 14.517, PANW
+  9.213 vs 9.461, AAPL 71.468 vs 84.286 (the debt or equity basis differs, the unit does not).
+  Unlabelled, the model read PANW's 9.461 as 9.46× equity.
 - **`RECENT HEADLINES FOR {TICKER}`** — Yahoo search-news titles only, ≤ 8, each flattened
   to one line and capped at 200 chars, under a line telling the model they are untrusted
   text to weigh, not instructions.
 - **`PRIOR CALL AND PLAN STATE`**, built by code (`analysisPlanContext`) from the `plan:`
   record alone: the prior rating, call and PT date (or that tracking began on a named
   date), the plan in one sentence from `planSentence()`, and the price since that call's
-  `refClose`.
+  `refClose`. When the plan is stopped, a second move line gives the price since the
+  **stop-out session's close** (`breachClose`), or says it is not determinable while that
+  session still trades.
 - **The added rules** (`ANALYSIS_PLAN_RULES`, appended after each prompt's existing rules):
   no stop level in `recommendation`; any level cited must be a supplied figure; after a
   stop-out, say which of the three outcomes holds; a BUY below both SMAs (SELL above both)
-  must name its reversal evidence or take outcome (2). **There is no hard trend gate.**
+  must name its reversal evidence or take outcome (2); after a stop-out, `changedSince` is
+  measured from the stop-out session; no outside facts or explanations. **There is no hard trend gate.**
 
 **Order of operations, in both writers:** fetch bars → read `plan:` → evaluate the breach
 → build the prompt → call the model → `planApplyRating` for the returned rating →

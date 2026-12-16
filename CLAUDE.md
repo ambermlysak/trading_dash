@@ -323,13 +323,13 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 **`plan` imports NAMED function exports** too, and hands every engine call its clock.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
-144 / 287 / 87 / 113 / 139 / 108 / 235 / 246 / 862 / 234 / 387** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 108 / 235 / 246 / 862 / 234 / 432** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan — **3,290** (plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 on
+printtape / postopen / plan — **3,335** (plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
 80 → 108 the same day, its new §8 importing the default export to drive the real batch
-and analysis handlers; the last full run that day observed 3,360 with 3 failing, all
+and analysis handlers; the last full run that day observed 3,405 with 3 failing, all
 `earnings-timing`'s live tape; printtape 543 → 862 on 2026-09-03, the two-gate
 restructure; daily-slots 55 → 138 and longarch 241 → 246 on 2026-11-13, the post-open
 slot; postopen 234 new and daily-slots 138 → 139 on 2026-11-16, the post-open defects —
@@ -483,7 +483,11 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
   records lack them. **Both prompts take price context from `tickerEvidence()` and the
   prior call from `analysisPlanContext()`** — do not re-add a writer-local copy, and never
   label `computeSR`'s output *Support*/*Resistance* in a prompt (it is the 20-session
-  low/high; the wire names `support`/`resist` stay). The `flags{}` sit beside the rating
+  low/high; the wire names `support`/`resist` stay). **In the prompts the 20- and 5-session
+  ranges are COMPLETED sessions only**, with today's forming bar on its own line; the wire
+  and the watchlist batch keep their own `computeSR`, forming bar included. Any level added
+  to a prompt joins the `levels` list in the same commit, or `levelUnsourced` flags a call
+  for citing it. **Yahoo's `debtToEquity` is a PERCENT**: label it so in every prompt. The `flags{}` sit beside the rating
   and **never alter it**. A check that lifts `readAnalysisRecord` by source must also lift
   `ANALYSIS_BASIS_AFTER_STOP`
 - **`plan:{TICKER}` IS CODE'S, THE RATING IS THE MODEL'S — never merge them.** Plan state

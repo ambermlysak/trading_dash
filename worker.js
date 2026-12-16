@@ -1926,7 +1926,7 @@ function planClock(now = new Date()) {
 export { planBarsFromChart, planSplitBars, planAtr, planStopFor, readPlanRecord, planEvaluate,
          planApplyRating, planSentence, planClock, planSessionInProgress, planPriorCall, planWithCall };
 /* …and the prompt half (2026-12-15), declared further down; hoisted bindings. */
-export { tickerEvidence, analysisHeadlines, analysisHeadlinesBlock, analysisPlanContext, analysisLevelsCited,
+export { tickerEvidence, analysisEvidenceBlock, analysisHeadlines, analysisHeadlinesBlock, analysisPlanContext, analysisLevelsCited,
          analysisFlags, analysisFinalize, buildNightlyAnalysisPrompt, buildSynthesisPrompt,
          refreshTickerAnalysis, readAnalysisRecord };
 
@@ -7297,7 +7297,15 @@ function analysisRecordPayload(rec) {
  * last 20 sessions. The prompts used to call those "Support" and "Resistance",
  * which invited the model to anchor a stop to a figure that, in a downtrend,
  * moves down by construction. They are now labelled for what they are. The WIRE
- * field names (`support` / `resist`) are unchanged — the frontends read them. */
+ * field names (`support` / `resist`) are unchanged — the frontends read them.
+ *
+ * THE RANGES (2026-12-16). The 20- and 5-session low/high in the PROMPTS come from
+ * COMPLETED sessions only and say so; a forming bar gets its own line, "Today's
+ * session so far". The 20-session pair used to include the forming bar, so
+ * mid-session it named today's low as the 20-session low. The 5-session pair exists
+ * because NVDA's only supplied level above price was 44% away. Prompt evidence
+ * only: the watchlist batch and the synthesis indicators keep their own computeSR,
+ * and none of these levels reaches the wire or the plan engine. */
 const ANALYSIS_BASIS_AFTER_STOP = ['not_applicable', 'changed', 'unchanged_wait', 'evidence_turned'];
 const ANALYSIS_HEADLINES_MAX    = 8;
 const ANALYSIS_LEVEL_TOL_PCT    = 0.5;    // a cited level within 0.5% of a supplied one is sourced
@@ -7312,14 +7320,19 @@ const ANALYSIS_TTL              = 172_800; // analysis:{TICKER} retention — un
 function tickerEvidence(chartResult, clock = {}) {
   const meta   = chartResult?.meta || {};
   const bars   = planBarsFromChart(chartResult);
-  const { completed } = planSplitBars(bars, clock);
+  const { completed, partial } = planSplitBars(bars, clock);
   const closes = bars.map(b => b.c);
-  const hl     = bars.filter(b => b.h != null && b.l != null);
+  const hl     = completed.filter(b => b.h != null && b.l != null);
   const fin    = v => (typeof v === 'number' && Number.isFinite(v)) ? v : null;
   const price  = fin(meta.regularMarketPrice) ?? (closes.length ? closes[closes.length - 1] : null);
   const w52h   = fin(meta.fiftyTwoWeekHigh), w52l = fin(meta.fiftyTwoWeekLow);
   const rsi    = closes.length >= 15 ? computeRSI(closes) : null;
   const sr     = hl.length >= 5 ? computeSR(hl.map(b => b.h), hl.map(b => b.l)) : null;
+  // Exactly the last 5 completed sessions. One missing a high or low withholds the
+  // pair rather than reaching back to a sixth session under a "5-session" label.
+  const last5  = completed.slice(-5);
+  const sr5    = last5.length === 5 && last5.every(b => b.h != null && b.l != null)
+    ? computeSR(last5.map(b => b.h), last5.map(b => b.l)) : null;
   const pct    = (a, b) => (a == null || b == null || !b) ? null : Math.round((a - b) / b * 1000) / 10;
   const at     = n => closes.length > n ? closes[closes.length - 1 - n] : null;
   const sma    = n => closes.length >= n ? closes.slice(-n).reduce((a, b) => a + b, 0) / n : null;
@@ -7342,7 +7355,6 @@ function tickerEvidence(chartResult, clock = {}) {
     price != null && `Price ${$(price)}`,
     w52l != null && w52h != null && `52W range ${$(w52l)}–${$(w52h)}${bandPos != null ? ` (sitting ${bandPos}% up the band)` : ''}`,
     rsi != null && `RSI(14) ${rsi}`,
-    sr && `20-session low ${$(sr.support)}, 20-session high ${$(sr.resist)}`,
     s50 != null && `50D SMA ${$(s50)}`,
     s200 != null && `200D SMA ${$(s200)}`,
     s50 != null && s200 != null && `50D is ${pct(s50, s200) >= 0 ? 'above' : 'below'} 200D by ${Math.abs(pct(s50, s200))}%`,
@@ -7350,6 +7362,13 @@ function tickerEvidence(chartResult, clock = {}) {
     trend === 'above-both' && 'Price is above both the 50D and 200D SMA',
     trend === 'between' && 'Price is between the 50D and 200D SMA',
   ].filter(Boolean).join('. ');
+  const rangeCtx = [
+    sr  && `20-session low ${$(sr.support)}, 20-session high ${$(sr.resist)} (completed sessions).`,
+    sr5 && `5-session low ${$(sr5.support)}, 5-session high ${$(sr5.resist)} (completed sessions).`,
+    partial && (partial.h != null && partial.l != null
+      ? `Today's session so far: low ${$(partial.l)}, high ${$(partial.h)}.`
+      : "Today's session so far: low and high not available."),
+  ].filter(Boolean).join('\n');
   const momentumCtx = [
     m.d1 != null && `1D ${m.d1}%`, m.w1 != null && `1W ${m.w1}%`, m.m1 != null && `1M ${m.m1}%`,
     m.m3 != null && `3M ${m.m3}%`, m.y1 != null && `1Y ${m.y1}%`,
@@ -7358,13 +7377,26 @@ function tickerEvidence(chartResult, clock = {}) {
 
   const levels = [
     ['price', price], ['52W low', w52l], ['52W high', w52h],
-    ['20-session low', sr?.support], ['20-session high', sr?.resist], ['50D SMA', s50], ['200D SMA', s200],
+    ['20-session low', sr?.support], ['20-session high', sr?.resist],
+    ['5-session low', sr5?.support], ['5-session high', sr5?.resist],
+    ["today's low", partial?.l], ["today's high", partial?.h], ['50D SMA', s50], ['200D SMA', s200],
   ].filter(([, v]) => fin(v) != null).map(([label, value]) => ({ label, value }));
 
   return {
-    bars, price, livePrice: fin(meta.regularMarketPrice), w52h, w52l, bandPos, rsi, sr, s50, s200, trend, momentum: m, rvol, levels,
-    block: `TECHNICALS AND PRICE ACTION\n${priceCtx ? priceCtx + '.' : 'Unavailable.'}\n\nMOMENTUM\n${momentumCtx || 'Unavailable.'}`,
+    bars, price, livePrice: fin(meta.regularMarketPrice), w52h, w52l, bandPos, rsi, sr, sr5, s50, s200, trend, momentum: m, rvol, levels,
+    technicals: ['TECHNICALS AND PRICE ACTION', priceCtx ? priceCtx + '.' : 'Unavailable.', rangeCtx].filter(Boolean).join('\n'),
+    momentumBlock: `MOMENTUM\n${momentumCtx || 'Unavailable.'}`,
   };
+}
+
+/** The price-context block both prompts carry. The breached stop of a STOPPED plan
+ *  sits with the ranges because it is a level the model may name as its trigger; it
+ *  is the old stop restated, never a new one. */
+function analysisEvidenceBlock(evidence, planCtx) {
+  const p = planCtx?.evaluated;
+  const stopped = p?.state === 'stopped' && p.stop != null
+    ? `\nStopped-out level: $${planFmt(p.stop)} (the stop that was breached).` : '';
+  return `${evidence?.technicals ?? 'TECHNICALS AND PRICE ACTION\nUnavailable.'}${stopped}\n\n${evidence?.momentumBlock ?? 'MOMENTUM\nUnavailable.'}`;
 }
 
 /** Ticker headlines — titles only, up to 8, from Yahoo search news. UNTRUSTED
@@ -7406,12 +7438,21 @@ function analysisPlanContext(sym, { planRaw, planError = null, evidence, clock }
 
   // Price since the prior call: `refClose`, the last completed close it could see.
   const then = prior?.rating && Number.isFinite(prior.refClose) ? prior.refClose : null;
+  const moved = from => `${price >= from ? '+' : ''}${((price - from) / from * 100).toFixed(1)}%`;
   const moveLine = !prior?.rating ? null
     : (then != null && price != null)
-      ? `Price since the prior call: $${planFmt(then)} (the last completed close at that call) → $${planFmt(price)} now, ${((price - then) / then * 100 >= 0 ? '+' : '')}${((price - then) / then * 100).toFixed(1)}%.`
+      ? `Price since the prior call: $${planFmt(then)} (the last completed close at that call) → $${planFmt(price)} now, ${moved(then)}.`
       : 'Price since the prior call: not determinable, no reference close was recorded.';
 
   const pl = evaluated;
+  // The move since the stop-out is a different figure from the move since the call,
+  // and without it the model quoted one as the other (2026-12-16: NVDA "a further
+  // 3.9%" when it was 0.4%). A session still trading has no close to measure from.
+  const stopMoveLine = pl?.state !== 'stopped' ? null
+    : pl.breachPartial ? "Price since the stop-out session's close: not determinable, that session is still trading."
+    : (Number.isFinite(pl.breachClose) && pl.breachClose > 0 && price != null)
+      ? `Price since the stop-out session's close: $${planFmt(pl.breachClose)} → $${planFmt(price)} now, ${moved(pl.breachClose)}.`
+      : "Price since the stop-out session's close: not determinable, no close was recorded.";
   const planExtra = pl?.priorStop && pl.state === 'open'
     ? ` It is a re-entry after the ${pl.priorStop.side} plan issued ${pl.priorStop.issuedPt} with a stop at ${planFmt(pl.priorStop.stop)} was traded through on ${pl.priorStop.breachPt}.`
     : '';
@@ -7425,7 +7466,7 @@ function analysisPlanContext(sym, { planRaw, planError = null, evidence, clock }
 
   const planLine = planError ? 'Plan: unknown. Do not assume a plan is intact or that none exists.'
     : `Plan: ${planSentence(pl)}${planExtra}`;
-  const block = ['PRIOR CALL AND PLAN STATE', callLine, planLine, moveLine].filter(Boolean).join('\n');
+  const block = ['PRIOR CALL AND PLAN STATE', callLine, planLine, moveLine, stopMoveLine].filter(Boolean).join('\n');
   return { priorPlan, evaluated, prior, planError, block, levels, stopped: pl?.state === 'stopped' };
 }
 
@@ -7441,6 +7482,8 @@ const ANALYSIS_PLAN_RULES = `- The stop is computed separately, by code, and sho
 - A stopped-out entry is evidence, not a verdict. Re-rate from all the evidence. Then one of three things is true, and you must say which: (1) something has changed since the stop-out that supports a new entry — name it; (2) the thesis stands but nothing has changed — rate HOLD and name the supplied level that would make it actionable; (3) the evidence itself has turned — name which evidence.
 - A BUY with price below both the 50D and 200D SMA, or a SELL above both, must name the reversal evidence it rests on. If you cannot name any, outcome (2) is the honest answer.
 - "changedSince": what changed versus the prior record, in one sentence. "No prior record." and "Nothing material." are valid answers.
+- After a stop-out, measure changedSince from the stop-out session, not from the prior call.
+- Do not add outside facts or explanations — accounting effects, industry spending, anything not stated above — even if you believe them true.
 - "basisAfterStop": "not_applicable" when the plan state above is not a stop-out; otherwise "changed" for outcome (1), "unchanged_wait" for outcome (2), "evidence_turned" for outcome (3).`;
 
 const ANALYSIS_NOTHING_RX = /^\s*(nothing\b|no (material |meaningful |significant )?change|no prior record|none\b|unchanged\b|n\/a\b)/i;
@@ -7560,7 +7603,8 @@ async function gatherSynthesisFacts(sym, env, clock = planClock()) {
       'Profit margin': fd.profitMargins?.raw ?? null,
       'Rev growth':    fd.revenueGrowth?.raw ?? null,
       'ROE':           fd.returnOnEquity?.raw ?? null,
-      'Debt/Equity':   fd.debtToEquity?.raw ?? null,
+      // A PERCENT, verified 2026-12-16: HD statement debt ÷ equity 3.41739, field 341.739.
+      'Debt/Equity (%)': fd.debtToEquity?.raw ?? null,
       'Market cap':    r.price?.marketCap?.raw ?? null,
       'Short % float': ks.shortPercentOfFloat?.raw ?? null,
     };
@@ -7609,14 +7653,13 @@ function buildSynthesisPrompt(sym, f) {
   const ins = f.insider?.summary || f.insider || {};
   const si  = f.short?.latest || {};
 
-  const ev = f.evidence || { block: 'TECHNICALS AND PRICE ACTION\nUnavailable.\n\nMOMENTUM\nUnavailable.' };
   const pc = f.planCtx || { block: 'PRIOR CALL AND PLAN STATE\nUnavailable.' };
 
   return `You are a sell-side equity research analyst. Produce an OVERALL RATING for ${sym} given the data below.
 
 PRICE: $${n(f.price, 2)}${f.sector ? ` · Sector: ${f.sector}` : ''}
 
-${ev.block}
+${analysisEvidenceBlock(f.evidence, f.planCtx)}
 
 OSCILLATORS AND REALIZED VOL:
 MACD hist=${n(i.macdH, 3)}, Bollinger %B=${n(i.bbPos, 0)}%, Stochastic K/D=${n(i.stochK, 0)}/${n(i.stochD, 0)}, CCI=${n(i.cci, 0)}, HV30 (30d realized vol)=${n(i.hv30)}%
@@ -15694,7 +15737,7 @@ async function refreshTickerAnalysis(ticker, env) {
         num(fd.profitMargins)!= null && `Net margin ${(num(fd.profitMargins) * 100).toFixed(1)}%`,
         num(fd.revenueGrowth)!= null && `Revenue growth ${(num(fd.revenueGrowth) * 100).toFixed(1)}% YoY`,
         num(fd.earningsGrowth)!= null && `Earnings growth ${(num(fd.earningsGrowth) * 100).toFixed(1)}% YoY`,
-        num(fd.debtToEquity) != null && `Debt/equity ${num(fd.debtToEquity).toFixed(0)}`,
+        num(fd.debtToEquity) != null && `Debt/Equity (%) ${num(fd.debtToEquity).toFixed(0)}`,
         num(fd.returnOnEquity)!= null && `ROE ${(num(fd.returnOnEquity) * 100).toFixed(1)}%`,
       ].filter(Boolean).join('. ');
 
@@ -15727,7 +15770,7 @@ async function refreshTickerAnalysis(ticker, env) {
     if (targetMean != null && Number.isFinite(targetMean)) pc.levels.push({ label: 'analyst mean target', value: targetMean });
 
     const prompt = buildNightlyAnalysisPrompt(ticker, {
-      evidenceBlock: evidence.block, priorBlock: pc.block,
+      evidenceBlock: analysisEvidenceBlock(evidence, pc), priorBlock: pc.block,
       headlinesBlock: analysisHeadlinesBlock(ticker, headlines),
       fundCtx, sentimentCtx, macroCtx, econCtx, sector,
     });

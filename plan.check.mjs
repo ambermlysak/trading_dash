@@ -47,6 +47,7 @@
  *  23. The ratchet is never applied mid-session; a post-close write uses that day's bar.
  *  24. The issue day's CLOSE is tested once its bar has completed, BUY and SELL.
  *  25. A plan issued or re-entered after the close never tests the issue day.
+ *  26. The completed-session ranges, today's line, the move since the stop-out, the added rules.
  */
 import fs from 'fs';
 import { tally, record, reportVerdict, populated } from './check-harness.mjs';
@@ -488,8 +489,9 @@ const SYN_FACTS = (ev, pc) => ({ symbol: 'NVDA', price: ev.price, sector: 'Techn
 console.log('\n== 11. The stop-out sentence appears in both prompts =========================\n');
 const ev15 = W.tickerEvidence(chart15, DEC15);
 const pc15 = W.analysisPlanContext('NVDA', { planRaw: seedC(), evidence: ev15, clock: DEC15 });
+const block15 = W.analysisEvidenceBlock(ev15, pc15);
 const nightly15 = W.buildNightlyAnalysisPrompt('NVDA', {
-  evidenceBlock: ev15.block, priorBlock: pc15.block, headlinesBlock: W.analysisHeadlinesBlock('NVDA', ['Nvidia slides as chip stocks retreat']),
+  evidenceBlock: block15, priorBlock: pc15.block, headlinesBlock: W.analysisHeadlinesBlock('NVDA', ['Nvidia slides as chip stocks retreat']),
   fundCtx: 'Sector: Technology', sentimentCtx: 'Analyst mean target $180', macroCtx: '', econCtx: '', sector: 'Technology' });
 const synth15 = W.buildSynthesisPrompt('NVDA', SYN_FACTS(ev15, pc15));
 {
@@ -524,13 +526,13 @@ const synth15 = W.buildSynthesisPrompt('NVDA', SYN_FACTS(ev15, pc15));
 
 console.log('\n== 12. One price-context block, both writers; the level labels ==============\n');
 {
-  console.log(ev15.block.split('\n').map(l => '     | ' + l).join('\n'));
+  console.log(block15.split('\n').map(l => '     | ' + l).join('\n'));
   const count = (s, sub) => s.split(sub).length - 1;
-  row('nightly contains the shared block exactly once', count(nightly15, ev15.block), 1);
-  row('synthesis contains the shared block exactly once', count(synth15, ev15.block), 1);
+  row('nightly contains the shared block exactly once', count(nightly15, block15), 1);
+  row('synthesis contains the shared block exactly once', count(synth15, block15), 1);
   // Built twice from the same facts by two calls: byte-identical.
-  row('same facts → same block', W.tickerEvidence(chart15, DEC15).block === ev15.block, true);
-  row('labels read 20-session low/high', /20-session low \$123\.54, 20-session high \$\d+\.\d\d/.test(ev15.block), true);
+  row('same facts → same block', W.analysisEvidenceBlock(W.tickerEvidence(chart15, DEC15), pc15) === block15, true);
+  row('labels read 20-session low/high', /20-session low \$123\.54, 20-session high \$\d+\.\d\d \(completed sessions\)\./.test(block15), true);
   row('no "Support"/"Resistance" label in the nightly prompt', /\bSupport\b|\bResistance\b/.test(nightly15), false);
   row('no "Support"/"Resistance" label in the synthesis prompt', /\bSupport\b|\bResistance\b/.test(synth15), false);
   row('wire names unchanged: computeSR still returns support/resist',
@@ -538,7 +540,7 @@ console.log('\n== 12. One price-context block, both writers; the level labels ==
   for (const s of ['RSI(14)', '50D SMA $', '200D SMA $', '52W range $', '1D ', '1W ', '1M ', '3M ', '1Y ', 'x the 30-session average']) {
     row(`synthesis now sees ${s.trim()}`, synth15.includes(s), true);
   }
-  row('trend relation stated', /Price is (below both|above both|between) the 50D and 200D SMA/.test(ev15.block), true);
+  row('trend relation stated', /Price is (below both|above both|between) the 50D and 200D SMA/.test(block15), true);
   console.log(`     NVDA at the Dec 15 pass: price ${ev15.price}, 50D ${ev15.s50?.toFixed(2)}, 200D ${ev15.s200?.toFixed(2)} → ${ev15.trend}`);
   row('NVDA Dec 15: below both SMAs', ev15.trend, 'below-both');
   // Index alignment: a null HIGH on one bar must not shift any other field.
@@ -627,7 +629,7 @@ console.log('\n== 15. End to end: the real refreshTickerAnalysis, stubbed I/O ==
     ops.push(`fetch ${url.replace(/^https:\/\/[^/]+/, '').split('?')[0]}`);
     if (url.includes('/v8/finance/chart/')) return new Response(JSON.stringify({ chart: { result: [chart15] } }), { status: 200 });
     if (url.includes('/v10/finance/quoteSummary/')) return new Response(JSON.stringify({ quoteSummary: { result: [{
-      assetProfile: { sector: 'Technology' }, financialData: { targetMeanPrice: { raw: 180 } } }] } }), { status: 200 });
+      assetProfile: { sector: 'Technology' }, financialData: { targetMeanPrice: { raw: 180 }, debtToEquity: { raw: 341.739 } } }] } }), { status: 200 });
     if (url.includes('/v1/finance/search')) return new Response(JSON.stringify({ news: [{ title: 'Nvidia slides as chip stocks retreat' }] }), { status: 200 });
     if (url.includes('api.anthropic.com')) {
       prompts.push(JSON.parse(init.body).messages[0].content);
@@ -652,6 +654,7 @@ console.log('\n== 15. End to end: the real refreshTickerAnalysis, stubbed I/O ==
   row('plan: written before analysis:', idx('kv.put plan:NVDA') >= 0 && idx('kv.put plan:NVDA') < idx('kv.put analysis:NVDA'), true);
   // The whole prompt, printed: a newly rendered text gets eyes on it.
   console.log('     ── the nightly prompt as sent ──\n' + (prompts[0] || '(none)').split('\n').map(l => '     │ ' + l).join('\n'));
+  row('the prompt sent labels Debt/Equity as a percent', prompts[0]?.includes('Debt/Equity (%) 342'), true);
   row('the prompt sent carries the stop-out', prompts[0]?.includes('That entry is stopped out.'), true);
   row('the prompt sent has no Support/Resistance label', /\bSupport\b|\bResistance\b/.test(prompts[0] || ''), false);
   const planW = JSON.parse(kv.m.get('plan:NVDA')), recW = JSON.parse(kv.m.get('analysis:NVDA'));
@@ -1057,6 +1060,82 @@ for (const side of ['BUY', 'SELL']) {
   row(`${side} Saturday issue: cursor at Friday, Monday is tested`, `${sat.checkedThrough}/${E(sat, back, preOpen(N)).breachPt}`, `2026-12-11/${D}`);
 }
 
+console.log('\n== 26. The ranges, today so far, the move since the stop-out, the new rules ==\n');
+{
+  const MID = midSession('2026-12-15');
+  const lines = b => b.split('\n').filter(l => /session low|session so far|Stopped-out/.test(l)).map(l => '     | ' + l).join('\n');
+  const $2 = v => '$' + (Math.round(v * 100) / 100).toFixed(2);
+  for (const s of ['NVDA', 'AAPL', 'MSFT']) {
+    /* Recomputed from the raw Yahoo arrays by sorting, not through planBarsFromChart or
+       computeSR. The fixture's last row is the Dec 15 session, still forming at fetch. */
+    const raw = load(s), q = raw.indicators.quote[0], n = raw.timestamp.length;
+    const rng = k => { const ix = [...Array(k).keys()].map(i => n - 2 - i);
+      return [ix.map(i => q.low[i]).sort((a, b) => a - b)[0], ix.map(i => q.high[i]).sort((a, b) => b - a)[0]]; };
+    const ev = W.tickerEvidence(raw, MID), blk = W.analysisEvidenceBlock(ev, null);
+    console.log(`     ${s} mid-session:\n${lines(blk)}`);
+    for (const k of [20, 5]) {
+      const [lo, hi] = rng(k);
+      row(`${s} ${k}-session pair vs recompute`, blk.includes(`${k}-session low ${$2(lo)}, ${k}-session high ${$2(hi)} (completed sessions).`), true);
+    }
+    row(`${s} mid-session: 5-session low >= 20-session low`, ev.sr5.support >= ev.sr.support, true);
+    row(`${s} mid-session: 5-session high <= 20-session high`, ev.sr5.resist <= ev.sr.resist, true);
+    row(`${s} mid-session: today's line`, blk.includes(`Today's session so far: low ${$2(q.low[n - 1])}, high ${$2(q.high[n - 1])}.`), true);
+    const done = W.analysisEvidenceBlock(W.tickerEvidence(raw, afterBell('2026-12-15')), null);
+    row(`${s} after the bell: no forming bar, no today's line`, done.includes("Today's session"), false);
+    row(`${s} not stopped: no stopped-out level`, blk.includes('Stopped-out level'), false);
+  }
+  row('pre-open, no bar for today: no today\'s line', block15.includes("Today's session"), false);
+  const gap = JSON.parse(JSON.stringify(load('NVDA'))), gq = gap.indicators.quote[0], gn = gap.timestamp.length;
+  gq.low[gn - 3] = null; gq.high[gn - 1] = null;
+  const gb = W.analysisEvidenceBlock(W.tickerEvidence(gap, MID), null);
+  row('a null low in the last 5: the pair is withheld, not stretched', gb.includes('5-session low'), false);
+  row('a forming bar with no high: says so', gb.includes("Today's session so far: low and high not available."), true);
+
+  // The stopped-out level and the move since the stop-out: only when stopped.
+  console.log(lines(block15) + '\n' + pc15.block.split('\n').filter(l => /since the/.test(l)).map(l => '     | ' + l).join('\n'));
+  row('stopped: level line beside the ranges', /\(completed sessions\)\.\nStopped-out level: \$124\.00 \(the stop that was breached\)\.\n\nMOMENTUM/.test(block15), true);
+  const CTX = (o, price, bars = []) => W.analysisPlanContext('X', { planRaw: seedC(o), evidence: { bars, price, livePrice: price, levels: [] }, clock: DEC15 });
+  const moved = c => c.block.split('\n').find(l => l.startsWith("Price since the stop-out")) ?? null;
+  const st = { state: 'stopped', breachPt: '2026-12-10', breachExtreme: 437.3, breachClose: 439.12, breachPartial: false, closedThrough: true, stop: 451 };
+  const pctOf = (a, b) => `${b >= a ? '+' : '-'}${Math.abs((b / a - 1) * 100).toFixed(1)}%`;
+  row('up since the breach close (PANW, Task 9)', moved(CTX(st, 447.19)), `Price since the stop-out session's close: $439.12 → $447.19 now, ${pctOf(439.12, 447.19)}.`);
+  row('down since the breach close (NVDA, Task 9)', moved(CTX({ ...st, breachClose: 119.22, stop: 121 }, 118.78)), `Price since the stop-out session's close: $119.22 → $118.78 now, ${pctOf(119.22, 118.78)}.`);
+  row('  ... the since-call line is kept, from its own base', CTX(st, 447.19).block.includes('Price since the prior call: $127.53'), true);
+  row('breach session still trading: not determinable', moved(CTX({ ...st, breachPartial: true, closedThrough: null }, 447.19)), "Price since the stop-out session's close: not determinable, that session is still trading.");
+  row('no close recorded: not determinable', moved(CTX({ ...st, breachClose: null }, 447.19)), "Price since the stop-out session's close: not determinable, no close was recorded.");
+  for (const state of ['none', 'closed']) {
+    const c = CTX({ state, closedPt: '2026-12-14', closedReason: 'x' }, 447.19);
+    row(`state ${state}: neither line`, `${moved(c)}/${W.analysisEvidenceBlock(ev15, c).includes('Stopped-out')}`, 'null/false');
+  }
+  const o = CTX({ state: 'open', stop: 50 }, 123.62, ev15.bars);
+  row('state open: neither line', `${o.evaluated.state}/${moved(o)}/${W.analysisEvidenceBlock(ev15, o).includes('Stopped-out')}`, 'open/null/false');
+  const un = W.analysisPlanContext('X', { planRaw: null, planError: 'KV 500', evidence: ev15, clock: DEC15 });
+  row('plan unreadable: neither line', `${moved(un)}/${W.analysisEvidenceBlock(ev15, un).includes('Stopped-out')}`, 'null/false');
+
+  // The rules, word for word and once, in both prompts.
+  for (const r of ['- Do not add outside facts or explanations — accounting effects, industry spending, anything not stated above — even if you believe them true.',
+                   '- After a stop-out, measure changedSince from the stop-out session, not from the prior call.']) {
+    row(`both prompts, once each: ${r.slice(2, 40)}…`, `${nightly15.split(r).length - 1}/${synth15.split(r).length - 1}`, '1/1');
+  }
+  row('synthesis labels Debt/Equity as a percent', /'Debt\/Equity \(%\)': fd\.debtToEquity/.test(src), true);
+
+  // The allowed set. Levels taken from a mid-session stopped NVDA.
+  const ev = W.tickerEvidence(load('NVDA'), MID);
+  const pc = W.analysisPlanContext('NVDA', { planRaw: seedC({ stop: 124 }), evidence: ev, clock: MID });
+  const U = rec => j(W.analysisFlags({ rating: 'HOLD', recommendation: rec }, { plan: pc.evaluated, levels: pc.levels }).levelUnsourced);
+  console.log(`     supplied: ${pc.levels.map(l => `${l.label} ${l.value.toFixed(2)}`).join(' · ')}`);
+  row('cites the stopped-out level', U('Hold; act on a reclaim of $124.00'), '[]');
+  row('cites the 5-session high', U(`Hold; buy above ${$2(ev.sr5.resist)}`), '[]');
+  row('cites the 5-session low', U(`Hold above ${$2(ev.sr5.support)}`), '[]');
+  row("cites today's low", U(`Hold above ${$2(ev.bars.at(-1).l)}`), '[]');
+  row('cites an unsupplied level', U('Hold; buy above $150'), '[150]');
+  const no5 = pc.levels.filter(l => !/^5-session/.test(l.label));
+  row('  ... and without the 5-session pair that high WOULD be flagged', W.analysisFlags({ rating: 'HOLD', recommendation: `Buy above ${$2(ev.sr5.resist)}` }, { plan: null, levels: no5 }).levelUnsourced.length, 1);
+  // Nothing new on the wire.
+  const fin = W.analysisFinalize(A('HOLD', 'x'), pc, ev, MID);
+  row('no new level on either stored record', /sr5|5-session|stopped-out/i.test(JSON.stringify(fin)), false);
+}
+
 process.exit(reportVerdict({
-  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 387,
+  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 432,
 }));
