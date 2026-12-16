@@ -7343,7 +7343,16 @@ function tickerEvidence(chartResult, clock = {}) {
   // figure and would read as a collapse in participation every morning.
   const vols   = completed.map(b => b.v).filter(v => v != null);
   const avgVol = vols.length >= 30 ? vols.slice(-30).reduce((a, b) => a + b, 0) / 30 : null;
-  const rvol   = (avgVol && vols.length) ? Math.round(vols[vols.length - 1] / avgVol * 100) / 100 : null;
+  // The LAST completed bar's own volume. If it is null the figure is withheld: an
+  // older session's volume must never be shown under this session's date.
+  const lastC  = completed.length ? completed[completed.length - 1] : null;
+  const rvol   = (avgVol && lastC?.v != null) ? Math.round(lastC.v / avgVol * 100) / 100 : null;
+  // Dated, because undated the model read it as TODAY'S volume and used it to
+  // dismiss today's move (2026-12-16: NVDA "today's bounce on 0.91x volume").
+  const volCtx = !lastC || !avgVol ? null
+    : `volume on ${lastC.d} (last completed session) ${rvol != null ? `was ${rvol}x the 30-day average` : 'is not available'}`;
+  const volNote = planSessionInProgress(clock)
+    ? "Today's volume is not supplied; do not characterise today's move by volume." : null;
   const versus = (p, a, b) => (p == null || a == null || b == null) ? null
     : (p < a && p < b) ? 'below-both' : (p > a && p > b) ? 'above-both' : 'between';
   const trend  = versus(price, s50, s200);
@@ -7377,7 +7386,7 @@ function tickerEvidence(chartResult, clock = {}) {
   const momentumCtx = [
     m.d1 != null && `1D ${m.d1}%`, m.w1 != null && `1W ${m.w1}%`, m.m1 != null && `1M ${m.m1}%`,
     m.m3 != null && `3M ${m.m3}%`, m.y1 != null && `1Y ${m.y1}%`,
-    rvol != null && `latest completed session's volume ${rvol}x the 30-session average`,
+    volCtx,
   ].filter(Boolean).join(', ');
 
   const levels = [
@@ -7390,7 +7399,7 @@ function tickerEvidence(chartResult, clock = {}) {
   return {
     bars, price, livePrice: fin(meta.regularMarketPrice), w52h, w52l, bandPos, rsi, sr, sr5, s50, s200, trend, closeTrend, momentum: m, rvol, levels,
     technicals: ['TECHNICALS AND PRICE ACTION', priceCtx ? priceCtx + '.' : 'Unavailable.', rangeCtx].filter(Boolean).join('\n'),
-    momentumBlock: `MOMENTUM\n${momentumCtx || 'Unavailable.'}`,
+    momentumBlock: [`MOMENTUM\n${momentumCtx || 'Unavailable.'}`, volNote].filter(Boolean).join('\n'),
   };
 }
 
@@ -7492,7 +7501,7 @@ function analysisOnModelFailure(pc) {
    directional claim, so "stay out, no edge" belongs to HOLD. The HOLD boundary is
    SYMMETRIC and rests on the evidence as a whole: without it INTC's all-bearish
    summary came back as a "stay-out HOLD" (2026-12-16). Never state one side only. */
-const ANALYSIS_RATING_RULES = `- BUY: the evidence favours a move up that is worth acting on now or at the level you name. SELL: the evidence favours a move down, or an existing position should be exited. HOLD: no directional edge now — this covers both 'keep what you have' and 'stay out and wait'. HOLD is for evidence that conflicts or gives no direction. If the evidence as a whole points down, rate SELL; if it points up, rate BUY — whether or not anyone holds the name. If the call is HOLD, say in the recommendation which of the two you mean.`;
+const ANALYSIS_RATING_RULES = `- BUY: the evidence favours a move up that is worth acting on now or at the level you name. SELL: the evidence favours a move down, or an existing position should be exited. HOLD: no directional edge now — this covers both 'keep what you have' and 'stay out and wait'. HOLD is for evidence that conflicts or gives no direction. If the evidence as a whole points down, rate SELL; if it points up, rate BUY — whether or not anyone holds the name. If the call is HOLD, say in the recommendation which of the two you mean. If the call is HOLD, name in the summary the strongest evidence pointing up and the strongest pointing down, and say why neither outweighs the other; or say that the evidence gives no direction.`;
 const ANALYSIS_CONFIDENCE_SCALE = '- confidence: an integer from 0 to 100.';
 
 /** The rules both prompts add after their own. The stop-out rules are rendered ONLY
@@ -7525,6 +7534,52 @@ function analysisLevelsCited(text) {
   return [...out].filter(v => Number.isFinite(v) && v > 0);
 }
 
+/* The level labels the model is shown, as it writes them back. */
+const ANALYSIS_LABEL_RX = [
+  ['20-session high', '20[- ]?(?:session|day|d)\\s+high'], ['20-session low', '20[- ]?(?:session|day|d)\\s+low'],
+  ['5-session high',  '5[- ]?(?:session|day|d)\\s+high'],  ['5-session low',  '5[- ]?(?:session|day|d)\\s+low'],
+  ['52W high', '52[- ]?(?:weeks?|wk|w)\\s+high'],          ['52W low',  '52[- ]?(?:weeks?|wk|w)\\s+low'],
+  ['50D SMA',  '50[- ]?(?:day|d)(?:\\s*(?:sma|ma|moving average))?(?!\\s*(?:high|low)|\\w)'],
+  ['200D SMA', '200[- ]?(?:day|d)(?:\\s*(?:sma|ma|moving average))?(?!\\s*(?:high|low)|\\w)'],
+  ["today's high", "today['’]s\\s+high"], ["today's low", "today['’]s\\s+low"],
+  ['analyst mean target', 'mean\\s+target'], ['plan stop', 'stopped-out\\s+level'], ['breach close', 'stop-out\\s+close'],
+].map(([label, src]) => [label, new RegExp(`(?<![\\w.$])(?:${src})\\b`, 'gi')]);
+const ANALYSIS_LABEL_PRICE = '(\\$\\s?\\d[\\d,]*(?:\\.\\d+)?(?![\\d%]|\\.\\d|\\s?[bmk]\\b|\\s?(?:billion|million))|\\d[\\d,]*\\.\\d{2}(?![\\d%]))';
+const ANALYSIS_LABEL_THEN_PRICE = new RegExp(`^\\s*(?:\\(|at|of|near|around|is|=|:|—)?\\s*${ANALYSIS_LABEL_PRICE}`, 'i');
+const ANALYSIS_PRICE_THEN_LABEL = new RegExp(`${ANALYSIS_LABEL_PRICE}\\s*,?\\s*(?:\\(|—|is)?\\s*(?:the\\s+|its\\s+)?$`, 'i');
+
+/** Prices written beside the WRONG supplied label ("20-session high $134.39" when
+ *  that is the 5-session high). Flagged only when the named label was supplied, its
+ *  figure is not the one cited, and a DIFFERENT supplied level is. Compared at the
+ *  precision the model wrote, not the 0.5% sourcing tolerance: two levels can sit
+ *  0.3% apart. A price in front of a label counts only if no label claims it from
+ *  the left. BLIND SPOT: a label separated from its price by other words. */
+function analysisMislabelled(text, levels, field) {
+  const s = typeof text === 'string' ? text : '';
+  const found = [];
+  for (const [label, rx] of ANALYSIS_LABEL_RX) for (const m of s.matchAll(rx)) found.push({ label, at: m.index, end: m.index + m[0].length });
+  const used = new Set(), pairs = [];
+  for (const f of found) {
+    const m = s.slice(f.end).match(ANALYSIS_LABEL_THEN_PRICE);
+    if (m) { used.add(f.end + m[0].length - m[1].length); pairs.push({ ...f, raw: m[1] }); f.done = true; }
+  }
+  for (const f of found.filter(x => !x.done)) {
+    const m = s.slice(0, f.at).match(ANALYSIS_PRICE_THEN_LABEL);
+    if (m && !used.has(m.index)) pairs.push({ ...f, raw: m[1] });
+  }
+  const out = [];
+  for (const p of pairs.sort((a, b) => a.at - b.at)) {
+    const txt = p.raw.replace(/[$,\s]/g, ''), cited = Number(txt);
+    const unit = 10 ** -(txt.split('.')[1]?.length ?? 0);
+    const same = v => Math.abs(v - cited) < unit * 1.001;
+    const named = (levels || []).filter(l => l.label === p.label && Number.isFinite(l.value));
+    if (!named.length || named.some(l => same(l.value))) continue;
+    const matches = [...new Set((levels || []).filter(l => Number.isFinite(l.value) && same(l.value)).map(l => l.label))];
+    if (matches.length) out.push({ field, price: cited, named: p.label, matches });
+  }
+  return out;
+}
+
 /** POST-MODEL flags. None of them alters the rating; the record is stored as the
  *  model wrote it, with these beside it. */
 const ANALYSIS_CONFIDENCE_SUSPECT_MAX = 10;   // a 0-10 answer to a 0-100 question looks like this
@@ -7537,13 +7592,17 @@ function analysisFlags(result, { plan, levels, closeTrend = null }) {
   const vals = (levels || []).map(l => l.value).filter(v => Number.isFinite(v) && v > 0);
   const levelUnsourced = analysisLevelsCited(rec)
     .filter(x => !vals.some(v => Math.abs(x - v) / v * 100 <= ANALYSIS_LEVEL_TOL_PCT));
+  // The summary too: the NVDA case that prompted this was in the summary, beside a
+  // recommendation that gave the same price with no label.
+  const levelMislabelled = [...analysisMislabelled(rec, levels, 'recommendation'),
+                            ...analysisMislabelled(result?.summary, levels, 'summary')];
   const stopInCall = /\bstop(?:s|ped|-loss|\s+loss|\s+out)?\b/i.test(rec);
   const confidenceScaleSuspect = Number.isFinite(result?.confidence) && result.confidence <= ANALYSIS_CONFIDENCE_SUSPECT_MAX;
   // A computed fact, not a judgment: never fed back to the model. Omitted, not
   // false, when either SMA is unavailable.
   const counterTrend = closeTrend == null ? null
     : (result?.rating === 'BUY' && closeTrend === 'below-both') || (result?.rating === 'SELL' && closeTrend === 'above-both');
-  return { reentryUnexplained, levelUnsourced, stopInCall, confidenceScaleSuspect,
+  return { reentryUnexplained, levelUnsourced, levelMislabelled, stopInCall, confidenceScaleSuspect,
            ...(counterTrend == null ? {} : { counterTrend }) };
 }
 

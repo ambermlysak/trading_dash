@@ -485,7 +485,12 @@ before 2026-12-15 they judged from different evidence. Now, in both:
 - **One price-context block** from `tickerEvidence()` over **index-aligned** bars: price,
   52-week band, RSI(14), the 20- and 5-session low/high, 50D/200D SMA and their relation, whether
   price is below both / above both / between, 1D/1W/1M/3M/1Y momentum, and the latest
-  completed session's volume against its 30-session average. Both writers fetch
+  completed session's volume against its 30-day average, **dated** (*"volume on 2026-12-15
+  (last completed session) was 0.91x the 30-day average"*; *"is not available"* when that bar
+  has none, never an older session's). While a session trades (`planSessionInProgress`) a line
+  adds that today's volume is not supplied and today's move must not be characterised by
+  volume: on 2026-12-16 NVDA, INTC and AMD each dismissed that day's bounce with the previous
+  session's figure. Both writers fetch
   `range=2y`, because a 1y range returns ~251 bars and 1Y momentum needs 253 — it never
   rendered before. The synthesis prompt keeps its own oscillator, implied-vol, analyst,
   insider and short-interest blocks.
@@ -525,7 +530,9 @@ before 2026-12-15 they judged from different evidence. Now, in both:
   either "keep" or "stay out", and the recommendation must say which. HOLD is for evidence
   that conflicts or gives no direction; evidence that as a whole points down is SELL and up
   is BUY, whether or not anyone holds the name. That boundary was added on 2026-12-16 after
-  INTC returned a "stay-out HOLD" at 68 on an almost wholly bearish summary. SELL is a directional
+  INTC returned a "stay-out HOLD" at 68 on an almost wholly bearish summary. A HOLD must also
+  name the strongest evidence each way and why neither wins, or say the evidence gives no
+  direction: that asks for the basis, it does not pick the rating. SELL is a directional
   claim because the top-3 ranking maps it to puts. Confidence is stated as 0 to 100: the
   nightly prompt never gave a scale, and 3 of 10 live answers on 2026-12-16 came back as 6.
 - **There is no hard trend gate, in code or in wording.**
@@ -548,6 +555,7 @@ alters the rating**; the record is stored as the model wrote it:
 |---|---|
 | `reentryUnexplained` | the plan was stopped, the rating is the same side, and `basisAfterStop ≠ changed` or `changedSince` is empty / says nothing changed |
 | `levelUnsourced: [..]` | any `$` figure — or bare number after a level word (*"stop below 118"*) — in `recommendation` not within `ANALYSIS_LEVEL_TOL_PCT` (0.5%) of a supplied level (the evidence levels, plan figures, the prior price, analyst targets) |
+| `levelMislabelled: [{field, price, named, matches[]}]` | `recommendation` or `summary` writes a price beside a supplied level's label, that label's figure is different, and the price is another supplied level's (NVDA 2026-12-16: *"20-session high $134.39"*, the 5-session high). Compared at the precision written, not at 0.5%. Blind spot: other words between the label and the price |
 | `stopInCall` | `recommendation` mentions a stop despite the rule |
 | `confidenceScaleSuspect` | the returned confidence is ≤ 10, which looks like an answer out of 10. The number is stored as returned |
 | `counterTrend` | BUY with the last **completed** close below both the 50D and 200D SMA, or SELL with it above both. The SMAs are of completed closes too, so mid-session they can differ slightly from the two printed in the prompt, which include the forming bar. `false` for HOLD; **omitted** when either SMA is unavailable |

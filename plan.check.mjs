@@ -50,6 +50,7 @@
  *  26. The completed-session ranges, today's line, the move since the stop-out, the added rules.
  *  27. No rule picks a rating: the trend rule, the rating definitions, stop-out rules only when
  *      stopped; counterTrend, confidenceScaleSuspect, and windows that are not levels.
+ *  28. The HOLD basis, the dated volume line, levelMislabelled.
  */
 import fs from 'fs';
 import { tally, record, reportVerdict, populated } from './check-harness.mjs';
@@ -539,7 +540,7 @@ console.log('\n== 12. One price-context block, both writers; the level labels ==
   row('no "Support"/"Resistance" label in the synthesis prompt', /\bSupport\b|\bResistance\b/.test(synth15), false);
   row('wire names unchanged: computeSR still returns support/resist',
     /function computeSR[\s\S]{0,300}support:[\s\S]{0,80}resist:/.test(src), true);
-  for (const s of ['RSI(14)', '50D SMA $', '200D SMA $', '52W range $', '1D ', '1W ', '1M ', '3M ', '1Y ', 'x the 30-session average']) {
+  for (const s of ['RSI(14)', '50D SMA $', '200D SMA $', '52W range $', '1D ', '1W ', '1M ', '3M ', '1Y ', 'x the 30-day average']) {
     row(`synthesis now sees ${s.trim()}`, synth15.includes(s), true);
   }
   row('trend relation stated', /Price is (below both|above both|between) the 50D and 200D SMA/.test(block15), true);
@@ -609,7 +610,7 @@ console.log('\n== 14. The flags, on hand-built model outputs ===================
   const fin = W.analysisFinalize({ ...base, changedSince: 'Nothing material.', recommendation: 'Buy, stop below 118' }, pc15, ev15, DEC15);
   row('finalize: rating stored as the model wrote it', fin.record.rating, 'BUY');
   row('finalize: recommendation stored verbatim', fin.record.recommendation, 'Buy, stop below 118');
-  row('finalize: flags stored beside it', j(fin.record.flags), j({ reentryUnexplained: true, levelUnsourced: [118], stopInCall: true, confidenceScaleSuspect: false, counterTrend: true }));
+  row('finalize: flags stored beside it', j(fin.record.flags), j({ reentryUnexplained: true, levelUnsourced: [118], levelMislabelled: [], stopInCall: true, confidenceScaleSuspect: false, counterTrend: true }));
   row('finalize: plan re-entered, reentry true', `${fin.plan.state}/${fin.plan.reentry}`, 'open/true');
   row('finalize: priceAtCall = the price shown', fin.record.priceAtCall, 123.62);
 }
@@ -1141,7 +1142,7 @@ console.log('\n== 26. The ranges, today so far, the move since the stop-out, the
 console.log('\n== 27. No rule picks a rating; the two added flags; windows are not levels ==\n');
 {
   const TREND = '- A BUY with price below both the 50D and 200D SMA, or a SELL above both, is a call against the trend. If you make one, say so in the summary and name what it rests on: reversal evidence in the price action, or fundamentals, valuation or news strong enough to outweigh the trend. An oversold or overbought reading alone is not reversal evidence. The trend is one input; weigh it with the rest.';
-  const DEFS = "- BUY: the evidence favours a move up that is worth acting on now or at the level you name. SELL: the evidence favours a move down, or an existing position should be exited. HOLD: no directional edge now — this covers both 'keep what you have' and 'stay out and wait'. HOLD is for evidence that conflicts or gives no direction. If the evidence as a whole points down, rate SELL; if it points up, rate BUY — whether or not anyone holds the name. If the call is HOLD, say in the recommendation which of the two you mean.";
+  const DEFS = "- BUY: the evidence favours a move up that is worth acting on now or at the level you name. SELL: the evidence favours a move down, or an existing position should be exited. HOLD: no directional edge now — this covers both 'keep what you have' and 'stay out and wait'. HOLD is for evidence that conflicts or gives no direction. If the evidence as a whole points down, rate SELL; if it points up, rate BUY — whether or not anyone holds the name. If the call is HOLD, say in the recommendation which of the two you mean. If the call is HOLD, name in the summary the strongest evidence pointing up and the strongest pointing down, and say why neither outweighs the other; or say that the evidence gives no direction.";
   const SCALE = '- confidence: an integer from 0 to 100.';
   const OUT3 = '(1) something has changed since the stop-out that supports a new entry — name it; (2) the thesis stands but nothing has changed — rate HOLD and name the supplied level that would make it actionable; (3) the evidence itself has turned — name which evidence.';
   const count = (x, y) => x.split(y).length - 1;
@@ -1220,6 +1221,63 @@ console.log('\n== 27. No rule picks a rating; the two added flags; windows are n
                            ['buy at $20', '[20]'], ['Buy above 20', '[20]'], ['Buy above 50D $250', '[250]']]) row(`"${r}"`, U(r), want);
 }
 
+console.log('\n== 28. The HOLD basis, the dated volume line, levelMislabelled ==============\n');
+{
+  const BASIS = "If the call is HOLD, name in the summary the strongest evidence pointing up and the strongest pointing down, and say why neither outweighs the other; or say that the evidence gives no direction.";
+  const count = (x, y) => x.split(y).length - 1;
+  row('HOLD basis: once each, after "which of the two you mean."', [nightly15, synth15].map(p => count(p, 'say in the recommendation which of the two you mean. ' + BASIS)).join('/'), '1/1');
+
+  const NOT = "Today's volume is not supplied; do not characterise today's move by volume.";
+  for (const s of ['NVDA', 'AAPL', 'MSFT']) {
+    /* Recomputed from the raw Yahoo volume array. The fixture's last row is the Dec 15
+       session, still forming at fetch, so the last completed row is n - 2. */
+    const raw = load(s), v = raw.indicators.quote[0].volume, n = v.length;
+    const at = (i, l = v) => { let t = 0; for (let k = i - 29; k <= i; k++) t += l[k]; return Math.round(l[i] / (t / 30) * 100) / 100; };
+    const mid = W.tickerEvidence(raw, midSession('2026-12-15')).momentumBlock;
+    console.log(`     ${s} mid-session: ${mid.split('\n').slice(1).join(' ⏎ ')}`);
+    row(`${s} mid-session: dated, vs recompute`, mid.match(/volume on .* average/)?.[0], `volume on 2026-12-14 (last completed session) was ${at(n - 2)}x the 30-day average`);
+    row(`${s}: the forming bar would have read differently (${at(n - 1)}x)`, at(n - 1) === at(n - 2), false);
+    row(`${s} mid-session: today's volume not supplied`, count(mid, NOT), 1);
+    const cut = trimChart(raw, '2026-12-14', raw.meta.regularMarketPrice);
+    const pre = W.tickerEvidence(cut, preOpen('2026-12-15')).momentumBlock;
+    row(`${s} pre-open: dated Dec 14, no "not supplied"`, `${pre.includes('volume on 2026-12-14 (last')}/${count(pre, NOT)}`, 'true/0');
+    const post = W.tickerEvidence(raw, afterBell('2026-12-15')).momentumBlock;
+    row(`${s} post-close: dated Dec 15, no "not supplied"`, `${post.includes(`volume on 2026-12-15 (last completed session) was ${at(n - 1)}x`)}/${count(post, NOT)}`, 'true/0');
+    const early = W.tickerEvidence(cut, midSession('2026-12-15')).momentumBlock;
+    row(`${s} mid-session, Yahoo has no bar for today yet: still said`, count(early, NOT), 1);
+  }
+  const hole = JSON.parse(JSON.stringify(load('NVDA'))); hole.indicators.quote[0].volume[hole.timestamp.length - 2] = null;
+  row('last completed session has no volume: withheld, not an older figure', W.tickerEvidence(hole, midSession('2026-12-15')).momentumBlock.match(/volume on [^\n]*/)?.[0], 'volume on 2026-12-14 (last completed session) is not available');
+  for (const [w, p] of [['nightly', nightly15], ['synthesis', synth15]]) row(`${w} prompt carries the dated line`, count(p, 'volume on 2026-12-14 (last completed session) was'), 1);
+
+  // levelMislabelled, on the levels NVDA's prompt supplied in Task 16.
+  const L = [['price', 123.02], ['52W low', 118.25], ['52W high', 243.37], ['20-session low', 119.11], ['20-session high', 171.5], ['5-session low', 119.11],
+             ['5-session high', 134.39], ["today's low", 118.25], ["today's high", 123.83], ['50D SMA', 177.91], ['200D SMA', 199.37], ['analyst mean target', 232.0731]]
+    .map(([label, value]) => ({ label, value }));
+  const M = (recommendation, summary = '') => j(W.analysisFlags({ rating: 'HOLD', recommendation, summary }, { plan: null, levels: L }).levelMislabelled);
+  const hit = (field, price, named, matches) => j([{ field, price, named, matches: [matches] }]);
+  const T16 = 'A close above the 20-session high $134.39 would turn this into a BUY; a break of today\'s low $118.25 with the 10Y above 4.88% would turn it into a SELL.';
+  for (const [name, got, want] of [
+    ['Task 16 NVDA, as written (summary)', M('Stay out; wait for reclaim of $134.39 before buying dip', T16), hit('summary', 134.39, '20-session high', '5-session high')],
+    ['the same in a recommendation', M('Buy above 20-session high $134.39'), hit('recommendation', 134.39, '20-session high', '5-session high')],
+    ['price before label', M('Wait for the $134.39 20-session high'), hit('recommendation', 134.39, '20-session high', '5-session high')],
+    ['50D at the 200D figure', M('Buy above 50D SMA at $199.37'), hit('recommendation', 199.37, '50D SMA', '200D SMA')],
+    ['bare 2dp price', M('Buy above the 50D at 199.37'), hit('recommendation', 199.37, '50D SMA', '200D SMA')],
+    ['correct: 5-session high $134.39', M('Buy above 5-session high $134.39'), '[]'],
+    ['correct: the $134.39 5-session high', M('Wait for the $134.39 5-session high'), '[]'],
+    ['correct, rounded: $232 mean target', M('Hold', 'the $232 mean target'), '[]'],
+    ['two levels share a value (5- and 20-session low)', M('Hold above 5-session low $119.11, 20-session low $119.11'), '[]'],
+    ['no label: $134.39', M('Stay out; wait for reclaim of $134.39'), '[]'],
+    ['two correct pairs, each label keeps its own price', M('Hold', 'between the 50D $177.91 and 200D $199.37'), '[]'],
+    ['label wrong but price matches nothing: levelUnsourced territory', M('Buy above 20-session high $150.00'), '[]'],
+    ['a percentage beside a label', M('Hold', 'the 50D is 10.8% below the 200D ($199.37)'), '[]'],
+  ]) row(name, got, want);
+  const bare = W.analysisFlags({ rating: 'HOLD', recommendation: 'Above 52W high $134.39' }, { plan: null, levels: L.filter(l => l.label !== '52W high') }).levelMislabelled;
+  row('the named label was not supplied: not flagged', j(bare), '[]');
+  const rec = W.analysisFinalize({ ...A('HOLD', 'Wait for 20-session high $' + ev15.sr5.resist.toFixed(2)) }, pc15, ev15, DEC15).record;
+  row('finalize: flagged, recommendation stored verbatim', `${rec.flags.levelMislabelled.length}/${rec.recommendation}`, `1/Wait for 20-session high $${ev15.sr5.resist.toFixed(2)}`);
+}
+
 process.exit(reportVerdict({
-  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 496,
+  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 533,
 }));
