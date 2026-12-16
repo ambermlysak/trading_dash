@@ -1499,6 +1499,14 @@ function computeSR(highs, lows) {
  * BLIND SPOT: an intraday trade through the stop after a mid-session issue that
  * recovers before the next evaluation that day is not seen.
  *
+ * THE RATCHET IS NEVER APPLIED MID-SESSION (2026-12-16, `planMayRatchet`). A stop
+ * tightened at 11am would be tested against that day's whole bar, so a low from
+ * before the tightening would read as a breach, indistinguishable from a real
+ * stop-out. A write while the session trades leaves an open plan's stop alone. A
+ * write after the close may tighten from that day's completed bar, and the cursor
+ * moves past that bar, so the new stop is tested from the next session on. Issue
+ * and re-entry are not ratchets: they set a stop at any hour, under the rule above.
+ *
  * THE PRIOR CALL LIVES HERE TOO (2026-12-16): `lastCall` is the newest call either
  * writer made, `prevCall` the newest from an EARLIER PT date. `analysis:`'s 2d TTL
  * loses Friday's call by Monday and is tied to the watchlist's spend gate, so it
@@ -1641,6 +1649,19 @@ function planSessionInProgress(ctx = {}) {
   if (min == null || !ctx.todayPt) return false;
   return tradingDayStatus(ctx.todayPt, isoDow(ctx.todayPt)).open
     && min >= POSTOPEN_OPEN_PT_MIN && min < MOOD_PRECLOSE_PT_HOUR * 60;
+}
+
+/** May this write tighten (or first set) an already-open plan's stop? Never while
+ *  the session is trading: see THE RATCHET IS NEVER APPLIED MID-SESSION above.
+ *  After the close it needs that day's completed bar. Without it the candidate
+ *  would come from the prior session, the cursor would stay there, and the next
+ *  pass would test today's whole bar against a stop set after it had traded. */
+function planMayRatchet(completed, ctx = {}) {
+  if (planSessionInProgress(ctx)) return false;
+  const min = ptMinutesOfDay(ctx.nowMs);
+  const afterClose = min != null && ctx.todayPt && min >= MOOD_PRECLOSE_PT_HOUR * 60
+    && tradingDayStatus(ctx.todayPt, isoDow(ctx.todayPt)).open;
+  return !afterClose || completed[completed.length - 1]?.d === ctx.todayPt;
 }
 
 /** Scan the bars after `checkedThrough` for a trade through the stop. `ctx`
@@ -1787,6 +1808,8 @@ function planApplyRating(evaluated, rating, bars, ctx = {}) {
      the same date (nightly pass, then the ticker-page button) must not move the
      stop, the issue date or the reference close; `ratchetPt` is that guard. */
   if (p.issuedPt === today || p.ratchetPt === today) return stamp(p);
+  // Refused without spending `ratchetPt`, so a write after the close may still tighten.
+  if (!planMayRatchet(completed, ctx)) return stamp(p);
   const c = planStopFor(side, completed);
   const next = { ...p, ratchetPt: today };
   if (c.stop == null) return stamp({ ...next, ...(p.stop == null ? { stopReason: c.stopReason } : {}) });

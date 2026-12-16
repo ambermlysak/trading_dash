@@ -44,6 +44,7 @@
  *  20. HOLD with no plan history writes state 'none' plus lastCall.
  *  21. A failed `plan:` read is unknown, and never overwrites the stored plan.
  *  22. The NVDA replay, Dec 9 → Dec 15, with prevCall on each day.
+ *  23. The ratchet is never applied mid-session; a post-close write uses that day's bar.
  */
 import fs from 'fs';
 import { tally, record, reportVerdict, populated } from './check-harness.mjs';
@@ -87,7 +88,12 @@ const load = s => JSON.parse(fs.readFileSync(`fixtures/plan-${s}-2026-12-15.char
 const BARS = Object.fromEntries(['NVDA', 'AAPL', 'MSFT'].map(s => [s, W.planBarsFromChart(load(s))]));
 const upTo = (bars, d) => bars.filter(b => b.d <= d);
 /* Clocks. 06:00 PT = 09:00 ET, before the bell: the nightly pass. */
-const preOpen  = d => ({ todayPt: d, todayEt: d, etHour: 9,  nowMs: Date.parse(`${d}T14:00:00Z`) });
+/* DST-aware: 06:00 PT is 14:00Z under PST and 13:00Z under PDT. A fixed 14:00Z put §3's
+   June/July AAPL passes at 07:00 PDT, mid-session, invisible until the engine read the
+   clock before a ratchet (2026-12-16). §23 prints both regimes. */
+const ptHour = ms => Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', hour: 'numeric', hourCycle: 'h23' }).format(new RealDate(ms)));
+const at6amPt = d => { const z13 = RealDate.parse(`${d}T13:00:00Z`); return ptHour(z13) === 6 ? z13 : z13 + 3_600_000; };
+const preOpen  = d => ({ todayPt: d, todayEt: d, etHour: 9,  nowMs: at6amPt(d) });
 const afterBell = d => ({ todayPt: d, todayEt: d, etHour: 17, nowMs: Date.parse(`${d}T22:00:00Z`) });
 const midSession = d => ({ todayPt: d, todayEt: d, etHour: 11, nowMs: Date.parse(`${d}T16:00:00Z`) });
 
@@ -877,9 +883,71 @@ console.log('\n== 22. NVDA replay, Dec 9 → Dec 15, BUY at every 06:00 PT pass 
     console.log(`     ${d}  bar ${last.d} low ${last.l.toFixed(2)} close ${last.c.toFixed(2)} | evaluated ${r.pc.evaluated?.state ?? 'no record'} | stored ${p.state} issued ${p.issuedPt} stop ${p.stop} reentry ${p.reentry} checkedThrough ${p.checkedThrough} | prevCall ${p.prevCall ? `${p.prevCall.ptDate} ${p.prevCall.rating} refClose ${p.prevCall.refClose}` : 'null'}`);
   }
   row('prevCall dates roll one trading day behind', j(out.map(x => x.prevCall?.ptDate ?? null)), j([null, ...days.slice(0, 4)]));
+  row('replay stops, Dec 9 → Dec 15', j(out.map(x => x.stop)), j([107.71, 111.45, 111.45, 111.45, 111.45]));
+  row('replay: one plan, never stopped', `${byPlan(out).length}/${out.every(x => x.state === 'open')}`, '1/true');
   row('stop never loosens within a plan', byPlan(out).every(run => run.every((x, i) => !i || x.stop >= run[i - 1].stop)), true);
 }
 
+console.log('\n== 23. The ratchet is never applied mid-session =============================\n');
+for (const d of ['2026-07-01', '2026-12-15']) {
+  row(`the pre-open clock on ${d} is 06:00 PT, not in session`, `${ptHour(preOpen(d).nowMs)}/${W.planSessionInProgress(preOpen(d))}`, '6/false');
+}
+for (const side of ['BUY', 'SELL']) {
+  /* A steady trend in the plan's favour: +0.5 a day, range 1.5, so ATR is 1.5 and the
+     stop sits 3 behind the reference close. SELL is the same series reflected through
+     K. Issued pre-open Dec 14; NO pre-open pass on Dec 15, whose low (111.80) lies
+     between the stop in force (111.50) and the mid-session candidate (112.00). */
+  const buy = side === 'BUY', M = v => buy ? v : K - v, view = b => buy ? b : mirror(b);
+  const r2 = v => Math.round(v * 100) / 100;
+  const up = line(30, 100, 0.5, 1.5, '2026-11-02');                  // Nov 2 → Dec 11
+  const [D0, D1, D2] = ['2026-12-14', '2026-12-15', '2026-12-16'];
+  const mk = (d, l, c, h = c + 0.75) => ({ d, o: c, h, l, c, v: 1 });
+  const b0 = [...up, mk(D0, 114.25, 115)];                           // through Dec 14
+  const b1 = [...b0, mk(D1, 111.8, 115.5)];                          // through Dec 15
+  const step = (plan, bars, clock) => {
+    const v = view(bars), ev = W.planEvaluate(plan, v, { ...clock, livePrice: v.at(-1).c });
+    return { ev, plan: W.planApplyRating(ev, side, v, clock) };
+  };
+  const p0 = W.planApplyRating(null, side, view(up), preOpen(D0));
+  const cand = W.planStopFor(side, view(b0)).stop;
+  const mid = step(p0, b1, midSession(D1));
+  console.log(`     ${side}: stop in force ${p0.stop} · Dec 15 extreme so far ${M(111.8).toFixed(2)} · mid-session candidate ${cand}`);
+  row(`${side} fixture: the extreme lies between stop and candidate`, buy ? p0.stop < 111.8 && 111.8 < cand : p0.stop > M(111.8) && M(111.8) > cand, true);
+  row(`${side} mid-session write: stop unchanged`, mid.plan.stop, M(111.5));
+  row(`${side}   ... plan open`, mid.plan.state, 'open');
+  row(`${side}   ... history and basis unchanged`, `${mid.plan.stopHistory.length}/${mid.plan.stopBasis === p0.stopBasis}`, '1/true');
+  row(`${side}   ... the day's ratchet is not spent`, mid.plan.ratchetPt, D0);
+
+  // The next pre-open pass: Dec 15 is tested against the OLD stop, then the stop tightens.
+  // Independent ATR: one true range of 116.25 − 111.80 = 4.45 after a run of 1.5s.
+  const want = r2(M(115.5 - 2 * (1.5 * 13 + 4.45) / 14));
+  const nxt = step(mid.plan, b1, preOpen(D2));
+  console.log(`     ${side} next pre-open: ${mid.plan.stop} → ${nxt.plan.stop} · ${nxt.plan.stopBasis}`);
+  row(`${side} next pre-open: evaluated open, not a false stop-out`, nxt.ev.state, 'open');
+  near(`${side}   ... stop tightens`, nxt.plan.stop, want, 0.011);
+  row(`${side}   ... past the Dec 15 extreme, so a re-test WOULD breach`, buy ? nxt.plan.stop > 111.8 : nxt.plan.stop < M(111.8), true);
+  row(`${side}   ... cursor at Dec 15`, nxt.plan.checkedThrough, D1);
+  row(`${side}   ... Dec 15 is not re-tested against the new stop`, step(nxt.plan, b1, preOpen(D2)).ev.state, 'open');
+  const hit = step(nxt.plan, [...b1, mk(D2, 112, 115)], preOpen('2026-12-17')).ev;
+  row(`${side}   ... the session after it IS tested`, `${hit.state}/${hit.breachPt}`, `stopped/${D2}`);
+
+  // A post-close write on Dec 15 tightens from Dec 15's completed bar.
+  const pm = step(mid.plan, b1, afterBell(D1));
+  near(`${side} post-close write tightens`, pm.plan.stop, want, 0.011);
+  row(`${side}   ... from that day's completed bar`, `${pm.plan.checkedThrough}/${pm.plan.ratchetPt}/${pm.plan.state}`, `${D1}/${D1}/open`);
+  row(`${side}   ... next pre-open: that bar is not tested against it`, step(pm.plan, b1, preOpen(D2)).ev.state, 'open');
+  const pmHit = step(pm.plan, [...b1, mk(D2, 112, 115)], preOpen('2026-12-17')).ev;
+  row(`${side}   ... the next session is`, `${pmHit.state}/${pmHit.breachPt}`, `stopped/${D2}`);
+  // Post-close, but the day's bar is not in the payload: nothing to tighten from.
+  const noBar = step(mid.plan, b0, afterBell(D1));
+  row(`${side} post-close without that day's bar: stop unchanged`, `${noBar.plan.stop}/${noBar.plan.ratchetPt}`, `${M(111.5)}/${D0}`);
+  // The pre-open ratchet on Dec 15 itself still works as before.
+  row(`${side} a pre-open pass on Dec 15 tightens to the candidate`, step(p0, b0, preOpen(D1)).plan.stop, cand);
+  // Issue and re-entry still set a stop mid-session.
+  const iss = W.planApplyRating(null, side, view(b1), midSession(D1));
+  row(`${side} a mid-session ISSUE still sets a stop`, `${iss.stop}/${iss.issuedInSession}`, `${cand}/true`);
+}
+
 process.exit(reportVerdict({
-  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 281,
+  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 321,
 }));
