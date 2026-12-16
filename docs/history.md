@@ -131,6 +131,19 @@ prompt would have said the session was *"still trading"* with `closedThrough` nu
 and a failed `plan:` read was treated as "no plan", so one KV error would have replaced a
 live stop with a freshly issued one. Both fixed, both in `plan.check.mjs` (§19, §21, §15e).
 
+**Second follow-up, 2026-12-16 — two gaps that could misreport a stop.** Both were listed as
+known gaps by the follow-up above; neither had been seen live.
+
+- **A false stop-out.** With no pre-open pass that day, a mid-session write tightened the stop
+  and the next pass tested that day's whole bar against it. In `plan.check.mjs` §23 a stop at
+  111.50 tightened to 112.00 after a low of 111.80 had already traded: the old engine reports
+  `stopped`. The ratchet now waits for the close or the next pre-open pass.
+- **A missed stop-out.** The issue-day bar was skipped whole, so a close through the stop went
+  unreported if nothing re-evaluated the plan that day. Its close is now tested once (§24).
+- **The check's own clock was wrong in summer.** `preOpen()` hardcoded 14:00Z, which is 07:00
+  PDT, so §3's June/July AAPL "pre-open" passes ran mid-session. Nothing read the clock before
+  a ratchet, so nothing showed it until this change refused to tighten there.
+
 **The replay.** A BUY at every 06:00 PT pass, Dec 9 → Dec 15, real bars: issued 2026-12-09
 at 107.71, tightened to **111.45** on Dec 10, unchanged since, never hit, `prevCall` one
 trading day behind throughout. The 124 in the incident was the model's number, not one this

@@ -45,6 +45,7 @@
  *  21. A failed `plan:` read is unknown, and never overwrites the stored plan.
  *  22. The NVDA replay, Dec 9 → Dec 15, with prevCall on each day.
  *  23. The ratchet is never applied mid-session; a post-close write uses that day's bar.
+ *  24. The issue day's CLOSE is tested once its bar has completed, BUY and SELL.
  */
 import fs from 'fs';
 import { tally, record, reportVerdict, populated } from './check-harness.mjs';
@@ -948,6 +949,67 @@ for (const side of ['BUY', 'SELL']) {
   row(`${side} a mid-session ISSUE still sets a stop`, `${iss.stop}/${iss.issuedInSession}`, `${cand}/true`);
 }
 
+console.log('\n== 24. A close through the stop on the issue day ============================\n');
+for (const side of ['BUY', 'SELL']) {
+  /* Flat 100s, range 2: ATR 2, stop 96 (SELL 104, reflected about 100). Every plan
+     here is issued at 08:00 PT with price on the safe side, at 99 (SELL 101). */
+  const buy = side === 'BUY', M = v => buy ? v : 200 - v;
+  const view = b => buy ? b : b.map(x => ({ ...x, o: M(x.o), h: M(x.l), l: M(x.h), c: M(x.c) }));
+  const base = line(40, 100, 0, 2, '2026-11-02');
+  const bar = (d, l, c, h = 101) => ({ d, o: 100, h, l, c, v: 1 });
+  const E = (p, bars, clock) => { const v = view(bars); return W.planEvaluate(p, v, { ...clock, livePrice: v.at(-1).c }); };
+  const issueOn = (d, low) => {
+    const hist = base.filter(b => b.d < d);
+    return { hist, p: W.planApplyRating(null, side, view([...hist, bar(d, low, 99)]), midSession(d)) };
+  };
+  const say = e => `${e.state}/${e.breachPt}/${e.breachExtreme}/${e.breachClose}/${e.closedThrough}/${e.breachPartial}`;
+  const D = '2026-12-14', N = '2026-12-15', N2 = '2026-12-16', N3 = '2026-12-17';
+
+  const { hist, p } = issueOn(D, 98);
+  row(`${side} issued mid-session at the stop`, `${p.stop}/${p.issuedInSession}/${p.checkedThrough}`, `${M(96)}/true/2026-12-11`);
+  // That day closes at 95, through the stop; the next session trades wholly on the safe side.
+  const thru = [...hist, bar(D, 94.5, 95)], safe = [...thru, bar(N, 98, 100)];
+  const WANT = `stopped/${D}/${M(95)}/${M(95)}/true/false`;
+  const next = E(p, thru, preOpen(N));
+  console.log('     ' + W.planSentence(next));
+  row(`${side} closed through: next morning's pass`, say(next), WANT);
+  row(`${side}   ... after a wholly safe next session`, say(E(p, safe, preOpen(N2))), WANT);
+  row(`${side}   ... several sessions later`, say(E(p, [...safe, bar(N2, 98, 100)], preOpen(N3))), WANT);
+  row(`${side}   ... during the next session (forming bar safe)`, say(E(p, safe, midSession(N))), WANT);
+  row(`${side}   ... that evening, after the bell`, say(E(p, thru, afterBell(D))), WANT);
+  row(`${side}   ... evaluated again: the same breach, not a second one`, say(E(next, safe, preOpen(N2))), WANT);
+
+  // That day's extreme was through the stop BEFORE issue; the close was not.
+  const q = issueOn(D, 90).p, held = [...hist, bar(D, 90, 98)];
+  const ok = E(q, held, preOpen(N));
+  row(`${side} extreme through, close not: open, cursor past the day`, `${ok.state}/${ok.checkedThrough}`, `open/${D}`);
+  const eve = E(q, held, afterBell(D));
+  row(`${side}   ... that evening too`, `${eve.state}/${eve.checkedThrough}`, `open/${D}`);
+  row(`${side}   ... and again the next morning (tested once)`, `${E(eve, held, preOpen(N)).state}`, 'open');
+  row(`${side}   ... several sessions later`, E(q, [...held, bar(N, 98, 100), bar(N2, 98, 100)], preOpen(N3)).state, 'open');
+  row(`${side} a close exactly at the stop is not a breach`, E(q, [...hist, bar(D, 90, 96)], preOpen(N)).state, 'open');
+  // Double-count guard: once the cursor has passed the day, its close is never re-read,
+  // including against a stop tightened since.
+  const tight = { ...ok, stop: M(98.5) };
+  row(`${side} a tighter stop later: the issue-day close 98 is not re-tested`, E(tight, held, preOpen(N)).state, 'open');
+  const later = E(ok, [...held, bar(N, 95.5, 97)], preOpen(N2));
+  row(`${side} the next session's extreme is tested as usual`, `${later.state}/${later.breachPt}/${later.breachExtreme}`, `stopped/${N}/${M(95.5)}`);
+
+  // While the issue day is still trading its close does not exist yet.
+  const forming = E(q, held, midSession(D));
+  row(`${side} still trading: live price only, cursor not moved`, `${forming.state}/${forming.checkedThrough}`, 'open/2026-12-11');
+  // The issue-day bar is missing: unknown with a reason, then settled when it returns.
+  const gone = E(p, [...hist, bar(N, 98, 100)], preOpen(N2));
+  row(`${side} issue-day bar missing: unknown, naming the day`, `${gone.state}/${/2026-12-14 session.*no completed bar/.test(gone.unknownReason)}`, 'unknown/true');
+  row(`${side}   ... the bar returns: the breach is found`, say(E(gone, safe, preOpen(N2))), WANT);
+
+  // Friday mid-session issue, Monday 06:00.
+  const F = '2026-12-11', fri = issueOn(F, 90), mon = preOpen(D);
+  row(`${side} Friday issue closed through: Monday says stopped Friday`, say(E(fri.p, [...fri.hist, bar(F, 90, 95)], mon)), `stopped/${F}/${M(95)}/${M(95)}/true/false`);
+  const fo = E(fri.p, [...fri.hist, bar(F, 90, 98)], mon);
+  row(`${side} Friday issue, close held: Monday open, cursor at Friday`, `${fo.state}/${fo.checkedThrough}`, `open/${F}`);
+}
+
 process.exit(reportVerdict({
-  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 321,
+  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 359,
 }));

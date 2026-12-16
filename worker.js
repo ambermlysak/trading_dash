@@ -1493,9 +1493,13 @@ function computeSR(highs, lows) {
  * THE ISSUE-DAY RULE (2026-12-16). A plan issued (or re-issued) WHILE A SESSION IS
  * TRADING carries `issuedInSession: true`, and that day's bar low/high is never
  * tested: daily bars cannot separate trading before the plan existed from trading
- * after it. On that day only, the test is the LIVE PRICE at evaluation time
- * against the stop. From the next session on, the normal bar test applies. A plan
- * issued before the open keeps the whole issue-day bar.
+ * after it. While that session trades, the test is the LIVE PRICE at evaluation
+ * time against the stop. Once its bar has completed, the first evaluation, that
+ * evening or days later, tests the issue day's CLOSE: the close always comes after
+ * the issue, so it is the one figure in that bar the plan owns. The cursor then
+ * passes the day, so it is tested once. A missing issue-day bar is `unknown`. From
+ * the next session on, the normal bar test applies. A plan issued before the open
+ * keeps the whole issue-day bar.
  * BLIND SPOT: an intraday trade through the stop after a mid-session issue that
  * recovers before the next evaluation that day is not seen.
  *
@@ -1677,9 +1681,10 @@ function planScan(plan, completed, partial, ctx = {}) {
   }
   let through = from;
   const liveOnlyDay = plan.issuedInSession ? plan.issuedPt : null;
-  if (liveOnlyDay && ctx.todayPt === liveOnlyDay) {
-    // Still the issue day: earlier sessions were closed before the plan existed,
-    // so the live price is the only thing to test.
+  const issueBar = liveOnlyDay && from < liveOnlyDay ? completed.find(b => b.d === liveOnlyDay) : null;
+  if (liveOnlyDay && ctx.todayPt === liveOnlyDay && !issueBar) {
+    // Still the issue day and its bar has not completed (or the cursor is already
+    // past it): the live price is the only thing to test.
     const today = bars.find(b => b.d === liveOnlyDay);
     const live  = Number.isFinite(ctx.livePrice) ? ctx.livePrice : (today?.c ?? null);
     if (live == null) return { unknown: true, reason: `no live price on ${liveOnlyDay}, the day the plan was issued mid-session` };
@@ -1690,10 +1695,22 @@ function planScan(plan, completed, partial, ctx = {}) {
     }
     return { tested: true, checkedThrough: from };
   }
+  if (liveOnlyDay && from < liveOnlyDay && ctx.todayPt > liveOnlyDay && !issueBar) {
+    return { unknown: true, reason: `the ${liveOnlyDay} session, the day the plan was issued mid-session, has no completed bar, so its close cannot be tested` };
+  }
   for (const b of bars) {
     if (b.d <= from) continue;
     const isPartial = b === partial;
-    if (b.d === liveOnlyDay) { if (!isPartial) through = b.d; continue; }
+    if (b.d === liveOnlyDay) {
+      // The issue day: its CLOSE is tested, once. The low/high is not attributable.
+      if (isPartial) continue;
+      if (plan.side === 'BUY' ? b.c < plan.stop : b.c > plan.stop) {
+        return { breach: true, breachPt: b.d, breachExtreme: planR(b.c), breachClose: planR(b.c),
+          breachPartial: false, closedThrough: true };
+      }
+      through = b.d;
+      continue;
+    }
     const ext = plan.side === 'BUY' ? b.l : b.h;
     if (ext == null) {
       return { unknown: true, reason: `the ${b.d} session has no ${plan.side === 'BUY' ? 'low' : 'high'} in the bars` };

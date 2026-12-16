@@ -323,13 +323,13 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 **`plan` imports NAMED function exports** too, and hands every engine call its clock.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
-144 / 287 / 87 / 113 / 139 / 108 / 235 / 246 / 862 / 234 / 281** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 108 / 235 / 246 / 862 / 234 / 359** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan — **3,184** (plan 219 new on 2026-12-15 and 219 → 281 on
+printtape / postopen / plan — **3,262** (plan 219 new on 2026-12-15 and 219 → 281 → 359 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
 80 → 108 the same day, its new §8 importing the default export to drive the real batch
-and analysis handlers; a full run that day observed 3,255 with 3 failing, all
+and analysis handlers; the last full run that day observed 3,333 with 3 failing, all
 `earnings-timing`'s live tape; printtape 543 → 862 on 2026-09-03, the two-gate
 restructure; daily-slots 55 → 138 and longarch 241 → 246 on 2026-11-13, the post-open
 slot; postopen 234 new and daily-slots 138 → 139 on 2026-11-16, the post-open defects —
@@ -491,8 +491,10 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
   with no model judgment, and **nothing may override, cap or rewrite a rating from it** —
   a stop-out does not by itself turn BUY into HOLD. It lives in its own key because
   `analysis:`'s 2d TTL loses a Friday record by Monday; `PLAN_TTL` is 90d, refreshed on
-  every write. **A stop may tighten and never loosen**, at most once per PT date, and
-  the breach scan reads bars **after `checkedThrough`** only — re-testing every bar
+  every write. **A stop may tighten and never loosen**, at most once per PT date and
+  **never while the session is trading** (`planMayRatchet`: pre-open, or post-close from
+  that day's completed bar — a stop tightened at 11am was tested against that morning's
+  low and fabricated a stop-out); issue and re-entry are exempt. The breach scan reads bars **after `checkedThrough`** only — re-testing every bar
   since issue against a tightened stop fabricates a breach. Missing bars are
   **`unknown`, never `open`**. **Nothing purges the key** and no POST/DELETE route can
   reach it; only the two analysis writers write it. Stop = last completed close ∓
@@ -509,9 +511,11 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
   a HOLD with no history is `state: 'none'`. **Do not raise `ANALYSIS_TTL` to solve a
   weekend gap**: its 2d is the watchlist's spend gate
 - **THE ISSUE-DAY RULE.** A plan issued or re-issued mid-session (`issuedInSession`,
-  decided by `planSessionInProgress` from `tradingDayStatus` + `ptMinutesOfDay`) does not
-  test that day's low/high; that day only, the LIVE PRICE is tested. Issued pre-open, the
-  whole day counts
+  decided by `planSessionInProgress` from `tradingDayStatus` + `ptMinutesOfDay`) never
+  tests that day's low/high. While that session trades, the LIVE PRICE is tested; the first
+  evaluation after its bar completes, however many days later, tests its **CLOSE**, once. A
+  close through is a breach dated the issue day, `closedThrough: true`; a missing issue-day
+  bar is `unknown`. Issued pre-open, the whole day counts
 - **A FAILED `plan:` READ IS NOT "NO PLAN".** The writers then store no plan at all, or a
   KV blip would replace a live stop with a fresh one. On the wire (`planWire`): `null` = no
   key; a bare `{state:'unknown', reason}` = unreadable; otherwise the stored plan, **as of
