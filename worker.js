@@ -1609,6 +1609,29 @@ function readPlanRecord(raw) {
   return raw;
 }
 
+/** The `plan` block every endpoint ships. THREE STATES A READER MUST BE ABLE TO
+ *  TELL APART: `null` = no `plan:` key; `{state:'unknown', reason}` alone = the
+ *  key could not be read or is not this schema; otherwise the stored plan, whose
+ *  own state may be `unknown` (with its `reason`, stop and side still present).
+ *  `asOf` is when the plan was last evaluated by a writer, in epoch ms: nothing
+ *  here re-tests it against today's bars. `full` adds the rest of the stored
+ *  record (refClose, lastCall, prevCall …) for the two single-ticker endpoints;
+ *  the watchlist row takes the block alone. */
+function planWire(raw, { error = null, full = false } = {}) {
+  if (error) return { state: 'unknown', reason: `the plan record could not be read: ${error}` };
+  if (raw == null) return null;
+  const p = readPlanRecord(raw);
+  if (!p) return { state: 'unknown', reason: `the stored plan record is not readable as schema ${PLAN_SCHEMA}` };
+  return {
+    ...(full ? p : {}),
+    state: p.state, side: p.side ?? null, stop: p.stop ?? null, stopBasis: p.stopBasis ?? null,
+    issuedPt: p.issuedPt ?? null, reentry: p.reentry ?? false, priorStop: p.priorStop ?? null,
+    breachPt: p.breachPt ?? null, breachExtreme: p.breachExtreme ?? null, closedThrough: p.closedThrough ?? null,
+    stopHistory: p.stopHistory ?? [], checkedThrough: p.checkedThrough ?? null, asOf: p.updatedTs ?? null,
+    ...(p.state === 'unknown' ? { reason: p.unknownReason ?? 'no reason recorded' } : {}),
+  };
+}
+
 /** Is the cash session trading at `ctx.nowMs`? Decided from the repo's existing
  *  helpers only: `tradingDayStatus` for the day (weekends, NYSE holidays),
  *  `ptMinutesOfDay` for the clock, 06:30 ≤ PT < 13:00. Early closes are not
@@ -7100,7 +7123,8 @@ const AI_SYNTHESIS_SCHEMA = {
  *
  *  | era | what wrote it | core present? |
  *  |---|---|---|
- *  | `canonical` | either writer, 2026-08-20 onward | yes |
+ *  | `canonical-plan` | either writer since the plan engine (2026-12-15): canonical plus `changedSince` · `basisAfterStop` · `flags` · `priceAtCall` | yes |
+ *  | `canonical` | either writer, 2026-08-20 until then | yes |
  *  | `legacy-synthesis` | `POST /api/ai/synthesis` before 2026-08-20 | after mapping `action` → `recommendation` |
  *  | `legacy-quartet` | the nightly pass before the four columns were consolidated | **no** — rating only |
  *  | `absent` | nothing stored, or unparseable | no |
@@ -7141,7 +7165,8 @@ function readAnalysisRecord(raw) {
     : recommendation && !canonicalRec ? 'not-in-legacy-synthesis-shape'
     : 'none';
 
-  const era = canonicalRec ? 'canonical'
+  const planShape = ANALYSIS_BASIS_AFTER_STOP.includes(raw.basisAfterStop) && raw.flags && typeof raw.flags === 'object';
+  const era = canonicalRec ? (planShape ? 'canonical-plan' : 'canonical')
     : legacyAction || factors || thesis ? 'legacy-synthesis'
     : rating ? 'legacy-quartet'
     : 'absent';
@@ -7176,6 +7201,16 @@ function readAnalysisRecord(raw) {
   };
 }
 
+/** The 2026-12-15 fields, shared by the analysis payload and the watchlist row.
+ *  Omitted, never nulled: absent means the record predates them. */
+function analysisPlanFields(rec) {
+  return {
+    ...(rec?.changedSince   ? { changedSince:   rec.changedSince   } : {}),
+    ...(rec?.basisAfterStop ? { basisAfterStop: rec.basisAfterStop } : {}),
+    ...(rec?.flags          ? { flags:          rec.flags          } : {}),
+  };
+}
+
 /** The canonical record as it goes back over the wire, with the era attached so a
  *  consumer can distinguish "this writer does not produce factors" from "this
  *  Worker is too old to send them". `factors` and `thesis` are OMITTED when
@@ -7190,10 +7225,7 @@ function analysisRecordPayload(rec) {
     summary: rec.summary,
     ...(rec.factors ? { factors: rec.factors } : {}),
     ...(rec.thesis  ? { thesis:  rec.thesis  } : {}),
-    // Omitted, never nulled — absent means the record predates 2026-12-15.
-    ...(rec.changedSince   ? { changedSince:   rec.changedSince   } : {}),
-    ...(rec.basisAfterStop ? { basisAfterStop: rec.basisAfterStop } : {}),
-    ...(rec.flags          ? { flags:          rec.flags          } : {}),
+    ...analysisPlanFields(rec),
     ...(rec.priceAtCall != null ? { priceAtCall: rec.priceAtCall } : {}),
     ts: rec.ts,
     schemaEra: rec.era,
@@ -7594,6 +7626,7 @@ const AI_TASKS = {
         finalize: result => analysisFinalize(result, f.planCtx, f.evidence, clock),
         // The model did not answer: the breach evaluation is still a fact.
         onFailure: () => analysisOnModelFailure(f.planCtx),
+        planError: f.planCtx.planError,
       };
     },
   },
@@ -7633,7 +7666,7 @@ async function handleAi(type, ticker, request, origin, env, ctx) {
       ctx?.waitUntil(analysisPersist(env, sym, fin).catch(() => {}));
     }
     return json({
-      ticker: sym, type, analysis: fin.record, plan: fin.plan ?? null, ts: Date.now(),
+      ticker: sym, type, analysis: fin.record, plan: planWire(fin.plan, { error: built?.planError, full: true }), ts: Date.now(),
       _meta: srcMeta('Claude synthesis', {
         ttlSeconds: task.cacheTtl, note: `${type} · prompt built server-side`,
       }),
@@ -15087,7 +15120,7 @@ async function handleWatchlistBatch(symbols, origin, env, ctx, request) {
     const batch = tickers.slice(i, i + CHUNK);
     await Promise.allSettled(batch.map(async ticker => {
       try {
-        const [chartRes, fundRes, analysisRes] = await Promise.allSettled([
+        const [chartRes, fundRes, analysisRes, planRes] = await Promise.allSettled([
           yahoo(`/v8/finance/chart/${ticker}`, '?range=3mo&interval=1d'),
           yahooAuth(
             `/v10/finance/quoteSummary/${ticker}`,
@@ -15095,6 +15128,8 @@ async function handleWatchlistBatch(symbols, origin, env, ctx, request) {
             env,
           ),
           env?.REC_LOG?.get(`analysis:${ticker}`, 'json'),
+          // +1 KV read per row (2026-12-16): 15 at the dashboard's 15-symbol chunk.
+          env?.REC_LOG?.get(`plan:${ticker}`, 'json'),
         ]);
 
         let price = null, changePct = null, volume = null;
@@ -15203,9 +15238,11 @@ async function handleWatchlistBatch(symbols, origin, env, ctx, request) {
         let recommendation = null, drivers = null, summary = null, rating = null, confidence = null, analysisTs = null;
         const cached = analysisRes.status === 'fulfilled' ? analysisRes.value : null;
         const rec    = readAnalysisRecord(cached);
+        let planFields = {};
         if (rec.ok && Date.now() - (rec.ts || 0) < 172_800_000) {
           ({ recommendation, drivers, summary, rating, confidence } = rec);
           analysisTs = rec.ts;
+          planFields = analysisPlanFields(rec);
         }
 
         /* Regression channel, evaluated HERE rather than in the chart block above
@@ -15280,6 +15317,12 @@ async function handleWatchlistBatch(symbols, origin, env, ctx, request) {
             ? (rating === 'BUY' ? 1 : rating === 'SELL' ? -1 : 0) * (confidence ?? 50)
             : null,
           analysisTs,
+          ...planFields,
+          /* The stop and whether it was hit. Served even when the call itself has
+             expired: the plan outlives `analysis:` on purpose. `lastCall` and
+             `prevCall` stay off the row. */
+          plan: planRes.status === 'fulfilled' ? planWire(planRes.value)
+            : planWire(null, { error: planRes.reason?.message || 'KV read failed' }),
         };
       } catch (e) {
         console.error(`[watchlist] ${ticker}:`, e.message);
@@ -18317,10 +18360,12 @@ export default {
             const rec    = readAnalysisRecord(cached);
             if (!rec.ok) return err(cached ? `unusable record: ${rec.reason}` : 'not found', 404, origin);
             /* The plan rides BESIDE the call, never inside it (2026-12-15): a second
-               KV read, and `plan: null` when there is none. Additive — a consumer
-               that does not know the field ignores it. */
-            let plan = null;
-            try { plan = readPlanRecord(await env?.REC_LOG?.get(`plan:${sub.toUpperCase()}`, 'json')); } catch (_) {}
+               KV read. `null` when there is no key, `unknown` with a reason when the
+               read failed — see planWire. Additive: a consumer that does not know
+               the field ignores it. */
+            let plan;
+            try { plan = planWire(await env?.REC_LOG?.get(`plan:${sub.toUpperCase()}`, 'json'), { full: true }); }
+            catch (e) { plan = planWire(null, { error: e.message }); }
             return json({ ...analysisRecordPayload(rec), plan }, 200, origin);
           }
           if (request.method === 'POST') {

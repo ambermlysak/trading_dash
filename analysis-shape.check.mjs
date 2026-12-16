@@ -36,6 +36,10 @@
  *      and never emits the three dropped fields.
  *   6. Both schemas agree on the core, at the source level.
  *   7. index.html no longer defaults a factor score to 50 anywhere.
+ *   8. The plan on the wire (2026-12-16), driven through the REAL fetch handler
+ *      with KV and Yahoo stubbed: the batch row's `plan` in all three states, the
+ *      omitted-not-nulled fields, the per-request operation count at 15 symbols,
+ *      and POST/DELETE of `analysis:` leaving `plan:` alone.
  */
 import fs from 'fs';
 import { tally, record, reportVerdict, populated } from './check-harness.mjs';
@@ -72,7 +76,7 @@ const M = new Function([
   basisConst,
   grabObjConst('AI_FACTOR_SCHEMA'), grabObjConst('AI_SYNTHESIS_SCHEMA'),
   grabObjConst('ANALYSIS_SCHEMA'),
-  grab('readAnalysisRecord'), grab('analysisRecordPayload'),
+  grab('readAnalysisRecord'), grab('analysisPlanFields'), grab('analysisRecordPayload'),
   'return { readAnalysisRecord, analysisRecordPayload, AI_SYNTHESIS_SCHEMA, ANALYSIS_SCHEMA };',
 ].join('\n'))();
 
@@ -372,6 +376,94 @@ console.log('\n== 7. index.html no longer fabricates a factor score ============
       /FACTOR_PANEL_KEYS/.test(page), true);
 }
 
+console.log('\n== 8. The plan on the wire - the real handlers, stubbed I/O =================\n');
+{
+  let ext = 0;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => { ext++; return new Response('{}', { status: 404 }); };   // before the import: INSTR captures it
+  const W = await import('./worker.js');
+  const ops = [];
+  const mk = init => {
+    const m = new Map(Object.entries(init).map(([k, v]) => [k, JSON.stringify(v)]));
+    return { m,
+      async get(k, ty) { ops.push(`get ${k}`);
+        if (k === 'plan:BROKE') throw new Error('KV 500');
+        const v = m.get(k); return v == null ? null : ty === 'json' ? JSON.parse(v) : v; },
+      async put(k, v) { ops.push(`put ${k}`); m.set(k, v); },
+      async delete(k) { ops.push(`delete ${k}`); m.delete(k); },
+      async list() { return { keys: [], list_complete: true }; } };
+  };
+  const STOPPED = { schema: 1, side: 'BUY', state: 'stopped', issuedPt: '2026-12-11', refClose: 125.57, stop: 124,
+    stopBasis: 'b', checkedThrough: '2026-12-11', stopHistory: [{ pt: '2026-12-11', stop: 124, kind: 'issue' }],
+    reentry: false, priorStop: null, breachPt: '2026-12-14', breachExtreme: 123.54, breachClose: 123.62,
+    closedThrough: true, unknownReason: null, updatedTs: TS, lastCall: { rating: 'BUY', ptDate: '2026-12-14' }, prevCall: null };
+  const NEW_REC = { ...CANONICAL, changedSince: 'Nothing material.', basisAfterStop: 'unchanged_wait', priceAtCall: 123.62,
+    flags: { reentryUnexplained: false, levelUnsourced: [], stopInCall: false } };
+  const filler = Array.from({ length: 10 }, (_, i) => `F${String.fromCharCode(65 + i)}`);
+  const SYMS = ['HAVE', 'NONE', 'BROKE', 'UNK', 'OLDSC', ...filler];
+  const kv = mk({ 'yahoo:crumb': { crumb: 'c', cookie: '', ts: Date.now() },
+    ...Object.fromEntries(SYMS.map(s => [`analysis:${s}`, s === 'HAVE' ? NEW_REC : CANONICAL])),
+    'plan:HAVE': STOPPED,
+    'plan:UNK': { ...STOPPED, state: 'unknown', breachPt: null, breachExtreme: null, closedThrough: null, unknownReason: 'no daily bars available' },
+    'plan:OLDSC': { ...STOPPED, schema: 0 } });
+  const env = { REC_LOG: kv, AI_GATE_SECRET: 's' };
+  const call = (path, init = {}) => W.default.fetch(new Request('https://w.dev/api' + path, { ...init,
+    headers: { Origin: 'http://localhost:8123', ...(init.headers || {}) } }), env, { waitUntil() {} });
+
+  ops.length = 0; ext = 0;
+  const body = await (await call('/watchlist/batch?symbols=' + SYMS.join(','))).json();
+  const S = body.stocks;
+  const planGets = ops.filter(o => o.startsWith('get plan:')).length;
+  const anGets   = ops.filter(o => o.startsWith('get analysis:')).length;
+  console.log(`     15 symbols: KV ops ${ops.length} = analysis ${anGets} + plan ${planGets} + other ${ops.length - anGets - planGets} (${ops.filter(o => !/(analysis|plan):/.test(o)).join(', ')})`);
+  row('15 rows returned', Object.keys(S).length, 15);
+  row('one analysis: read per row', anGets, 15);
+  row('one plan: read per row, no more', planGets, 15);
+  row('the batch writes nothing here', ops.some(o => /^(put|delete) (analysis|plan):/.test(o)), false);
+  const PLAN_KEYS = ['state', 'side', 'stop', 'stopBasis', 'issuedPt', 'reentry', 'priorStop', 'breachPt',
+    'breachExtreme', 'closedThrough', 'stopHistory', 'checkedThrough', 'asOf'];
+  for (const s of ['HAVE', 'NONE', 'BROKE', 'UNK', 'OLDSC']) console.log(`     ${pad(s, 6)}${j(S[s].plan)}`);
+  row('plan present: exactly the thirteen fields', eq(Object.keys(S.HAVE.plan).sort(), [...PLAN_KEYS].sort()), true);
+  row('plan present: the stop-out', `${S.HAVE.plan.state}/${S.HAVE.plan.stop}/${S.HAVE.plan.breachPt}/${S.HAVE.plan.breachExtreme}`, 'stopped/124/2026-12-14/123.54');
+  row('asOf = the record updatedTs', S.HAVE.plan.asOf, TS);
+  row('lastCall / prevCall stay off the row', ['lastCall', 'prevCall'].some(k => k in S.HAVE.plan || k in S.HAVE), false);
+  row('no plan: key: plan is null', S.NONE.plan, null);
+  row('  ... and the field is present', 'plan' in S.NONE, true);
+  row('read failed: unknown with the reason', j(S.BROKE.plan), j({ state: 'unknown', reason: 'the plan record could not be read: KV 500' }));
+  row('stored unknown: reason, and the stop survives', `${S.UNK.plan.state}/${S.UNK.plan.reason}/${S.UNK.plan.stop}`, 'unknown/no daily bars available/124');
+  row('unreadable schema: unknown, not null', S.OLDSC.plan?.state, 'unknown');
+  row('a failed plan read does not cost the row its call', S.BROKE.recommendation, CANONICAL.recommendation);
+  row('a failed plan read does not queue a Claude call', body.analysisLoading, false);
+  row('new record: changedSince / basisAfterStop on the row', `${S.HAVE.changedSince}/${S.HAVE.basisAfterStop}`, 'Nothing material./unchanged_wait');
+  row('new record: the three flags', j(S.HAVE.flags), j(NEW_REC.flags));
+  row('older record: omitted, not nulled', ['changedSince', 'basisAfterStop', 'flags'].some(k => k in S.NONE), false);
+
+  const have = await (await call('/analysis/HAVE')).json();
+  row('GET analysis: schemaEra names the new shape', have.schemaEra, 'canonical-plan');
+  row('GET analysis: the same thirteen plan fields', PLAN_KEYS.every(k => j(have.plan[k]) === j(S.HAVE.plan[k])), true);
+  row('GET analysis: lastCall is served here', have.plan.lastCall?.rating, 'BUY');
+  const none = await (await call('/analysis/NONE')).json();
+  row('GET analysis: older record keeps era canonical, plan null', `${none.schemaEra}/${none.plan}`, 'canonical/null');
+  row('GET analysis: read failed is unknown', (await (await call('/analysis/BROKE')).json()).plan?.state, 'unknown');
+
+  // POST and DELETE cannot reach plan:. Compared on raw stored bytes.
+  const before = kv.m.get('plan:HAVE');
+  const auth = { 'x-dash-key': 's', 'Content-Type': 'application/json' };
+  ops.length = 0;
+  const post = await call('/analysis/HAVE', { method: 'POST', headers: auth, body: j({ ...CANONICAL, plan: { state: 'open', stop: 1 } }) });
+  const postOps = [...ops];
+  const after = await (await call('/analysis/HAVE')).json();
+  row('POST with a plan in the body: the stored plan is still served', after.plan.stop, 124);
+  ops.length = 0;
+  const del = await call('/analysis/HAVE', { method: 'DELETE', headers: auth });
+  console.log(`     POST ops: ${postOps.join(', ')} · DELETE ops: ${ops.join(', ')}`);
+  row('POST accepted / DELETE accepted', `${post.status}/${del.status}`, '200/200');
+  row('neither touches any plan: key', [...postOps, ...ops].some(o => o.includes('plan:')), false);
+  row('plan:HAVE byte-identical after both', kv.m.get('plan:HAVE') === before, true);
+  row('analysis:HAVE is gone (the DELETE did run)', kv.m.has('analysis:HAVE'), false);
+  globalThis.fetch = realFetch;
+}
+
 process.exit(reportVerdict({
-  label: 'analysis record shape', comparisons: t.comparisons, failures: t.failures, minComparisons: 80,
+  label: 'analysis record shape', comparisons: t.comparisons, failures: t.failures, minComparisons: 108,
 }));
