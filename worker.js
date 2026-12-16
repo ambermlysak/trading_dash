@@ -1489,9 +1489,21 @@ function computeSR(highs, lows) {
  * the close, `refClose` is that day's close and its low happened BEFORE the
  * plan existed. Pre-open (the 06:00 nightly pass) this is identical to "every
  * bar on or after issuedPt", because the reference session is the prior one.
- * BLIND SPOT: a plan issued intraday has its reference at yesterday's close and
- * tests today's forming bar in full, including any part of the session that
- * traded before issue. Daily bars cannot separate the two; no intraday feed. */
+ *
+ * THE ISSUE-DAY RULE (2026-12-16). A plan issued (or re-issued) WHILE A SESSION IS
+ * TRADING carries `issuedInSession: true`, and that day's bar low/high is never
+ * tested: daily bars cannot separate trading before the plan existed from trading
+ * after it. On that day only, the test is the LIVE PRICE at evaluation time
+ * against the stop. From the next session on, the normal bar test applies. A plan
+ * issued before the open keeps the whole issue-day bar.
+ * BLIND SPOT: an intraday trade through the stop after a mid-session issue that
+ * recovers before the next evaluation that day is not seen.
+ *
+ * THE PRIOR CALL LIVES HERE TOO (2026-12-16): `lastCall` is the newest call either
+ * writer made, `prevCall` the newest from an EARLIER PT date. `analysis:`'s 2d TTL
+ * loses Friday's call by Monday and is tied to the watchlist's spend gate, so it
+ * stays 2d and the call rides on this 90d record instead. Every analysed ticker
+ * therefore has a plan: record; a HOLD with no plan history is `state: 'none'`. */
 const PLAN_SCHEMA          = 1;
 const PLAN_STOP_ATR_MULT   = 2;
 const PLAN_ATR_PERIOD      = 14;
@@ -1597,8 +1609,20 @@ function readPlanRecord(raw) {
   return raw;
 }
 
-/** Scan the bars after `checkedThrough` for a trade through the stop. */
-function planScan(plan, completed, partial) {
+/** Is the cash session trading at `ctx.nowMs`? Decided from the repo's existing
+ *  helpers only: `tradingDayStatus` for the day (weekends, NYSE holidays),
+ *  `ptMinutesOfDay` for the clock, 06:30 ≤ PT < 13:00. Early closes are not
+ *  modelled, the same gap as `scheduled()`. */
+function planSessionInProgress(ctx = {}) {
+  const min = ptMinutesOfDay(ctx.nowMs);
+  if (min == null || !ctx.todayPt) return false;
+  return tradingDayStatus(ctx.todayPt, isoDow(ctx.todayPt)).open
+    && min >= POSTOPEN_OPEN_PT_MIN && min < MOOD_PRECLOSE_PT_HOUR * 60;
+}
+
+/** Scan the bars after `checkedThrough` for a trade through the stop. `ctx`
+ *  carries `todayPt` and `livePrice`, used only by the issue-day rule above. */
+function planScan(plan, completed, partial, ctx = {}) {
   const bars = partial ? [...completed, partial] : completed;
   if (plan.stop == null) return { tested: false, reason: plan.stopReason || 'no stop to test' };
   const from = plan.checkedThrough ?? plan.refPt ?? null;
@@ -1608,9 +1632,24 @@ function planScan(plan, completed, partial) {
     return { unknown: true, reason: `bars begin ${bars[0].d}, after the last session checked (${from})` };
   }
   let through = from;
+  const liveOnlyDay = plan.issuedInSession ? plan.issuedPt : null;
+  if (liveOnlyDay && ctx.todayPt === liveOnlyDay) {
+    // Still the issue day: earlier sessions were closed before the plan existed,
+    // so the live price is the only thing to test.
+    const today = bars.find(b => b.d === liveOnlyDay);
+    const live  = Number.isFinite(ctx.livePrice) ? ctx.livePrice : (today?.c ?? null);
+    if (live == null) return { unknown: true, reason: `no live price on ${liveOnlyDay}, the day the plan was issued mid-session` };
+    if (plan.side === 'BUY' ? live < plan.stop : live > plan.stop) {
+      const trading = planSessionInProgress(ctx);
+      return { breach: true, breachPt: liveOnlyDay, breachExtreme: planR(live), breachClose: planR(live),
+        breachPartial: trading, closedThrough: trading ? null : true };
+    }
+    return { tested: true, checkedThrough: from };
+  }
   for (const b of bars) {
     if (b.d <= from) continue;
     const isPartial = b === partial;
+    if (b.d === liveOnlyDay) { if (!isPartial) through = b.d; continue; }
     const ext = plan.side === 'BUY' ? b.l : b.h;
     if (ext == null) {
       return { unknown: true, reason: `the ${b.d} session has no ${plan.side === 'BUY' ? 'low' : 'high'} in the bars` };
@@ -1637,10 +1676,11 @@ function planScan(plan, completed, partial) {
 function planEvaluate(prior, bars, ctx = {}) {
   const p = readPlanRecord(prior);
   if (!p) return null;
+  if (p.state === 'stopped' && p.breachPartial) return planSettleBreach(p, bars, ctx);
   if (p.state !== 'open' && p.state !== 'unknown') return { ...p };
-  const base = { ...p, evaluatedPt: ctx.todayPt ?? null };
+  const base = { ...p, evaluatedPt: ctx.todayPt ?? null, updatedTs: ctx.nowMs ?? null };
   const { completed, partial } = planSplitBars(bars, ctx);
-  const s = planScan(p, completed, partial);
+  const s = planScan(p, completed, partial, ctx);
   if (s.unknown) return { ...base, state: 'unknown', unknownReason: s.reason };
   if (s.breach) {
     return { ...base, state: 'stopped', unknownReason: null, breachPt: s.breachPt, breachExtreme: s.breachExtreme,
@@ -1648,6 +1688,22 @@ function planEvaluate(prior, bars, ctx = {}) {
   }
   return { ...base, state: 'open', unknownReason: null,
     ...(s.tested ? { checkedThrough: s.checkedThrough } : {}) };
+}
+
+/** A breach caught mid-session has no close yet. Once that session's bar is
+ *  completed, fill in the close, `closedThrough` and the final extreme, or the
+ *  next day's prompt still says the session is "still trading". The state stays
+ *  stopped whatever the close was. On a mid-session issue day the bar's low/high
+ *  is not attributable to the plan, so only the close can extend the extreme. */
+function planSettleBreach(p, bars, ctx) {
+  const b = planSplitBars(bars, ctx).completed.find(x => x.d === p.breachPt);
+  if (!b) return { ...p };
+  const buy = p.side === 'BUY';
+  const liveOnly = p.issuedInSession && p.issuedPt === p.breachPt;
+  const cands = [p.breachExtreme, liveOnly ? b.c : (buy ? b.l : b.h)].filter(Number.isFinite);
+  return { ...p, breachPartial: false, breachClose: planR(b.c),
+    closedThrough: buy ? b.c < p.stop : b.c > p.stop,
+    breachExtreme: planR(buy ? Math.min(...cands) : Math.max(...cands)) };
 }
 
 function planPriorStopBlock(p) {
@@ -1670,7 +1726,7 @@ function planApplyRating(evaluated, rating, bars, ctx = {}) {
   const issue = (extra = {}) => {
     const s = planStopFor(side, completed);
     return stamp({
-      side, state: 'open', issuedPt: today, refPt: s.refPt, refClose: s.refClose, atr14: s.atr14,
+      side, state: 'open', issuedPt: today, issuedInSession: planSessionInProgress(ctx), refPt: s.refPt, refClose: s.refClose, atr14: s.atr14,
       stop: s.stop, stopBasis: s.stopBasis, stopReason: s.stopReason,
       checkedThrough: s.refPt, ratchetPt: today,
       stopHistory: s.stop != null ? [{ pt: today, stop: s.stop, basis: s.stopBasis, kind: 'issue' }] : [],
@@ -1724,6 +1780,34 @@ function planApplyRating(evaluated, rating, bars, ctx = {}) {
   });
 }
 
+/** The newest call from a PT date BEFORE today, off a plan record. A same-day
+ *  second write must still see the previous trading day's call, not this
+ *  morning's — that is what `prevCall` is kept for. */
+function planPriorCall(plan, todayPt) {
+  const last = plan?.lastCall ?? null;
+  return last && last.ptDate === todayPt ? (plan.prevCall ?? null) : last;
+}
+
+/** POST-MODEL: put the call on the record. `applied` is planApplyRating's result;
+ *  null (HOLD, no plan history) becomes a `state: 'none'` record so the call
+ *  still survives the weekend. A same-date second write replaces `lastCall` and
+ *  leaves `prevCall` alone. */
+function planWithCall(applied, priorPlan, result, bars, ctx = {}) {
+  const today = ctx.todayPt ?? null;
+  const { completed } = planSplitBars(bars, ctx);
+  return {
+    ...(applied || { schema: PLAN_SCHEMA, state: 'none', side: null, stop: null,
+      evaluatedPt: today, updatedTs: ctx.nowMs ?? null }),
+    lastCall: {
+      rating: result?.rating ?? null, recommendation: result?.recommendation ?? null,
+      changedSince: result?.changedSince ?? null, basisAfterStop: result?.basisAfterStop ?? null,
+      ptDate: today, refClose: completed.length ? planR(completed[completed.length - 1].c) : null,
+      ts: ctx.nowMs ?? null,
+    },
+    prevCall: planPriorCall(priorPlan, today),
+  };
+}
+
 /** One plain sentence describing the plan, for both prompts. Built by code. */
 function planSentence(plan) {
   if (!plan || plan.state === 'none') return 'No BUY or SELL plan is on record for this ticker.';
@@ -1765,7 +1849,7 @@ function planClock(now = new Date()) {
 /* Named FUNCTION exports for plan.check.mjs — every named export must be a
    function or workerd refuses to boot. */
 export { planBarsFromChart, planSplitBars, planAtr, planStopFor, readPlanRecord, planEvaluate,
-         planApplyRating, planSentence, planClock };
+         planApplyRating, planSentence, planClock, planSessionInProgress, planPriorCall, planWithCall };
 /* …and the prompt half (2026-12-15), declared further down; hoisted bindings. */
 export { tickerEvidence, analysisHeadlines, analysisHeadlinesBlock, analysisPlanContext, analysisLevelsCited,
          analysisFlags, analysisFinalize, buildNightlyAnalysisPrompt, buildSynthesisPrompt,
@@ -7194,7 +7278,7 @@ function tickerEvidence(chartResult, clock = {}) {
   ].filter(([, v]) => fin(v) != null).map(([label, value]) => ({ label, value }));
 
   return {
-    bars, price, w52h, w52l, bandPos, rsi, sr, s50, s200, trend, momentum: m, rvol, levels,
+    bars, price, livePrice: fin(meta.regularMarketPrice), w52h, w52l, bandPos, rsi, sr, s50, s200, trend, momentum: m, rvol, levels,
     block: `TECHNICALS AND PRICE ACTION\n${priceCtx ? priceCtx + '.' : 'Unavailable.'}\n\nMOMENTUM\n${momentumCtx || 'Unavailable.'}`,
   };
 }
@@ -7214,44 +7298,34 @@ function analysisHeadlinesBlock(sym, titles) {
     + (titles.length ? titles.map(h => `- ${h}`).join('\n') : '- none retrieved');
 }
 
-/** The ET session date and hour a timestamp falls in — used only to name which
- *  close a legacy prior record (no `priceAtCall`) was looking at. */
-function etSessionOf(ms) {
-  const d = new Date(ms);
-  return {
-    d: new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(d),
-    h: Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', hourCycle: 'h23' }).format(d)),
-  };
-}
-
 /** PRE-MODEL, PURE: read the plan and the prior call, evaluate the breach, and
  *  build the PRIOR CALL AND PLAN STATE block. Called by both writers with the
- *  raw KV values they read, so the block is identical for identical inputs. */
-function analysisPlanContext(sym, { planRaw, priorRaw, evidence, clock }) {
-  const priorPlan = readPlanRecord(planRaw);
-  const evaluated = planEvaluate(priorPlan, evidence?.bars || [], clock);
-  const priorRec  = readAnalysisRecord(priorRaw);
+ *  raw KV value they read, so the block is identical for identical inputs.
+ *  The prior call comes from the plan record (`planPriorCall`), never from
+ *  `analysis:` — that key expires over a weekend.
+ *
+ *  `planError` is set when the `plan:` READ FAILED, which is not "no plan": the
+ *  block says the state is unknown, and the finalizers write NO plan record, so a
+ *  KV blip cannot replace a live stop with a freshly issued one. */
+function analysisPlanContext(sym, { planRaw, planError = null, evidence, clock }) {
+  const priorPlan = planError ? null : readPlanRecord(planRaw);
+  const evaluated = planEvaluate(priorPlan, evidence?.bars || [], { ...clock, livePrice: evidence?.livePrice ?? null });
+  const prior     = planPriorCall(priorPlan, clock?.todayPt);
   const price     = evidence?.price ?? null;
 
-  const priorPt = priorRec.ts != null ? ptDate(new Date(priorRec.ts)) : null;
-  const callLine = priorRec.rating
-    ? `Prior call (${priorPt ?? 'date unknown'} PT): ${priorRec.rating}${priorRec.recommendation ? ` — "${priorRec.recommendation}"` : ''}.`
-    : 'No prior record available: the last analysis has expired (2-day retention) or none was written.';
+  const callLine = planError
+    ? `The prior call and plan record could not be read (${planError}). Neither is known; do not assume there was none.`
+    : prior?.rating
+      ? `Prior call (${prior.ptDate ?? 'date unknown'} PT): ${prior.rating}${prior.recommendation ? ` — "${prior.recommendation}"` : ''}.`
+      : `No prior call is on record: plan tracking for this ticker began on ${priorPlan?.lastCall?.ptDate ?? clock?.todayPt}. `
+        + 'Calls and stop-outs before that date were not recorded.';
 
-  /* Price since the prior record. `priceAtCall` when the record carries it; for an
-     older record, the close of the session that record was looking at — named as
-     such, because it is a reconstruction, not the price it quoted. */
-  let then = null, thenLabel = null;
-  if (priorRec.rating && priorRec.priceAtCall != null) { then = priorRec.priceAtCall; thenLabel = 'the price at the prior call'; }
-  else if (priorRec.rating && priorRec.ts != null && evidence?.bars?.length) {
-    const s = etSessionOf(priorRec.ts);
-    const b = [...evidence.bars].reverse().find(x => s.h >= SWING_SETTLE_ET_HOUR ? x.d <= s.d : x.d < s.d);
-    if (b) { then = b.c; thenLabel = `the ${b.d} close, the last session the prior record could have seen`; }
-  }
-  const moveLine = !priorRec.rating ? null
+  // Price since the prior call: `refClose`, the last completed close it could see.
+  const then = prior?.rating && Number.isFinite(prior.refClose) ? prior.refClose : null;
+  const moveLine = !prior?.rating ? null
     : (then != null && price != null)
-      ? `Price since the prior record: $${planFmt(then)} (${thenLabel}) → $${planFmt(price)} now, ${((price - then) / then * 100 >= 0 ? '+' : '')}${((price - then) / then * 100).toFixed(1)}%.`
-      : 'Price since the prior record: not determinable from the bars available.';
+      ? `Price since the prior call: $${planFmt(then)} (the last completed close at that call) → $${planFmt(price)} now, ${((price - then) / then * 100 >= 0 ? '+' : '')}${((price - then) / then * 100).toFixed(1)}%.`
+      : 'Price since the prior call: not determinable, no reference close was recorded.';
 
   const pl = evaluated;
   const planExtra = pl?.priorStop && pl.state === 'open'
@@ -7263,11 +7337,18 @@ function analysisPlanContext(sym, { planRaw, priorRaw, evidence, clock }) {
   addL('plan stop', pl?.stop); addL('plan reference close', pl?.refClose);
   addL('breach extreme', pl?.breachExtreme); addL('breach close', pl?.breachClose);
   addL('prior plan stop', pl?.priorStop?.stop); addL('prior plan breach extreme', pl?.priorStop?.breachExtreme);
-  addL('price at prior record', then);
+  addL('reference close at prior call', then);
 
-  const block = ['PRIOR CALL AND PLAN STATE', callLine, `Plan: ${planSentence(pl)}${planExtra}`, moveLine]
-    .filter(Boolean).join('\n');
-  return { priorPlan, evaluated, priorRec, block, levels, stopped: pl?.state === 'stopped' };
+  const planLine = planError ? 'Plan: unknown. Do not assume a plan is intact or that none exists.'
+    : `Plan: ${planSentence(pl)}${planExtra}`;
+  const block = ['PRIOR CALL AND PLAN STATE', callLine, planLine, moveLine].filter(Boolean).join('\n');
+  return { priorPlan, evaluated, prior, planError, block, levels, stopped: pl?.state === 'stopped' };
+}
+
+/** What a writer persists when the model did not answer: the breach evaluation,
+ *  which is a fact either way. Nothing to keep for no plan or `none`. */
+function analysisOnModelFailure(pc) {
+  return pc?.evaluated && pc.evaluated.state !== 'none' ? { plan: pc.evaluated, record: null } : null;
 }
 
 /** The rules both prompts add — every existing rule in each prompt stays. */
@@ -7309,7 +7390,10 @@ function analysisFlags(result, { plan, levels }) {
 
 /** POST-MODEL, PURE: apply the rating to the plan and build both records. */
 function analysisFinalize(result, pc, evidence, clock) {
-  const plan = planApplyRating(pc.evaluated, result?.rating, evidence?.bars || [], clock);
+  const bars = evidence?.bars || [];
+  // An unreadable plan record is left alone, never overwritten by a fresh issue.
+  const plan = pc.planError ? null
+    : planWithCall(planApplyRating(pc.evaluated, result?.rating, bars, clock), pc.priorPlan, result, bars, clock);
   const flags = analysisFlags(result, { plan: pc.evaluated, levels: pc.levels });
   const record = { ...result, flags, priceAtCall: evidence?.price ?? null, ts: clock.nowMs ?? Date.now() };
   return { plan, record };
@@ -7317,17 +7401,16 @@ function analysisFinalize(result, pc, evidence, clock) {
 
 /** Writes in the order the design fixes: plan first (a stop-out is a fact
  *  whether or not the analysis write lands), then the analysis record. A null
- *  plan writes nothing — "no plan before, HOLD now" has nothing to store. */
+ *  plan writes nothing: the `plan:` read failed, and the stored one must stand. */
 async function analysisPersist(env, sym, { plan, record }) {
   if (plan) await env?.REC_LOG?.put(`plan:${sym}`, JSON.stringify(plan), { expirationTtl: PLAN_TTL });
   if (record) await env?.REC_LOG?.put(`analysis:${sym}`, JSON.stringify(record), { expirationTtl: ANALYSIS_TTL });
 }
 
 /** Gather everything the synthesis prompt quotes. ~5 external subrequests, plus
- *  the `plan:` and prior `analysis:` reads the PRIOR CALL AND PLAN STATE block
- *  needs (2 bindings, 2026-12-15). */
+ *  the one `plan:` read the PRIOR CALL AND PLAN STATE block needs. */
 async function gatherSynthesisFacts(sym, env, clock = planClock()) {
-  const [chartRes, quoteRes, ivRes, newsRes, insiderRes, shortRes, planRes, priorRes] = await Promise.allSettled([
+  const [chartRes, quoteRes, ivRes, newsRes, insiderRes, shortRes, planRes] = await Promise.allSettled([
     // 2y, not 1y: a 1y range returns ~251 bars and 1Y momentum needs 253, so it
     // never rendered. Same single fetch — the range costs payload, not subrequests.
     yahoo(`/v8/finance/chart/${encodeURIComponent(sym)}`, '?range=2y&interval=1d'),
@@ -7338,16 +7421,14 @@ async function gatherSynthesisFacts(sym, env, clock = planClock()) {
     env?.REC_LOG?.get(`insider:${sym}`, 'json') ?? Promise.resolve(null),
     env?.REC_LOG?.get(`short:${sym}`, 'json') ?? Promise.resolve(null),
     env?.REC_LOG?.get(`plan:${sym}`, 'json') ?? Promise.resolve(null),
-    env?.REC_LOG?.get(`analysis:${sym}`, 'json') ?? Promise.resolve(null),
   ]);
 
   const facts = { symbol: sym };
   const chartResult = chartRes.status === 'fulfilled' ? chartRes.value?.chart?.result?.[0] : null;
   facts.evidence = tickerEvidence(chartResult, clock);
   facts.planCtx  = analysisPlanContext(sym, {
-    planRaw:  planRes.status === 'fulfilled' ? planRes.value : null,
-    // Through the normaliser inside analysisPlanContext — never read raw.
-    priorRaw: priorRes.status === 'fulfilled' ? priorRes.value : null,
+    planRaw:   planRes.status === 'fulfilled' ? planRes.value : null,
+    planError: planRes.status === 'rejected' ? (planRes.reason?.message || 'KV read failed') : null,
     evidence: facts.evidence, clock,
   });
   facts.chartOk = !!chartResult;
@@ -7512,7 +7593,7 @@ const AI_TASKS = {
         prompt: buildSynthesisPrompt(sym, f),
         finalize: result => analysisFinalize(result, f.planCtx, f.evidence, clock),
         // The model did not answer: the breach evaluation is still a fact.
-        onFailure: () => f.planCtx.evaluated ? { plan: f.planCtx.evaluated, record: null } : null,
+        onFailure: () => analysisOnModelFailure(f.planCtx),
       };
     },
   },
@@ -15469,15 +15550,19 @@ const ANALYSIS_SCHEMA = {
    COST PER TICKER (rule #1; quote the derivation, not a counter — this runs
    inside the 06:00 snapshot fan-out, never alone). Before: ext 3 (chart, v10,
    Claude) + bindings 3 (daily:snapshot, econ:fred, analysis put) = capCost 6.
-   After: ext 4 (+ search news) + bindings 6 (+ plan get, analysis get, plan put)
-   = capCost 10. Exclusions: a v10 401/403 retry (+1 ext, + crumb re-acquire),
-   Claude retries (up to +3 ext), an econ:fred miss (+FRED fetch + 1 put), and the
-   once-per-isolate yahoo:crumb read. At the 60-name `sweepUniverse` cap: 360 → 600. */
+   After: ext 4 (+ search news) + bindings 5 (+ plan get, plan put) = capCost 9.
+   It was 6 / 10 for one commit: the prior call came from an `analysis:` get until
+   2026-12-16, when it moved onto the plan record. A HOLD with no plan history
+   now writes `plan:` too, so every rating costs the same 5 (it was 5 before:
+   analysis get, no plan put). Exclusions: a v10 401/403 retry (+1 ext, + crumb
+   re-acquire), Claude retries (up to +3 ext), an econ:fred miss (+FRED fetch + 1
+   put), and the once-per-isolate yahoo:crumb read. At the 60-name
+   `sweepUniverse` cap: 540 of the 10,000. */
 async function refreshTickerAnalysis(ticker, env) {
   const clock = planClock();
   let pc = null;
   try {
-    const [chartRes, fundRes, snapRes, newsRes, planRes, priorRes] = await Promise.allSettled([
+    const [chartRes, fundRes, snapRes, newsRes, planRes] = await Promise.allSettled([
       // 2y: 1Y momentum needs 253 bars and a 1y range returns ~251 (see gatherSynthesisFacts).
       yahoo(`/v8/finance/chart/${ticker}`, '?range=2y&interval=1d'),
       yahooAuth(
@@ -15488,15 +15573,13 @@ async function refreshTickerAnalysis(ticker, env) {
       env?.REC_LOG?.get('daily:snapshot', 'json') ?? Promise.resolve(null),
       yahoo('/v1/finance/search', `?q=${encodeURIComponent(ticker)}&quotesCount=0&newsCount=${ANALYSIS_HEADLINES_MAX}`),
       env?.REC_LOG?.get(`plan:${ticker}`, 'json') ?? Promise.resolve(null),
-      // Read raw here and normalised inside analysisPlanContext → readAnalysisRecord.
-      env?.REC_LOG?.get(`analysis:${ticker}`, 'json') ?? Promise.resolve(null),
     ]);
 
     const chartResult = chartRes.status === 'fulfilled' ? chartRes.value?.chart?.result?.[0] : null;
     const evidence = tickerEvidence(chartResult, clock);
     pc = analysisPlanContext(ticker, {
-      planRaw:  planRes.status === 'fulfilled' ? planRes.value : null,
-      priorRaw: priorRes.status === 'fulfilled' ? priorRes.value : null,
+      planRaw:   planRes.status === 'fulfilled' ? planRes.value : null,
+      planError: planRes.status === 'rejected' ? (planRes.reason?.message || 'KV read failed') : null,
       evidence, clock,
     });
     const headlines = newsRes.status === 'fulfilled' ? analysisHeadlines(newsRes.value) : [];
@@ -15559,7 +15642,8 @@ async function refreshTickerAnalysis(ticker, env) {
       analysis = JSON.parse(await workerClaude(prompt, env, 850, ANALYSIS_SCHEMA));
     } catch (e) {
       // A stop-out is a fact whether or not the model answered.
-      if (pc.evaluated) await analysisPersist(env, ticker, { plan: pc.evaluated, record: null }).catch(() => {});
+      const fail = analysisOnModelFailure(pc);
+      if (fail) await analysisPersist(env, ticker, fail).catch(() => {});
       throw e;
     }
     await analysisPersist(env, ticker, analysisFinalize(analysis, pc, evidence, clock));

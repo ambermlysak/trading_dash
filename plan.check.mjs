@@ -35,6 +35,15 @@
  *      KV stubbed — the order of operations, and the plan written when the model
  *      call fails.
  *  16. The schemas and the normaliser carry the two new fields.
+ * Sections (Task 3, 2026-12-16), the prior call on the plan record and the issue day:
+ *  17. Friday call, Monday pass: the block shows Friday's call with its date.
+ *  18. Nightly write then a same-day button write: the block still shows the
+ *      previous trading day's call; the stop is unchanged.
+ *  19. A plan issued mid-session does not test that day's earlier low; the next
+ *      session does. A plan issued pre-open tests the whole day.
+ *  20. HOLD with no plan history writes state 'none' plus lastCall.
+ *  21. A failed `plan:` read is unknown, and never overwrites the stored plan.
+ *  22. The NVDA replay, Dec 9 → Dec 15, with prevCall on each day.
  */
 import fs from 'fs';
 import { tally, record, reportVerdict, populated } from './check-harness.mjs';
@@ -459,6 +468,10 @@ const PRIOR = {   // the Dec 14 06:05 PT nightly record, as the incident describ
   rating: 'BUY', confidence: 64, recommendation: 'Buy above 124 support, stop below 124',
   drivers: ['Momentum: 1W -4%'], summary: 'Two sentences. Here.', ts: RealDate.parse('2026-12-14T14:05:00Z'),
 };
+/* The same call as it rides on the plan record from 2026-12-16. */
+const CALL14 = { rating: 'BUY', recommendation: PRIOR.recommendation, changedSince: 'No prior record.',
+  basisAfterStop: 'not_applicable', ptDate: '2026-12-14', refClose: 127.53, ts: PRIOR.ts };
+const seedC = o => seed({ lastCall: CALL14, prevCall: null, ...o });
 const SYN_FACTS = (ev, pc) => ({ symbol: 'NVDA', price: ev.price, sector: 'Technology', evidence: ev, planCtx: pc,
   ind: { macdH: -1.2, bbPos: 12, stochK: 10, stochD: 14, cci: -150, hv30: 48.2 },
   iv: null, analyst: { low: 100, mean: 180, high: 250, trend: null }, fundamentals: {}, insider: null, short: null,
@@ -466,7 +479,7 @@ const SYN_FACTS = (ev, pc) => ({ symbol: 'NVDA', price: ev.price, sector: 'Techn
 
 console.log('\n== 11. The stop-out sentence appears in both prompts =========================\n');
 const ev15 = W.tickerEvidence(chart15, DEC15);
-const pc15 = W.analysisPlanContext('NVDA', { planRaw: seed(), priorRaw: PRIOR, evidence: ev15, clock: DEC15 });
+const pc15 = W.analysisPlanContext('NVDA', { planRaw: seedC(), evidence: ev15, clock: DEC15 });
 const nightly15 = W.buildNightlyAnalysisPrompt('NVDA', {
   evidenceBlock: ev15.block, priorBlock: pc15.block, headlinesBlock: W.analysisHeadlinesBlock('NVDA', ['Nvidia slides as chip stocks retreat']),
   fundCtx: 'Sector: Technology', sentimentCtx: 'Analyst mean target $180', macroCtx: '', econCtx: '', sector: 'Technology' });
@@ -478,12 +491,15 @@ const synth15 = W.buildSynthesisPrompt('NVDA', SYN_FACTS(ev15, pc15));
   row('nightly prompt carries the stop-out sentence', nightly15.includes(STOP), true);
   row('synthesis prompt carries the stop-out sentence', synth15.includes(STOP), true);
   row('prior call line names rating, call and PT date', pc15.block.includes('Prior call (2026-12-14 PT): BUY — "Buy above 124 support, stop below 124".'), true);
-  row('price since prior: Dec 11 close → now, −3.1%', pc15.block.includes('$127.53 (the 2026-12-11 close') && pc15.block.includes('→ $123.62 now, -3.1%.'), true);
-  const noPrior = W.analysisPlanContext('NVDA', { planRaw: null, priorRaw: null, evidence: ev15, clock: DEC15 });
-  row('no prior record: said so', /No prior record available/.test(noPrior.block), true);
+  row('price since prior: lastCall.refClose → now, −3.1%', pc15.block.includes('$127.53 (the last completed close at that call) → $123.62 now, -3.1%.'), true);
+  // The first pass after deploy: no plan: key. Nothing is reconstructed.
+  const noPrior = W.analysisPlanContext('NVDA', { planRaw: null, evidence: ev15, clock: DEC15 });
+  console.log(noPrior.block.split('\n').map(l => '     | ' + l).join('\n'));
+  row('first pass: says tracking began on that date', noPrior.block.includes('No prior call is on record: plan tracking for this ticker began on 2026-12-15. Calls and stop-outs before that date were not recorded.'), true);
+  row('first pass: no price-since line', /Price since/.test(noPrior.block), false);
   row('no plan: said so', noPrior.block.includes('Plan: No BUY or SELL plan is on record for this ticker.'), true);
-  const withAtCall = W.analysisPlanContext('NVDA', { planRaw: null, priorRaw: { ...PRIOR, priceAtCall: 127.53 }, evidence: ev15, clock: DEC15 });
-  row('priceAtCall preferred when the record carries it', withAtCall.block.includes('$127.53 (the price at the prior call)'), true);
+  const noRef = W.analysisPlanContext('NVDA', { planRaw: seedC({ lastCall: { ...CALL14, refClose: null } }), evidence: ev15, clock: DEC15 });
+  row('no refClose on the call: not determinable, not guessed', /Price since the prior call: not determinable/.test(noRef.block), true);
   for (const r of ['- The stop is computed separately, by code, and shown beside your call. Do not state a stop level in "recommendation".',
                    '- Any price level you cite must be one of the figures supplied above.',
                    'you must say which: (1) something has changed since the stop-out',
@@ -597,7 +613,7 @@ console.log('\n== 15. End to end: the real refreshTickerAnalysis, stubbed I/O ==
       async delete(k) { m.delete(k); }, async list() { return { keys: [], list_complete: true }; } };
   };
   const seedKV = () => ({ 'yahoo:crumb': { crumb: 'c', cookie: '' }, 'econ:fred': { events: [] },
-    'plan:NVDA': seed(), 'analysis:NVDA': PRIOR });
+    'plan:NVDA': seedC(), 'analysis:NVDA': PRIOR });
   let prompts = [];
   const route = (mode, answer) => async (url, init) => {
     ops.push(`fetch ${url.replace(/^https:\/\/[^/]+/, '').split('?')[0]}`);
@@ -641,7 +657,10 @@ console.log('\n== 15. End to end: the real refreshTickerAnalysis, stubbed I/O ==
   const ext = ops.filter(o => o.startsWith('fetch')).length, bind = ops.filter(o => o.startsWith('kv.')).length;
   console.log(`     measured this run (ALONE, stubbed): ext ${ext} · bindings ${bind} · capCost ${ext + bind}`);
   row('ext fetches per ticker = 4 (chart, v10, search, Claude)', ext, 4);
-  row('bindings per ticker = 7 here (6 + the once-per-isolate crumb read)', bind, 7);
+  row('bindings per ticker = 6 here (5 + the once-per-isolate crumb read)', bind, 6);
+  row('analysis: is no longer read by the writer', ops.some(o => o === 'kv.get analysis:NVDA'), false);
+  row('lastCall written by the real writer', `${planW.lastCall?.rating}/${planW.lastCall?.ptDate}/${planW.lastCall?.refClose}`, 'BUY/2026-12-15/123.62');
+  row('prevCall = the Dec 14 call', `${planW.prevCall?.ptDate}/${planW.prevCall?.recommendation}`, '2026-12-14/Buy above 124 support, stop below 124');
 
   // (b) the model call fails: the breach is still written, the analysis is not.
   const kv2 = mkKV(seedKV()); ops.length = 0; prompts = [];
@@ -663,6 +682,36 @@ console.log('\n== 15. End to end: the real refreshTickerAnalysis, stubbed I/O ==
   FETCH = route('ok', { ...ANSWER, rating: 'HOLD', recommendation: 'Hold below the $180 mean target, not $150' });
   await W.refreshTickerAnalysis('NVDA', env(kv4));
   row('real writer: analyst target $180 sourced, $150 not', j(JSON.parse(kv4.m.get('analysis:NVDA')).flags.levelUnsourced), '[150]');
+
+  // (d) HOLD with no plan history — the other half of the cost claim. Before
+  // 2026-12-16 this path was: snapshot, econ, plan get, analysis get, analysis put
+  // = 5. Now: snapshot, econ, plan get, plan put, analysis put = 5.
+  const kv5 = mkKV({ 'yahoo:crumb': { crumb: 'c', cookie: '' }, 'econ:fred': { events: [] } });
+  ops.length = 0;
+  FETCH = route('ok', { ...ANSWER, rating: 'HOLD', recommendation: 'Hold', basisAfterStop: 'not_applicable' });
+  await W.refreshTickerAnalysis('NVDA', env(kv5));
+  const p5 = JSON.parse(kv5.m.get('plan:NVDA') || 'null');
+  console.log('     HOLD, no history → ' + j(p5));
+  console.log('     ops: ' + ops.join(' → '));
+  row('HOLD, no history: state none + lastCall', `${p5?.state}/${p5?.lastCall?.rating}/${p5?.stop}`, 'none/HOLD/null');
+  row('HOLD, no history: bindings (isolate warm)', ops.filter(o => o.startsWith('kv.') && !o.includes('yahoo:crumb')).length, 5);
+
+  // (e) the plan: READ fails: the stored plan must not be replaced by a fresh issue.
+  const kv6 = mkKV(seedKV());
+  const realGet = kv6.get.bind(kv6);
+  kv6.get = async (k, ty) => { if (k === 'plan:NVDA') throw new Error('KV 500'); return realGet(k, ty); };
+  prompts = [];
+  FETCH = route('ok', ANSWER);
+  await W.refreshTickerAnalysis('NVDA', env(kv6));
+  row('plan: read failed: no plan: write', 'plan:NVDA' in kv6.puts, false);
+  row('plan: read failed: the analysis still lands', 'analysis:NVDA' in kv6.puts, true);
+  row('plan: read failed: the prompt says unknown', prompts[0]?.includes('could not be read (KV 500)') && prompts[0].includes('Plan: unknown.'), true);
+
+  // (f) model fails on a ticker with state none: nothing to write.
+  const kv7 = mkKV({ ...seedKV(), 'plan:NVDA': p5 });
+  FETCH = route('fail');
+  await W.refreshTickerAnalysis('NVDA', env(kv7));
+  row('model failed, state none: no pointless plan: write', 'plan:NVDA' in kv7.puts, false);
   FETCH = async () => new Response('{}', { status: 404 });
 }
 
@@ -686,6 +735,151 @@ console.log('\n== 16. Schemas and the normaliser carry the two new fields ======
   row('normaliser: absent on a pre-2026-12-15 record', W.readAnalysisRecord(PRIOR).changedSince, null);
 }
 
+/* ══ TASK 3 — the prior call on the plan record, and the issue day ═══════════ */
+
+/* One pass through the same pure functions both writers call, on real bars.
+   `price` is the live quote; pre-open it is the last close. */
+const A = (rating, recommendation, o = {}) => ({ rating, recommendation, confidence: 60, drivers: ['x'], summary: 'y.',
+  changedSince: 'Nothing material.', basisAfterStop: 'not_applicable', ...o });
+function pass(planRaw, bars, clock, answer, price = bars.at(-1).c) {
+  const evidence = { bars, price, livePrice: price, levels: [{ label: 'price', value: price }] };
+  const pc = W.analysisPlanContext('NVDA', { planRaw, evidence, clock });
+  return { pc, ...W.analysisFinalize(answer, pc, evidence, clock) };
+}
+const NV = BARS.NVDA;
+
+console.log('\n== 17. Friday call, Monday pass ==============================================\n');
+{
+  const fri = pass(null, upTo(NV, '2026-12-10'), preOpen('2026-12-11'), A('BUY', 'Buy the hold above $125'));
+  const mon = pass(fri.plan, upTo(NV, '2026-12-11'), preOpen('2026-12-14'), A('BUY', 'Buy Monday'));
+  console.log(mon.pc.block.split('\n').map(l => '     | ' + l).join('\n'));
+  row("Monday's block shows Friday's call and date", mon.pc.block.includes('Prior call (2026-12-11 PT): BUY — "Buy the hold above $125".'), true);
+  row('Monday stores prevCall = Friday', mon.plan.prevCall?.ptDate, '2026-12-11');
+  row('Monday stores lastCall = Monday', mon.plan.lastCall?.ptDate, '2026-12-14');
+  row('lastCall carries exactly the seven fields', Object.keys(mon.plan.lastCall).sort().join(), 'basisAfterStop,changedSince,ptDate,rating,recommendation,refClose,ts');
+  row('lastCall.refClose = the last completed close (Dec 11)', mon.plan.lastCall.refClose, 127.53);
+  const friH = pass(null, upTo(NV, '2026-12-10'), preOpen('2026-12-11'), A('HOLD', 'Hold Friday'));
+  const monH = pass(friH.plan, upTo(NV, '2026-12-11'), preOpen('2026-12-14'), A('BUY', 'x'));
+  row('a Friday HOLD survives to Monday too', monH.pc.block.includes('Prior call (2026-12-11 PT): HOLD — "Hold Friday".'), true);
+  row('  ... and none + BUY issues a plan, not a re-entry', `${monH.plan.state}/${monH.plan.reentry}/${monH.plan.issuedPt}`, 'open/false/2026-12-14');
+}
+
+console.log('\n== 18. Nightly write, then a same-day button write ===========================\n');
+{
+  const fri = pass(null, upTo(NV, '2026-12-10'), preOpen('2026-12-11'), A('BUY', 'Friday call'));
+  const night = pass(fri.plan, upTo(NV, '2026-12-11'), preOpen('2026-12-14'), A('BUY', 'Monday 6am call'));
+  const btn = pass(night.plan, upTo(NV, '2026-12-14'), midSession('2026-12-14'), A('BUY', 'Monday button call'));
+  console.log(btn.pc.block.split('\n').map(l => '     | ' + l).join('\n'));
+  row("button block shows Friday's call", btn.pc.block.includes('Prior call (2026-12-11 PT): BUY — "Friday call".'), true);
+  row("button block does not show this morning's", btn.pc.block.includes('Monday 6am call'), false);
+  row('stop unchanged by the second write', btn.plan.stop, night.plan.stop);
+  row('issuedPt unchanged', btn.plan.issuedPt, night.plan.issuedPt);
+  row('lastCall replaced (same date)', btn.plan.lastCall.recommendation, 'Monday button call');
+  row('prevCall kept at Friday', btn.plan.prevCall.recommendation, 'Friday call');
+  const third = pass(btn.plan, upTo(NV, '2026-12-14'), afterBell('2026-12-14'), A('BUY', 'third'));
+  row('a third same-day write: prevCall still Friday', third.plan.prevCall.recommendation, 'Friday call');
+  const tue = pass(third.plan, upTo(NV, '2026-12-14'), preOpen('2026-12-15'), A('BUY', 'Tue'));
+  row('Tuesday sees the newest Monday call', tue.pc.block.includes('Prior call (2026-12-14 PT): BUY — "third".'), true);
+  // Tracking began today, second write the same day: no earlier call exists.
+  const d1 = pass(null, upTo(NV, '2026-12-11'), preOpen('2026-12-14'), A('BUY', 'first ever'));
+  const d1b = pass(d1.plan, upTo(NV, '2026-12-14'), midSession('2026-12-14'), A('BUY', 'x'));
+  row('first day, second write: still "began on" that date', d1b.pc.block.includes('plan tracking for this ticker began on 2026-12-14'), true);
+}
+
+console.log('\n== 19. The issue day =========================================================\n');
+{
+  const S = (d, h, m = 0) => W.planSessionInProgress({ todayPt: d, nowMs: RealDate.parse(`${d}T${String(h + 8).padStart(2, '0')}:${String(m).padStart(2, '0')}:00Z`) });
+  row('in progress: 06:00 PT',  S('2026-12-14', 6), false);
+  row('in progress: 06:29 PT',  S('2026-12-14', 6, 29), false);
+  row('in progress: 06:30 PT',  S('2026-12-14', 6, 30), true);
+  row('in progress: 12:59 PT',  S('2026-12-14', 12, 59), true);
+  row('in progress: 13:00 PT',  S('2026-12-14', 13), false);
+  row('in progress: Saturday 08:00 PT', S('2026-12-12', 8), false);
+  row('in progress: Christmas Day 08:00 PT', S('2026-12-25', 8), false);
+
+  /* Synthetic days so the arithmetic is readable: flat 100s with a range of 2, so
+     ATR 2 and a BUY stop at 96. Today trades down to 90 early and is at 99 when
+     the plan is issued at 08:00 PT. */
+  const base = line(30, 100, 0, 2, '2026-11-02');
+  const D = '2026-12-14', N = '2026-12-15';
+  const hist = base.filter(b => b.d < D);
+  const bar = (d, l, c, h = 101) => ({ d, o: 100, h, l, c, v: 1 });
+  const at8  = { todayPt: D, todayEt: D, etHour: 11, nowMs: RealDate.parse(D + 'T16:00:00Z') };
+  const at11 = { todayPt: D, todayEt: D, etHour: 14, nowMs: RealDate.parse(D + 'T19:00:00Z') };
+  const issued = pass(null, [...hist, bar(D, 90, 99)], at8, A('BUY', 'x'), 99).plan;
+  console.log(`     issued 08:00 PT ${D}: stop ${issued.stop}, issuedInSession ${issued.issuedInSession}, day low so far 90`);
+  row('issuedInSession recorded', issued.issuedInSession, true);
+  row('stop = 100 − 2 × 2', issued.stop, 96);
+  const E = (p, bars, clock, livePrice) => W.planEvaluate(p, bars, { ...clock, livePrice });
+  const same = E(issued, [...hist, bar(D, 90, 98)], at11, 98);
+  row('same day, earlier low 90 < 96, live 98: open', same.state, 'open');
+  row('  ... the cursor has not passed today', same.checkedThrough, hist.at(-1).d);
+  const liveHit = E(issued, [...hist, bar(D, 90, 95)], at11, 95);
+  console.log('     ' + W.planSentence(liveHit));
+  row('same day, live 95 < 96: stopped on the live price', `${liveHit.state}/${liveHit.breachExtreme}/${liveHit.breachPartial}/${liveHit.closedThrough}`, 'stopped/95/true/null');
+  row('same day, no live price and no bar: unknown', E(issued, hist, at11, null).state, 'unknown');
+  const nextOk = E(same, [...hist, bar(D, 90, 98)], preOpen(N), 98);
+  row('next pre-open: the issue-day low is still not tested', nextOk.state, 'open');
+  row('  ... and the cursor passes the issue day', nextOk.checkedThrough, D);
+  const nextHit = E(same, [...hist, bar(D, 90, 98), bar(N, 95.5, 97)], { ...at11, todayPt: N, todayEt: N, nowMs: RealDate.parse(N + 'T19:00:00Z') }, 97);
+  row('next session low 95.5 < 96, live 97: stopped', `${nextHit.state}/${nextHit.breachPt}/${nextHit.breachExtreme}`, `stopped/${N}/95.5`);
+  const pre = pass(null, hist, preOpen(D), A('BUY', 'x'), 100).plan;
+  row('issued pre-open: issuedInSession false', pre.issuedInSession, false);
+  const preHit = E(pre, [...hist, bar(D, 90, 99)], at8, 99);
+  row('issued pre-open, that day’s low 90: stopped', `${preHit.state}/${preHit.breachPt}/${preHit.breachExtreme}`, `stopped/${D}/90`);
+  // A mid-session breach settles once that bar completes: no "still trading" tomorrow.
+  const settled = E(liveHit, [...hist, bar(D, 90, 97)], preOpen(N), 97);
+  console.log('     ' + W.planSentence(settled));
+  row('live breach settles next day: stopped, closed back at 97', `${settled.state}/${settled.breachPartial}/${settled.breachClose}/${settled.closedThrough}`, 'stopped/false/97/false');
+  row('  ... extreme stays the live 95, not the pre-issue low 90', settled.breachExtreme, 95);
+  const preSettled = E(preHit, [...hist, bar(D, 88, 94)], preOpen(N), 94);
+  row('pre-open plan breach settles to the final low and close', `${preSettled.breachExtreme}/${preSettled.breachClose}/${preSettled.closedThrough}`, '88/94/true');
+  // A re-entry issued mid-session follows the same rule.
+  const re = pass(preHit, [...hist, bar(D, 90, 99)], at8, A('BUY', 'x', { basisAfterStop: 'changed', changedSince: 'Reclaimed.' }), 99).plan;
+  row('mid-session re-entry: issuedInSession true, open', `${re.state}/${re.reentry}/${re.issuedInSession}`, 'open/true/true');
+  row('  ... not re-stopped by the low that stopped the first plan', E(re, [...hist, bar(D, 90, 99)], at11, 99).state, 'open');
+  // SELL mirror.
+  const sell = pass(null, [...hist, bar(D, 99, 101, 110)], at8, A('SELL', 'x'), 101).plan;
+  row('SELL mid-session: earlier high 110 > 104 not tested', `${sell.stop}/${E(sell, [...hist, bar(D, 99, 102, 110)], at11, 102).state}`, '104/open');
+  row('SELL mid-session: live 105 > 104 stopped', E(sell, [...hist, bar(D, 99, 105, 110)], at11, 105).state, 'stopped');
+}
+
+console.log('\n== 20. HOLD with no plan history =============================================\n');
+{
+  const h = pass(null, upTo(NV, '2026-12-11'), preOpen('2026-12-14'), A('HOLD', 'Hold; nothing here'));
+  row('state none', h.plan.state, 'none');
+  row('no stop, no side', j([h.plan.stop, h.plan.side]), '[null,null]');
+  row('lastCall is the HOLD', `${h.plan.lastCall.rating}/${h.plan.lastCall.ptDate}`, 'HOLD/2026-12-14');
+  row('prevCall null', h.plan.prevCall, null);
+  row('readPlanRecord accepts it', W.readPlanRecord(h.plan)?.state, 'none');
+  const h2 = pass(h.plan, upTo(NV, '2026-12-14'), preOpen('2026-12-15'), A('HOLD', 'Hold again'));
+  row('next HOLD: still none, prevCall rolls', `${h2.plan.state}/${h2.plan.prevCall.ptDate}`, 'none/2026-12-14');
+  row('  ... and says no plan is on record', h2.pc.block.includes('Plan: No BUY or SELL plan is on record for this ticker.'), true);
+}
+
+console.log('\n== 21. A failed plan: read ===================================================\n');
+{
+  const ev = { bars: upTo(NV, '2026-12-14'), price: 123.62, livePrice: 123.62, levels: [] };
+  const pc = W.analysisPlanContext('NVDA', { planRaw: null, planError: 'KV 500', evidence: ev, clock: DEC15 });
+  row('block: unknown, not "tracking began"', /could not be read \(KV 500\)/.test(pc.block) && !/began on/.test(pc.block), true);
+  row('finalize writes no plan', W.analysisFinalize(A('BUY', 'x'), pc, ev, DEC15).plan, null);
+}
+
+console.log('\n== 22. NVDA replay, Dec 9 → Dec 15, BUY at every 06:00 PT pass ================\n');
+{
+  let p = null; const days = ['2026-12-09', '2026-12-10', '2026-12-11', '2026-12-14', '2026-12-15'];
+  const out = [];
+  for (const d of days) {
+    const view = NV.filter(b => b.d < d);
+    const r = pass(p, view, preOpen(d), A('BUY', `call of ${d}`));
+    p = r.plan; out.push(p);
+    const last = view.at(-1);
+    console.log(`     ${d}  bar ${last.d} low ${last.l.toFixed(2)} close ${last.c.toFixed(2)} | evaluated ${r.pc.evaluated?.state ?? 'no record'} | stored ${p.state} issued ${p.issuedPt} stop ${p.stop} reentry ${p.reentry} checkedThrough ${p.checkedThrough} | prevCall ${p.prevCall ? `${p.prevCall.ptDate} ${p.prevCall.rating} refClose ${p.prevCall.refClose}` : 'null'}`);
+  }
+  row('prevCall dates roll one trading day behind', j(out.map(x => x.prevCall?.ptDate ?? null)), j([null, ...days.slice(0, 4)]));
+  row('stop never loosens within a plan', byPlan(out).every(run => run.every((x, i) => !i || x.stop >= run[i - 1].stop)), true);
+}
+
 process.exit(reportVerdict({
-  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 219,
+  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 281,
 }));
