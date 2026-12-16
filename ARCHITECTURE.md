@@ -525,7 +525,7 @@ before 2026-12-15 they judged from different evidence. Now, in both:
   either "keep" or "stay out", and the recommendation must say which. SELL is a directional
   claim because the top-3 ranking maps it to puts. Confidence is stated as 0 to 100: the
   nightly prompt never gave a scale, and 3 of 10 live answers on 2026-12-16 came back as 6.
-- **No hard gate, in code or in wording.** **There is no hard trend gate.**
+- **There is no hard trend gate, in code or in wording.**
 
 **Order of operations, in both writers:** fetch bars → read `plan:` → evaluate the breach
 → build the prompt → call the model → `planApplyRating` for the returned rating →
