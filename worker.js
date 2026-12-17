@@ -15671,10 +15671,11 @@ async function handleWatchlistBatch(symbols, origin, env, ctx, request) {
         let price = null, changePct = null, volume = null;
         let w52High = null, w52Low = null;
         let rsi = null, support = null, resist = null;
-        let swingPairs = [];
+        let swingPairs = [], channelBars = [];
 
         if (chartRes.status === 'fulfilled') {
           const result = chartRes.value?.chart?.result?.[0];
+          channelBars  = channelBarsFromChart(result);   // the same response, read a third way
           const meta   = result?.meta || {};
           const q      = result?.indicators?.quote?.[0] || {};
           const closes = (q.close || []).filter(v => v != null);
@@ -15787,7 +15788,14 @@ async function handleWatchlistBatch(symbols, origin, env, ctx, request) {
            distance measured against a price the column does not show would be an
            inconsistency nobody could see. Same reason `levelPct` below is
            computed at this point. */
-        const swing = swingChannel(swingPairs, price);
+        const today = etToday(), etHour = etHourNow();   // one clock for both readings
+        const swing = swingChannel(swingPairs, price, today, etHour);
+        /* Here rather than lower down because it needs the row's price, its
+           `daysToEarnings` and its rating — `rating` is already null when the
+           stored call is past the 48h limit above. No fetch and no KV read. */
+        const { channel, channelReason } = chartRes.status === 'fulfilled'
+          ? channelRead(channelBars, price, { today, etHour, daysToEarnings, rating })
+          : { channel: null, channelReason: `the daily chart could not be fetched: ${chartRes.reason?.message || 'unknown error'}` };
 
         // Nearest decision level: whichever of support/resistance the price sits
         // closest to in percentage terms. The watchlist shows one, not both.
@@ -15842,6 +15850,9 @@ async function handleWatchlistBatch(symbols, origin, env, ctx, request) {
           // Regression channel. `swingSignal` is decided in the Worker against
           // SWING_Z_THRESHOLD; the page renders it, it never re-derives it.
           ...swing,
+          // The channel detector: state, call, grade and conflict shipped decided.
+          channel,
+          channelReason,
           recommendation,
           drivers,
           summary,
@@ -15862,7 +15873,8 @@ async function handleWatchlistBatch(symbols, origin, env, ctx, request) {
         };
       } catch (e) {
         console.error(`[watchlist] ${ticker}:`, e.message);
-        stocks[ticker] = { symbol: ticker, error: e.message };
+        stocks[ticker] = { symbol: ticker, error: e.message,
+                           channel: null, channelReason: `the row failed: ${e.message}` };
       }
     }));
   }
@@ -15923,6 +15935,8 @@ async function handleWatchlistBatch(symbols, origin, env, ctx, request) {
     // "not shipped", never assume 1.5 (the frontend runs ahead of the Worker).
     swingThreshold: SWING_Z_THRESHOLD,
     swingBars:      SWING_REG_BARS,
+    // Every figure the channel detector was decided against, for tooltips only.
+    channelParams:  CHANNEL_PARAMS,
     _meta: srcMeta('Yahoo Finance + Claude', {
       delayed: true, ttlSeconds: TTL.quote,
       note: `price ${YAHOO_DELAY_NOTE} · fundamentals cached 6h · recommendation refreshed daily`,
