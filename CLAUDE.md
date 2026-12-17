@@ -752,6 +752,10 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
   false on a flat tilt. Such a turn grades `moderate` with a `tilt` entry naming the tilt
   and the slope. `plan.targetMidDriftPerBar` (= `slopePerBar`) says how far the midline
   target moves per bar, so the page states it without arithmetic. Both are on every plan.
+- **`confidenceMissing` has a FIXED ORDER, and the page may rely on it**: the vetoes
+  first (`earnings`), then the structural conditions in the order `touches`, `tilt`,
+  `void`, then `verdict` last. Each `kind` appears at most once. A new condition takes a
+  place in this list in the same commit that adds it.
 - **`vetoes[]` always holds `{kind:'news', checked:false}`**: the Worker has not looked for
   a company-specific cause. There is no market veto: `macro:state` is display-only.
 - **`conflict` is reported, never resolved**, and only at a rail. Only SELL opposes the
