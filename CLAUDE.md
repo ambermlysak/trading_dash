@@ -313,7 +313,7 @@ sends `Origin: null`, which the Worker rejects along with every other absent ori
 Serve over http locally (`npx http-server -p 8123`); `http://localhost:*` and
 `http://127.0.0.1:*` are allowlisted.
 
-There is no build step. **Twenty check scripts** (`*.check.mjs`) cover `worker.js`.
+There is no build step. **Twenty-one check scripts** (`*.check.mjs`) cover `worker.js`.
 Every one **prints computed vs expected** rather than asserting, and extracts what it
 tests **from `worker.js` by source**, because every named export there must be a
 function or `workerd` refuses to boot. **`longarch` and `printtape` also IMPORT the
@@ -321,12 +321,14 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 **`postopen` imports NAMED function exports** and installs its fetch stub and fixed
 `Date` BEFORE the import, because INSTR captures `globalThis.fetch` at module load.
 **`plan` imports NAMED function exports** too, and hands every engine call its clock.
+**`channel` does both**, with its fetch stub installed before the import; given a directory
+of saved Yahoo chart responses it also prints each one's full block.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
-144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 603** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 603 / 177** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan — **3,514** (plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
+printtape / postopen / plan / channel — **3,691** (channel 177 new on 2026-12-17, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
 80 → 108 → 111 → 113 → 116 the same day, its new §8 importing the default export to drive the real batch
 and analysis handlers; the last full run that day observed 3,584 with 3 failing, all

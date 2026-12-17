@@ -27,6 +27,9 @@ trading_dash/
 ├── swing.check.mjs      # Watchlist Swing column — the regression channel against
 │                        #   two independent fits, the forming-bar drop, the x=29/30
 │                        #   rule, the null path and both sides of the threshold
+├── channel.check.mjs    # Channel detector — every indicator against a second
+│                        #   implementation, each state and its mirror, the grades, the
+│                        #   null paths, and the real batch handler on stubbed I/O
 ├── mood.check.mjs       # Market Mood — every candlestick predicate firing AND at
 │                        #   a non-firing boundary, trend-context reclassification,
 │                        #   the emotion cuts, the macro classifier, the stance
