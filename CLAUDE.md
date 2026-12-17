@@ -760,6 +760,9 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
 - **KNOWN WEAKNESS: the turn test is mostly one fact.** A close back inside fires
   `back-inside` by definition and usually drags %K across %D with it (15 of 21 such bars),
   so two of three signals is close to one. All 5 of the 21 that passed the gate confirmed.
+  The phase 2 backtest will score this rule against stricter variants: requiring both the
+  %K cross and the MACD histogram turn, and requiring a close beyond the prior bar's high
+  or low.
 - **Cost: no added fetch or KV read.** It reads the 3mo chart response the batch already has.
 
 **Earnings session timing** (`earningsTs`, `earningsSession` — `bmo`|`amc`|`unknown`,
