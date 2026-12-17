@@ -2419,6 +2419,8 @@ function channelRead(bars, livePrice, ctx = {}) {
   const adx = r2(raw.ADX);
   const touches = channelTouches(zs);
   const touchCount = touches.lower + touches.upper;
+  const tilt = Math.abs(drift) < CHANNEL_FLAT_DRIFT ? 'flat' : drift > 0 ? 'rising' : 'falling';
+  const slopePerBar = Math.round(slope * 10000) / 10000;
   const reasons = [];
   if (adx >= CHANNEL_ADX_MAX) reasons.push({ kind: 'adx', detail: `ADX(${CHANNEL_PERIOD}) ${adx} is at or above ${CHANNEL_ADX_MAX}` });
   if (Math.abs(drift) > CHANNEL_TREND_DRIFT) reasons.push({ kind: 'drift', detail: `the line moved ${drift} channel widths over ${CHANNEL_REG_BARS} bars, past ${CHANNEL_TREND_DRIFT}` });
@@ -2481,7 +2483,12 @@ function channelRead(bars, livePrice, ctx = {}) {
       rrMid: rr(targetMid), rrFar: rr(targetFar),
       rrReason: risk > 0 ? null : `the live price is at or beyond the void level ${voidClose}`,
       // Back through the rail already: how far past the entry zone's inner edge.
-      extended: !priceAtRail };
+      extended: !priceAtRail,
+      /* Buying the lower rail of a falling channel, or selling the upper rail of a
+         rising one, is a trade against the line itself: the midline target moves
+         away by targetMidDriftPerBar every bar it takes to get there. */
+      againstTilt: tilt === (dir > 0 ? 'falling' : 'rising'),
+      targetMidDriftPerBar: slopePerBar };
     if (plan.extended) plan.extendedPct = r2((livePrice - b) * dir / livePrice * 100);
   }
 
@@ -2490,6 +2497,8 @@ function channelRead(bars, livePrice, ctx = {}) {
   if (call) {
     confidenceMissing = vetoes.filter(v => v.kind !== 'news').map(v => ({ kind: v.kind, detail: v.detail }));
     if (touchCount < CHANNEL_HIGH_MIN_TOUCHES) confidenceMissing.push({ kind: 'touches', detail: `${touchCount} distinct rail touches, under ${CHANNEL_HIGH_MIN_TOUCHES}` });
+    if (plan.againstTilt) confidenceMissing.push({ kind: 'tilt',
+      detail: `trade is against the channel's tilt (${tilt}); the midline target moves ${slopePerBar} per bar` });
     if ((livePrice - plan.voidClose) * dir < 0) confidenceMissing.push({ kind: 'void', detail: 'price beyond the void level' });
     if (rating !== call) confidenceMissing.push({ kind: 'verdict',
       detail: rating == null ? 'no rating under 48 hours old' : `the rating is ${rating}, not ${call}` });
@@ -2501,8 +2510,8 @@ function channelRead(bars, livePrice, ctx = {}) {
     // Opposite to the rail the price is AT; on a non-channel or a break there is no rail to oppose.
     conflict: atRail && (dir > 0 ? rating === 'SELL' : rating === 'BUY'),
     verdictRating: rating,
-    z, mid: r2(mid), sigma: r2(sigma), slopePerBar: Math.round(slope * 10000) / 10000,
-    tilt: Math.abs(drift) < CHANNEL_FLAT_DRIFT ? 'flat' : drift > 0 ? 'rising' : 'falling',
+    z, mid: r2(mid), sigma: r2(sigma), slopePerBar,
+    tilt,
     widthPct: r2(width / mid * 100), widthAtr,
     rails: { upper: level(CHANNEL_RAIL_Z), lower: level(-CHANNEL_RAIL_Z) },
     touches,

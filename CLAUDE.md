@@ -747,6 +747,11 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
 - **Reward:risk is information and grades nothing.** Its 2.0 minimum was deleted 2026-12-17:
   from inside the void level at the rail the far figure is always at least 3.5. The grade
   asks instead whether the live price is beyond `plan.voidClose`.
+- **A trade against the tilt cannot grade `high`.** `plan.againstTilt` is true when the
+  lower rail of a `falling` channel is bought or the upper rail of a `rising` one sold, and
+  false on a flat tilt. Such a turn grades `moderate` with a `tilt` entry naming the tilt
+  and the slope. `plan.targetMidDriftPerBar` (= `slopePerBar`) says how far the midline
+  target moves per bar, so the page states it without arithmetic. Both are on every plan.
 - **`vetoes[]` always holds `{kind:'news', checked:false}`**: the Worker has not looked for
   a company-specific cause. There is no market veto: `macro:state` is display-only.
 - **`conflict` is reported, never resolved**, and only at a rail. Only SELL opposes the

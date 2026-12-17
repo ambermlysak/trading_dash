@@ -245,7 +245,7 @@ console.log('\n§5  GRADES');
   grade('earnings in 15 days', F.turn, -1.7, { rating: 'BUY', daysToEarnings: 15 }, 'high', '');
   grade('last report already past', F.turn, -1.7, { rating: 'BUY', daysToEarnings: -3 }, 'high', '');
   grade('no earnings date', F.turn, -1.7, { rating: 'BUY', daysToEarnings: null }, 'moderate', 'earnings');
-  grade('two touches', F.twoTouch, -1.7, { rating: 'BUY' }, 'moderate', 'touches');
+  grade('two touches (in a falling channel)', F.twoTouch, -1.7, { rating: 'BUY' }, 'moderate', 'touches,tilt');
   row('  named in words', grade('price beyond the void level', F.turn, -2.7, { rating: 'BUY' }, 'moderate', 'void')
     .confidenceMissing[0].detail, 'price beyond the void level');
   for (const [quoteType, conf, missing] of [['ETF', 'high', ''], ['MUTUALFUND', 'high', ''], ['EQUITY', 'moderate', 'earnings']]) {
@@ -262,6 +262,26 @@ console.log('\n§5  GRADES');
   row('HOLD does not', conflict(F.turn, -1.7, 'HOLD'), 'false/HOLD');
   row('mid-channel does not', conflict(F.range, 0, 'SELL'), 'false/SELL');
   row('a break does not', conflict(F.break2, -2, 'SELL'), 'false/SELL');
+  /* THE TILT. The same turn with a trend added under it: falling, it buys against the
+     line; rising, with it. Mirrored, the upper rail of each. */
+  const lean = (b, k) => b.map((x, i) => ({ ...x, high: x.high + k * i, low: x.low + k * i, close: x.close + k * i }));
+  const tilted = (label, b, z, rating, want, tilt) => {
+    const c = read(b, z, { rating }).channel, slope = Math.round(fit(b).m * 1e4) / 1e4;
+    console.log(`     ${label}: tilt ${c.tilt} · drift ${c.gate.drift} · slope ${c.slopePerBar}/bar · ${c.state} · ${c.confidence} · [${kinds(c.confidenceMissing)}]`);
+    row(label, `${c.state}/${c.tilt}/${c.plan.againstTilt}/${c.confidence}/[${kinds(c.confidenceMissing)}]`, want);
+    if (tilt) row('  named, with how fast the midline moves', c.confidenceMissing.at(-1).detail,
+      `trade is against the channel's tilt (${tilt}); the midline target moves ${slope} per bar`);
+    return c;
+  };
+  const falling = lean(F.turn, -0.2), rising = lean(F.turn, 0.5);
+  tilted('lower rail, falling channel', falling, -1.7, 'BUY', 'turn_confirmed/falling/true/moderate/[tilt]', 'falling');
+  const up = tilted('lower rail, rising channel', rising, -1.7, 'BUY', 'turn_confirmed/rising/false/high/[]');
+  row('  targetMidDriftPerBar is the slope', `${up.plan.targetMidDriftPerBar}/${up.slopePerBar}`, `${Math.round(fit(rising).m * 1e4) / 1e4}/${up.slopePerBar}`);
+  tilted('upper rail, rising channel', mirror(falling), 1.7, 'SELL', 'turn_confirmed/rising/true/moderate/[tilt]', 'rising');
+  tilted('upper rail, falling channel', mirror(rising), 1.7, 'SELL', 'turn_confirmed/falling/false/high/[]');
+  row('flat channel: againstTilt false on both rails', `${read(F.backIn, -1.7).channel.plan.againstTilt}/${read(mirror(F.backIn), 1.7).channel.plan.againstTilt}`, 'false/false');
+  const plans = [...Object.values(F), falling, rising].flatMap(b => [read(b, -1.7), read(mirror(b), 1.7)]).map(r => r.channel?.plan).filter(Boolean);
+  row(`every plan (${plans.length}) carries both tilt fields`, plans.every(p => typeof p.againstTilt === 'boolean' && Number.isFinite(p.targetMidDriftPerBar)), true);
   const v = read(F.range).channel.vetoes;
   row('news is always listed as unchecked', v.map(x => `${x.kind}:${x.checked}`).join(), 'news:false');
 }
@@ -441,4 +461,4 @@ if (process.argv[2]) {
 }
 
 /* Offline on fixed inputs, so the floor IS the fixed count. §9 prints and adds none. */
-process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 227 }));
+process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 236 }));
