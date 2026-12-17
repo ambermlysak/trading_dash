@@ -2077,6 +2077,43 @@ const etHourNow = () => Number(new Intl.DateTimeFormat('en-US', {
 }).format(new Date()));
 
 /**
+ * The OLS line through a window of `{ close }` bars, UNROUNDED:
+ * `{ slope, intercept, sigma }` on x = 0 … n−1, or null when there is no line to
+ * measure against (a non-finite close, a degenerate x, or σ ≤ 0).
+ *
+ * One fit, so two readings of the same window cannot disagree about where the
+ * line is. A check that lifts `swingChannel` by source must lift this too.
+ */
+function regressionFit(win) {
+  const n = win.length;
+  let sx = 0, sy = 0, sxx = 0, sxy = 0;
+  for (let i = 0; i < n; i++) {
+    const y = win[i].close;
+    if (!Number.isFinite(y)) return null;
+    sx += i; sy += y; sxx += i * i; sxy += i * y;
+  }
+  const denom = n * sxx - sx * sx;
+  if (!(denom > 0)) return null;
+  const slope     = (n * sxy - sx * sy) / denom;
+  const intercept = (sy - slope * sx) / n;
+
+  let ssr = 0;
+  for (let i = 0; i < n; i++) {
+    const resid = win[i].close - (intercept + slope * i);
+    ssr += resid * resid;
+  }
+  /* n − 2, not n and not n − 1: the slope and the intercept were both estimated
+     from this same window, so two degrees of freedom are already spent and
+     dividing by n would understate the spread — which on the Swing column means
+     firing BUY/SELL slightly too often. This is the standard error of the
+     regression, the same quantity a charting package's regression channel
+     widths are quoted in. */
+  const sigma = Math.sqrt(ssr / (n - 2));
+  if (!Number.isFinite(sigma) || sigma <= 0) return null;
+  return { slope, intercept, sigma };
+}
+
+/**
  * Fit the channel and place the live quote in it.
  *
  * `pairs` is date-aligned `{ iso, close }`, oldest first. All four outputs are
@@ -2107,31 +2144,9 @@ function swingChannel(pairs, livePrice, today = etToday(), etHour = null) {
   const win = bars.slice(-SWING_REG_BARS);
   const n = SWING_REG_BARS;
 
-  // OLS on x = 0 … n-1 against the closes.
-  let sx = 0, sy = 0, sxx = 0, sxy = 0;
-  for (let i = 0; i < n; i++) {
-    const y = win[i].close;
-    if (!Number.isFinite(y)) return empty;
-    sx += i; sy += y; sxx += i * i; sxy += i * y;
-  }
-  const denom = n * sxx - sx * sx;
-  if (!(denom > 0)) return empty;
-  const slope     = (n * sxy - sx * sy) / denom;
-  const intercept = (sy - slope * sx) / n;
-
-  let ssr = 0;
-  for (let i = 0; i < n; i++) {
-    const resid = win[i].close - (intercept + slope * i);
-    ssr += resid * resid;
-  }
-  /* n − 2, not n and not n − 1: the slope and the intercept were both estimated
-     from this same window, so two degrees of freedom are already spent and
-     dividing by n would understate the spread — which on this column means
-     firing BUY/SELL slightly too often. This is the standard error of the
-     regression, the same quantity a charting package's regression channel
-     widths are quoted in. */
-  const sigma = Math.sqrt(ssr / (n - 2));
-  if (!Number.isFinite(sigma) || sigma <= 0) return empty;
+  const line = regressionFit(win);
+  if (!line) return empty;
+  const { slope, intercept, sigma } = line;
 
   /* Evaluate the line at the session the LIVE quote belongs to, which is not
      always the last fitted bar. If the window ends yesterday, `regularMarketPrice`

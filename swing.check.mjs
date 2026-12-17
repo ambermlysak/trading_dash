@@ -60,6 +60,7 @@ function grabConst(name) {
 const W = new Function([
   grabConst('etToday'), grabConst('etHourNow'),
   grabConst('SWING_REG_BARS'), grabConst('SWING_Z_THRESHOLD'), grabConst('SWING_SETTLE_ET_HOUR'),
+  grab('regressionFit'),
   grab('swingChannel'),
   `return { swingChannel, etToday, etHourNow,
             SWING_REG_BARS, SWING_Z_THRESHOLD, SWING_SETTLE_ET_HOUR };`,
