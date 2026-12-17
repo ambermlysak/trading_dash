@@ -713,7 +713,39 @@ daily closes, σ being the **standard error of the regression** — the spread o
 about the fitted line, *not* the stdev of the closes. **The Worker decides the signal**
 and ships `swingThreshold`/`swingBars`; **the page never compares `swingZ` to a number of
 its own.** Today's forming bar is excluded until the 4:00pm ET close and the line is then
-read at x = 30, at **zero added subrequest cost**.
+read at x = 30, at **zero added subrequest cost**. Both it and the detector below fit
+through `regressionFit()`; a check that lifts `swingChannel` by source must lift that too.
+
+**The channel detector** (`channel` on every `/api/watchlist/batch` row, 2026-12-17,
+Worker only; no page renders it yet) asks whether the name is in a range, where the price
+sits in it, and whether it has turned. `channelRead()` is pure: the clock is passed in.
+
+- **`state`, `call`, `confidence` and `conflict` are decided in the Worker. The page never
+  re-derives one**, nor compares a shipped number to a threshold of its own;
+  `channelParams` on the envelope exists so a tooltip can name the figures.
+- **`state` is tested in this order:** `not_channel` (the gate, reasons named) → `breaking`
+  → `turn_confirmed` → `at_rail` → `mid`. `call` exists only on `turn_confirmed`.
+- **Structure is decided on completed bars.** Only `z` and the plan's reward:risk use the
+  live price, and `channel.z` IS `swingZ`: it is read from `swingChannel`, not recomputed.
+- **`channel: null` always carries `channelReason`**, never a zero for a missing
+  measurement. A null volume disables only the one-close-on-volume break test, and
+  `breaking.volumeReason` says so. An absent earnings date is an **unchecked** veto, which
+  blocks `high`.
+- **`vetoes[]` always holds `{kind:'news', checked:false}`**: the Worker has not looked for
+  a company-specific cause. There is no market veto: `macro:state` is display-only.
+- **`conflict` is reported, never resolved**, and only at a rail. Only SELL opposes the
+  lower rail and only BUY the upper. A rating past the 48h reader limit is no rating.
+- **The thresholds are INITIAL VALUES, not scored against forward returns**, so no base
+  rate ships. `CHANNEL_REG_BARS` / `_RAIL_Z` (the Swing column's own) · `_BAND_Z` ·
+  `_VOID_Z` · `_ADX_MAX` · `_MIN_WIDTH_ATR` · `_TREND_DRIFT` · `_FLAT_DRIFT` ·
+  `_MIN_TOUCHES` · `_HIGH_MIN_TOUCHES` · `_HIGH_MIN_RR_FAR` · `_EARNINGS_VETO_DAYS` ·
+  `_BREAK_VOL_MULT` · `_PERIOD` · `_BAND_BARS` · `_RSI_LOW` · `_STOCH_LOW` · `_CCI_ABS` ·
+  `_MIN_VOTES` · `_MIN_BARS`; values in `worker.js`.
+- **Two of the rules barely bind, by arithmetic.** From inside the void level the far-band
+  reward:risk is at least (2 + 1.5) / (2.5 − 1.5) = 3.5, so `_HIGH_MIN_RR_FAR` (2.0) only
+  catches a price already past it. And after the close the live price IS the last close, so
+  the `back-inside` signal cannot fire while the price is at the rail.
+- **Cost: no added fetch or KV read.** It reads the 3mo chart response the batch already has.
 
 **Earnings session timing** (`earningsTs`, `earningsSession` — `bmo`|`amc`|`unknown`,
 **never null** — and `earningsIsEstimate`) **decides a DEADLINE, not a label**: a wrong
