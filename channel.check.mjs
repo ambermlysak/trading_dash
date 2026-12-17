@@ -11,11 +11,14 @@
  *   4. The plan levels and reward:risk, recomputed from a second regression.
  *   5. Grades: high, moderate with each single missing condition, and conflict.
  *   6. Missing measurements: null with a reason, never a zero.
- *   7. The REAL batch handler on stubbed I/O: the wiring, the envelope, and the
+ *   7. The rail-close bar: the turn zone, the lookback at 2, 3 and 4 bars, AMD on
+ *      2026-11-13, and that the side, the stretch and the back-inside signal all
+ *      agree about which bar it is.
+ *   8. The REAL batch handler on stubbed I/O: the wiring, the envelope, and the
  *      calls it makes.
  *
  * BLIND SPOTS:
- *   - §7 stubs Yahoo and KV. It proves the handler's wiring, not a deployed one.
+ *   - §8 stubs Yahoo and KV. It proves the handler's wiring, not a deployed one.
  *   - Saved responses exercise `channelRead` on live bars, not the batch path, and
  *     carry no earnings date or rating, so those print as unchecked / not agreed.
  *   - A fixture proves the rules do what they say. Nothing here measures whether the
@@ -56,10 +59,10 @@ const F = {
   range:    mk(wave(62, 12)),
   uptrend:  mk(Array.from({ length: 60 }, (_, i) => 100 + i + (i % 2 ? 1 : -1))),
   narrow:   mk(wave(60, 10, 1), 3),
-  atRail:   mk(tail(57, 6, 0, 0)),
-  turn:     mk(tail(57, 6, 2, 0.15)),
+  atRail:   mk(tail(50, 4, 0, 0, 92)),
+  turn:     mk(tail(50, 3, 3, 0.8, 90)),
   backIn:   mk(tail(53, 4, 1, 0.4)),
-  twoTouch: mk(tail(56, 8, 2, 0.15)),
+  twoTouch: mk(tail(53, 5, 2, 0.15, 90)),
   break2:   mk([...wave(61, 10), 84, 83]),
   breakVol: mk([...wave(60, 10), 86]),
   short:    mk(wave(20, 10)),
@@ -151,7 +154,7 @@ for (const seed of [7, 99, 2026]) {
   row('CCI(20)', W.channelCci(b), cci2(b), 1e-9);
   row('Bollinger %B', W.channelPctB(c), pctB2(c), 1e-9);
   const ch = read(b).channel;
-  row('shipped RSI(14), 1dp', ch.stretch.rsi, Math.round(rsi2(c) * 10) / 10);
+  row('shipped RSI(14), 1dp', W.channelStretch(b, 1).rsi,Math.round(rsi2(c) * 10) / 10);
   row('shipped ADX is the same figure, 2dp', ch.gate.adx, r2(adx2(b)));
   row('shipped width in ATRs', ch.widthAtr, r2(4 * fit(b).s / atr2(b)));
 }
@@ -180,10 +183,10 @@ const show = (name, r) => { const c = r.channel;
 
   c = show('lower rail, turned', read(F.turn, -1.7));
   row('reversal: turn_confirmed', c.state, 'turn_confirmed'); row('  call', c.call, 'BUY');
-  row('  signals', c.turn.signals.join(), 'stoch-cross,macd-hist');
+  row('  signals', c.turn.signals.join(), 'macd-hist,back-inside');
 
-  c = show('lower rail, closed back inside', read(F.backIn, -1.7));
-  row('the third signal fires', c.turn.signals.join(), 'stoch-cross,back-inside');
+  c = show('lower rail, one close back inside', read(F.backIn, -1.7));
+  row('the third kind of signal fires',c.turn.signals.join(), 'stoch-cross,back-inside');
 
   const low = read(F.turn, -1.7).channel, up = mirror(F.turn);
   c = show('upper rail, turned (mirror)', read(up, 1.7));
@@ -243,7 +246,11 @@ console.log('\n§5  GRADES');
   grade('last report already past', F.turn, -1.7, { rating: 'BUY', daysToEarnings: -3 }, 'high', '');
   grade('no earnings date', F.turn, -1.7, { rating: 'BUY', daysToEarnings: null }, 'moderate', 'earnings');
   grade('two touches', F.twoTouch, -1.7, { rating: 'BUY' }, 'moderate', 'touches');
-  grade('price beyond the void level', F.turn, -2.7, { rating: 'BUY' }, 'moderate', 'rrFar');
+  row('  named in words', grade('price beyond the void level', F.turn, -2.7, { rating: 'BUY' }, 'moderate', 'void')
+    .confidenceMissing[0].detail, 'price beyond the void level');
+  for (const [quoteType, conf, missing] of [['ETF', 'high', ''], ['MUTUALFUND', 'high', ''], ['EQUITY', 'moderate', 'earnings']]) {
+    grade(`${quoteType} with no earnings date`, F.turn, -1.7, { rating: 'BUY', daysToEarnings: null, quoteType }, conf, missing);
+  }
   grade('rated HOLD', F.turn, -1.7, { rating: 'HOLD' }, 'moderate', 'verdict');
   const c = grade('no rating', F.turn, -1.7, {}, 'moderate', 'verdict');
   row('  named as no rating', c.confidenceMissing[0].detail, 'no rating under 48 hours old');
@@ -279,25 +286,112 @@ console.log('\n§6  MISSING MEASUREMENTS');
     '[{"iso":"2001-09-09","high":2,"low":0,"close":1,"volume":null},{"iso":"2001-09-10","high":3,"low":1,"close":null,"volume":null}]');
 }
 
-console.log('\n§7  THE REAL BATCH HANDLER, stubbed I/O');
+/* AMD, Yahoo daily bars 2026-09-18 … 2026-11-13 (2dp): closed 2.32σ above the line on
+   12 Nov and 1.23σ above it on 13 Nov, by which time no stretch test still held. */
+const AMD = [
+  ['09-18',559.91,541.53,559.82,31867300], ['09-21',616.69,582.27,615.52,44494300], ['09-22',624.52,606.31,623.77,28282800],
+  ['09-23',624.69,608.08,614.61,16338200], ['09-24',630.8,599.24,629.26,25318900], ['09-25',639,625.52,630.63,17632100],
+  ['09-28',629.75,596.07,607.87,22124100], ['09-29',624.13,605.25,607.57,16513900], ['09-30',615.17,600.1,611.76,16749100],
+  ['10-01',619.3,601.5,615.73,17134500], ['10-02',645.46,628.55,633.91,19865300], ['10-05',633.5,619.99,631.75,13717500],
+  ['10-06',658.52,628,649.42,24245900], ['10-07',648.48,633.16,645.86,18561100], ['10-08',643.85,613.34,620.68,23488200],
+  ['10-09',627.37,606,608.1,13733300], ['10-12',601.77,586.54,594.24,15379900], ['10-13',606.2,570.6,605.53,17932700],
+  ['10-14',591.88,567,570.82,22319500], ['10-15',568.62,530.09,562.23,28834600], ['10-16',550.96,526.83,528.75,22575500],
+  ['10-19',554.41,535.67,538.05,20199700], ['10-20',548.11,524.6,534.74,15187000], ['10-21',556.79,537.3,552.72,17998600],
+  ['10-22',529.98,502.6,507.93,28007400], ['10-23',523.92,508.36,516.79,15177900], ['10-26',533.5,514.01,531.28,16796800],
+  ['10-27',563.92,538.5,560.26,20599900], ['10-28',579.18,560.52,578.44,18848600], ['10-29',575.1,560.57,566.42,16873300],
+  ['10-30',520.4,492.21,504.8,39697500], ['11-02',512.82,466.07,466.84,32141000], ['11-03',497.4,473.54,483.9,35255100],
+  ['11-04',514.61,476.5,488.78,50984800], ['11-05',456.2,402.1,404.4,71237400], ['11-06',459.8,433.3,449.04,45759800],
+  ['11-09',515.18,468.21,508.58,51261000], ['11-10',539.25,495,515.21,47159100], ['11-11',567.65,522.65,552.9,45872800],
+  ['11-12',594,554.9,585.3,55411500], ['11-13',571.14,520.01,534.06,49387600],
+].map(([d, high, low, close, volume]) => ({ iso: `2026-${d}`, high, low, close, volume }));
+
+console.log('\n§7  THE RAIL-CLOSE BAR');
+{
+  const residuals = b => { const f = fit(b); return b.slice(-30).map((x, i) => r2((x.close - f.c - f.m * i) / f.s)); };
+  /* Append a last close that itself sits at `z` on the line fitted through it. */
+  const closeAt = (closes, z) => {
+    let lo = 60, hi = 140;
+    for (let i = 0; i < 80; i++) { const m = (lo + hi) / 2, b = mk([...closes, m]), f = fit(b); (m - f.c - f.m * 29) / f.s < z ? lo = m : hi = m; }
+    return mk([...closes, (lo + hi) / 2]);
+  };
+  // After the close: the live price IS the last completed close.
+  const settled = (b, ctx = {}) => W.channelRead(b, b[b.length - 1].close,
+    { today: b[b.length - 1].iso, etHour: 17, daysToEarnings: 60, rating: 'BUY', ...ctx }).channel;
+  const drop = bottom => tail(53, 4, 0, 0, bottom);
+  const G = { twoAgo: closeAt([...drop(92), 93.5], -1.2), shallow: closeAt([...drop(92), 93.5], -0.8),
+    threeAgo: closeAt([...drop(91), 94, 94], -1.2), fourAgo: closeAt([...drop(91), 94, 94, 94], -1.2) };
+  const say = (name, b) => { const c = settled(b);
+    console.log(`  ${name}: last closes at z ${residuals(b).slice(-5).join(', ')} · ${c.state} · ${c.side} · stretch ${c.stretch.count} read on ${c.stretch.asOf} (${c.stretch.barsAgo} ago) · signals [${c.turn.signals}]`); return c; };
+
+  let c = say('rail close 2 bars ago, price at -1.2σ', G.twoAgo);
+  row('confirmed after the close', `${c.state}/${c.side}/${c.z}/${c.call}/${c.confidence}`, 'turn_confirmed/lower/-1.2/BUY/high');
+  row('  signals', c.turn.signals.join(), 'stoch-cross,back-inside');
+  const railBar = G.twoAgo.slice(0, -2), rc = railBar.map(x => x.close), e = railBar.length - 1;
+  row('  stretch is read 2 bars back, and dated', `${c.stretch.barsAgo}/${c.stretch.asOf}`, `2/${railBar[e].iso}`);
+  row('  its values are that bar\'s', `${c.stretch.rsi}/${c.stretch.stochK}/${c.stretch.stochD}/${c.stretch.cci}`,
+    `${Math.round(rsi2(rc) * 10) / 10}/${r2(k2(railBar, e))}/${r2(d2(railBar, e))}/${r2(cci2(railBar))}`);
+  const px = G.twoAgo.at(-1).close, rail = r2(at(G.twoAgo, -1.5, 29));
+  row('  extended past the entry zone, as a % of price', `${c.plan.extended}/${c.plan.extendedPct}`, `true/${r2((px - rail) / px * 100)}`);
+  const ar = read(F.atRail, -1.7).channel.plan;
+  row('  at the rail: not extended, no percentage', `${ar.extended}/${'extendedPct' in ar}`, 'false/false');
+  c = say('the same, price at -0.8σ', G.shallow);
+  row('too far back inside: mid', `${c.state}/${c.side}/${c.z}/${c.call}`, 'mid/mid/-0.8/null');
+  row('  and no stretch is read', `${c.stretch.count}/${c.stretch.asOf}`, 'null/null');
+  c = say('upper mirror at +1.2σ', mirror(G.twoAgo));
+  row('upper mirror: confirmed', `${c.state}/${c.side}/${c.z}/${c.call}`, 'turn_confirmed/upper/1.2/SELL');
+  c = say('upper mirror at +0.8σ', mirror(G.shallow));
+  row('upper mirror, too far back inside: mid', `${c.state}/${c.side}/${c.z}/${c.call}`, 'mid/mid/0.8/null');
+  c = say('rail close exactly 3 bars ago', G.threeAgo);
+  row('3 bars: side set and back-inside fires', `${c.side}/${c.stretch.barsAgo}/${c.turn.signals.includes('back-inside')}`, 'lower/3/true');
+  row('  one signal only, so the state is mid', `${c.turn.signals.length}/${c.state}`, '1/mid');
+  c = say('rail close exactly 4 bars ago', G.fourAgo);
+  row('4 bars: neither', `${c.side}/${c.stretch.barsAgo}/${c.turn.signals.includes('back-inside')}`, 'mid/null/false');
+  c = read(F.range, -1.7).channel;
+  row('live price at the rail, no recent rail close: at_rail, nothing read', `${c.state}/${c.side}/${c.stretch.count}/${c.stretch.asOf}`, 'at_rail/lower/null/null');
+
+  c = say('AMD on 2026-11-13', AMD);
+  console.log(`     stretch on the rail bar: RSI ${c.stretch.rsi} · %K ${c.stretch.stochK} · %D ${c.stretch.stochD} · CCI ${c.stretch.cci}`);
+  const prev = AMD.slice(0, -1);
+  row('AMD: confirmed at the upper rail', `${c.state}/${c.side}/${c.z}/${c.call}`, 'turn_confirmed/upper/1.23/SELL');
+  row('AMD: stretch read on 12 Nov', `${c.stretch.count}/${c.stretch.barsAgo}/${c.stretch.asOf}`, '2/1/2026-11-12');
+  row('AMD: its values', `${c.stretch.rsi}/${c.stretch.stochK}/${c.stretch.cci}`,
+    `${Math.round(rsi2(prev.map(x => x.close)) * 10) / 10}/${r2(k2(prev, prev.length - 1))}/${r2(cci2(prev))}`);
+  row('AMD: signals', c.turn.signals.join(), 'stoch-cross,back-inside');
+
+  console.log('  side · bar · back-inside · date, against a second derivation:');
+  const agree = (name, b) => {
+    const zs = residuals(b), z = zs[29], ago = d => [0, 1, 2, 3].find(i => zs[29 - i] * d <= -1.5);
+    const d = [1, -1].find(s => z * s <= -1.5 || (z * s <= -1 && ago(s) != null));
+    const want = d && ago(d), x = settled(b);
+    row(name, `${x.side}/${x.stretch.barsAgo}/${x.turn.signals.includes('back-inside')}/${x.stretch.asOf}`,
+      `${d ? (d > 0 ? 'lower' : 'upper') : 'mid'}/${want ?? null}/${want >= 1}/${want == null ? null : b[b.length - 1 - want].iso}`);
+  };
+  for (const [name, b] of [...Object.entries(F).filter(([n]) => n !== 'short'), ...Object.entries(G)]) {
+    agree(name, b); agree(`${name}, mirrored`, mirror(b));
+  }
+  agree('AMD', AMD);
+}
+
+console.log('\n§8  THE REAL BATCH HANDLER, stubbed I/O');
 {
   /* Bars end two days ago so the line is read at x = 30 on any clock. */
   const day = 86400, end = Math.floor(Date.now() / 86_400_000) * day - 2 * day + 52_200;
   const chart = b => ({ chart: { result: [{ meta: { regularMarketPrice: 1 }, timestamp: b.map((_, i) => end - (b.length - 1 - i) * day),
     indicators: { quote: [{ close: b.map(x => x.close), high: b.map(x => x.high), low: b.map(x => x.low), volume: b.map(x => x.volume) }] } }] } });
   const names = ['TURN', 'OLD', 'SHORT', ...Array.from({ length: 12 }, (_, i) => `F${String.fromCharCode(65 + i)}`)];
-  const barsOf = s => s === 'SHORT' ? F.short : s === 'TURN' || s === 'OLD' ? F.turn : F.range;
-  const priceOf = s => s === 'SHORT' ? 100 : at(barsOf(s), s === 'TURN' || s === 'OLD' ? -1.7 : 0.3);
+  const turned = s => ['TURN', 'OLD', 'FUND', 'STOCK'].includes(s);
+  const barsOf = s => s === 'SHORT' ? F.short : turned(s) ? F.turn : F.range;
+  const priceOf = s => s === 'SHORT' ? 100 : at(barsOf(s), turned(s) ? -1.7 : 0.3);
   respond = u => {
     const s = u.match(/(?:chart|quoteSummary)\/([A-Z]+)/)?.[1];
     if (!s || s === 'GONE') return new Response('{}', { status: 404 });
     return Response.json(u.includes('/chart/') ? chart(barsOf(s)) : { quoteSummary: { result: [{
-      price: { regularMarketPrice: { raw: priceOf(s) } },
-      calendarEvents: { earnings: { earningsDate: [{ raw: Math.floor(Date.now() / 1000) + 60 * day }] } } }] } });
+      price: { regularMarketPrice: { raw: priceOf(s) }, quoteType: s === 'FUND' ? 'ETF' : 'EQUITY' },
+      calendarEvents: s === 'FUND' || s === 'STOCK' ? undefined : { earnings: { earningsDate: [{ raw: Math.floor(Date.now() / 1000) + 60 * day }] } } }] } });
   };
   const rec = (rating, age) => ({ rating, confidence: 60, recommendation: 'x', drivers: ['a'], summary: 's', ts: Date.now() - age });
   const store = { 'yahoo:crumb': { crumb: 'c', cookie: '', ts: Date.now() }, 'analysis:OLD': rec('BUY', 49 * 3600e3) };
-  for (const s of names) store[`analysis:${s}`] ??= rec('BUY', 3600e3);
+  for (const s of [...names, 'FUND', 'STOCK']) store[`analysis:${s}`] ??= rec('BUY', 3600e3);
   const ops = [];
   const env = { AI_GATE_SECRET: 's', REC_LOG: {
     async get(k) { ops.push(k); return store[k] ?? null; }, async put(k) { ops.push(`put ${k}`); },
@@ -322,10 +416,13 @@ console.log('\n§7  THE REAL BATCH HANDLER, stubbed I/O');
   const sw = W.swingChannel(pairs, priceOf('TURN'), CTX.today > pairs.at(-1).iso ? CTX.today : '9999-12-31', 10);
   row('TURN: the six swing fields match swingChannel called directly', JSON.stringify(Object.keys(sw).map(k => S.TURN[k])), JSON.stringify(Object.values(sw)));
   const P = { regBars: 30, railZ: 1.5, bandZ: 2, voidZ: 2.5, adxMax: 25, minWidthAtr: 3, trendDrift: 1.5, flatDrift: 0.5,
-    minTouches: 2, highMinTouches: 3, highMinRrFar: 2, earningsVetoDays: 14, breakVolMult: 1.5, period: 14, bandBars: 20,
+    minTouches: 2, highMinTouches: 3, turnZoneZ: 1, turnLookback: 3, earningsVetoDays: 14, breakVolMult: 1.5, period: 14, bandBars: 20,
     rsiLow: 35, stochLow: 20, cciAbs: 100, minVotes: 2, minBars: 36 };
   row('envelope channelParams', JSON.stringify(body.channelParams), JSON.stringify(P));
   row('envelope swing fields unchanged', `${body.swingThreshold}/${body.swingBars}`, '1.5/30');
+  const pair = (await batch('FUND,STOCK')).stocks;
+  row('no earnings date: the ETF row is not vetoed, the stock row is', ['FUND', 'STOCK'].map(s =>
+    `${pair[s].channel?.confidence}:${kinds(pair[s].channel?.vetoes)}`).join(' '), 'high:news moderate:earnings,news');
   const gone = (await batch('GONE')).stocks.GONE;
   console.log(`     GONE: ${gone.channelReason}`);
   row('chart fetch failed: null, and the reason says so', `${gone.channel}/${/chart/.test(gone.channelReason)}`, 'null/true');
@@ -333,7 +430,7 @@ console.log('\n§7  THE REAL BATCH HANDLER, stubbed I/O');
 globalThis.fetch = realFetch;
 
 if (process.argv[2]) {
-  console.log(`\n§8  SAVED YAHOO RESPONSES in ${process.argv[2]} (no earnings date or rating supplied)`);
+  console.log(`\n§9  SAVED YAHOO RESPONSES in ${process.argv[2]} (no earnings date or rating supplied)`);
   const now = new Date(), et = o => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', ...o }).format(now);
   const clock = { today: et({}), etHour: Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', hourCycle: 'h23' }).format(now)) };
   for (const f of fs.readdirSync(process.argv[2]).filter(x => x.endsWith('.json'))) {
@@ -343,5 +440,5 @@ if (process.argv[2]) {
   }
 }
 
-/* Offline on fixed inputs, so the floor IS the fixed count. §8 prints and adds none. */
-process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 177 }));
+/* Offline on fixed inputs, so the floor IS the fixed count. §9 prints and adds none. */
+process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 227 }));

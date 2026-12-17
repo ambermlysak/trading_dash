@@ -325,10 +325,10 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 of saved Yahoo chart responses it also prints each one's full block.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
-144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 603 / 177** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 603 / 227** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan / channel — **3,691** (channel 177 new on 2026-12-17, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
+printtape / postopen / plan / channel — **3,741** (channel 177 → 227 on 2026-12-17, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
 80 → 108 → 111 → 113 → 116 the same day, its new §8 importing the default export to drive the real batch
 and analysis handlers; the last full run that day observed 3,584 with 3 failing, all
@@ -727,12 +727,26 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
   `channelParams` on the envelope exists so a tooltip can name the figures.
 - **`state` is tested in this order:** `not_channel` (the gate, reasons named) → `breaking`
   → `turn_confirmed` → `at_rail` → `mid`. `call` exists only on `turn_confirmed`.
-- **Structure is decided on completed bars.** Only `z` and the plan's reward:risk use the
-  live price, and `channel.z` IS `swingZ`: it is read from `swingChannel`, not recomputed.
+- **Structure is decided on completed bars.** Only `z`, the plan's reward:risk and
+  `plan.extended` use the live price, and `channel.z` IS `swingZ`: it is read from `swingChannel`, not recomputed.
 - **`channel: null` always carries `channelReason`**, never a zero for a missing
   measurement. A null volume disables only the one-close-on-volume break test, and
   `breaking.volumeReason` says so. An absent earnings date is an **unchecked** veto, which
-  blocks `high`.
+  blocks `high`, **except for an ETF or mutual fund** (`quoteType` from the price module
+  the row already fetches), which reports none. An absent `quoteType` keeps the veto.
+- **One helper, `channelRailBar()`, finds the rail-close bar**: the most recent close at or
+  beyond the rail among the latest completed close and the `_TURN_LOOKBACK` (3) before it.
+  The side, the stretch and the `back-inside` signal all read that answer; **never look for
+  it a second way.** A name is on a rail's side when the live price is at the rail, or is
+  past `_TURN_ZONE_Z` (1.0) with a rail close in that window. In the zone without a
+  confirmed turn it is `mid`, with `side` still set.
+- **The stretch is read ON THE RAIL BAR** (`stretch.asOf`, `stretch.barsAgo`), not the
+  latest bar: by the next close back inside it still held on only 12 of 44 bars (23 names,
+  2026-12-17), which made an after-close turn rare. With no recent
+  rail close the block is null and no turn can be confirmed, even at the rail.
+- **Reward:risk is information and grades nothing.** Its 2.0 minimum was deleted 2026-12-17:
+  from inside the void level at the rail the far figure is always at least 3.5. The grade
+  asks instead whether the live price is beyond `plan.voidClose`.
 - **`vetoes[]` always holds `{kind:'news', checked:false}`**: the Worker has not looked for
   a company-specific cause. There is no market veto: `macro:state` is display-only.
 - **`conflict` is reported, never resolved**, and only at a rail. Only SELL opposes the
@@ -740,13 +754,12 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
 - **The thresholds are INITIAL VALUES, not scored against forward returns**, so no base
   rate ships. `CHANNEL_REG_BARS` / `_RAIL_Z` (the Swing column's own) · `_BAND_Z` ·
   `_VOID_Z` · `_ADX_MAX` · `_MIN_WIDTH_ATR` · `_TREND_DRIFT` · `_FLAT_DRIFT` ·
-  `_MIN_TOUCHES` · `_HIGH_MIN_TOUCHES` · `_HIGH_MIN_RR_FAR` · `_EARNINGS_VETO_DAYS` ·
+  `_MIN_TOUCHES` · `_HIGH_MIN_TOUCHES` · `_TURN_ZONE_Z` · `_TURN_LOOKBACK` · `_EARNINGS_VETO_DAYS` ·
   `_BREAK_VOL_MULT` · `_PERIOD` · `_BAND_BARS` · `_RSI_LOW` · `_STOCH_LOW` · `_CCI_ABS` ·
   `_MIN_VOTES` · `_MIN_BARS`; values in `worker.js`.
-- **Two of the rules barely bind, by arithmetic.** From inside the void level the far-band
-  reward:risk is at least (2 + 1.5) / (2.5 − 1.5) = 3.5, so `_HIGH_MIN_RR_FAR` (2.0) only
-  catches a price already past it. And after the close the live price IS the last close, so
-  the `back-inside` signal cannot fire while the price is at the rail.
+- **KNOWN WEAKNESS: the turn test is mostly one fact.** A close back inside fires
+  `back-inside` by definition and usually drags %K across %D with it (15 of 21 such bars),
+  so two of three signals is close to one. All 5 of the 21 that passed the gate confirmed.
 - **Cost: no added fetch or KV read.** It reads the 3mo chart response the batch already has.
 
 **Earnings session timing** (`earningsTs`, `earningsSession` — `bmo`|`amc`|`unknown`,
