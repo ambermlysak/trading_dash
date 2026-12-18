@@ -26,7 +26,8 @@ Where to look for the other halves of the record:
 
 ## Contents
 
-- [The NVDA stop that moved down — the plan engine, 2026-12-15](#the-nvda-stop-that-moved-down-the-plan-engine-2026-12-15) *(newest, placed first)*
+- [The no-close blackout — the channel detector, 2026-12-17](#the-no-close-blackout-the-channel-detector-2026-12-17) *(newest, placed first)*
+- [The NVDA stop that moved down — the plan engine, 2026-12-15](#the-nvda-stop-that-moved-down-the-plan-engine-2026-12-15)
 - [The first live post-open read — five defects, 2026-11-16](#the-first-live-post-open-read-five-defects-2026-11-16)
 - [Rule 1 — fan-out, `capCost`, and the `_instr` contamination rule](#rule-1-fan-out-capcost-and-the-_instr-contamination-rule)
 - [Rule 2 — the `1-5` day-of-week failure](#rule-2-the-1-5-day-of-week-failure)
@@ -57,6 +58,68 @@ Where to look for the other halves of the record:
 - [Data: real vs. stubbed, and the POP caption](#data-real-vs-stubbed-and-the-pop-caption)
 - [`return ''` in a render helper — the full audit](#return-''-in-a-render-helper-the-full-audit)
 - [Appendix — the pre-compaction wording of the rules that stayed](#appendix-the-pre-compaction-wording-of-the-rules-that-stayed)
+
+---
+
+## The no-close blackout — the channel detector, 2026-12-17
+
+**The incident.** From about 16:50 PT on 2026-12-17 every `/api/watchlist/batch` row
+shipped `channel: null` with `channelReason` *"no close for 2026-12-17, inside the
+36-bar window"*. decision_dash's Channels tab read **39 No reading** (header at 17:11 PT:
+*"0 TURN CONFIRMED · … · 39 NO READING · 39 ROWS"*). A 3-symbol batch probe at 17:01 PT
+(AAPL, AMD, MRVL) returned the same reason on all three. A page load at 16:45 PT, and
+the user's own read at 16:54 PT, still carried full channel blocks. `swingZ` kept
+publishing on every row throughout, from the same Yahoo response.
+
+**What the detector did.** `channelRead()` walked back from the last settled bar to
+the most recent bar with a null `high`, `low` or `close`, and returned null if fewer than
+`CHANNEL_MIN_BARS` (36) bars followed it. The reason lists every null field of that bar,
+and it named **the close alone**, so the response carried an entry dated 2026-12-17 with
+a finite high and low and no close. It was past 4:00pm ET, so the forming-bar rule kept
+the day's bar; the gap was the LAST bar and zero bars were left. The batch handler
+builds the Swing pairs by skipping any entry whose close is null (`worker.js`, the
+`swingPairs` loop), so swing read a series that ended on 12-16 (line read at x = 30)
+or, if the no-close entry was a duplicate, on the 12-17 entry that had a close. Two
+readings of one response disagreed about which entries were sessions.
+
+**Not reproduced.** Yahoo's v8 `?range=3mo&interval=1d` fetched directly at 15:33 UTC
+(10:33 ET) on 2026-12-18, last 4 entries:
+
+| entry (14:30 UTC = 09:30 ET) | AAPL close / volume | AMD | MRVL |
+|---|---|---|---|
+| 2026-12-15 | 327.68 / 39,987,700 | 415.79 / 23,890,700 | 149.16 / 19,741,400 |
+| 2026-12-16 | 326.57 / 55,215,800 | 454.45 / 30,240,500 | 159.15 / 23,943,300 |
+| 2026-12-17 | 328.73 / 62,507,700 | 507.18 / 31,193,000 | 176.69 / 32,794,500 |
+| 2026-12-18 (forming) | 335.70 / 20,282,163 | 494.01 / 8,730,708 | 170.53 / 6,937,578 |
+
+65 entries each: no null close, no null high or low, no duplicate date, no entry whose
+UTC and ET dates differ. The onset (between 16:45 and 17:01 PT, 19:45–20:01 ET) sits at
+the end of Yahoo's post-market session, which is the suspected trigger; that timing is
+moderate-confidence, and whether the no-close entry was the day's only one or a
+duplicate is unknown, because the 17:01 PT probe recorded only the reason, not
+`swingAsOf`. A capture script (kept in a session scratchpad, not the repo) saves the
+three raw responses with a timestamp for an evening run after 17:00 PT.
+
+**The fix** (`60c0dc4`). `channelRead` drops any entry without a finite close BEFORE the
+forming-bar rule, so it reads exactly the Swing pairs' sessions and `channel.z ===
+swingZ` by construction. A close with a missing high or low stays null with the bar and
+field named; the close is never substituted. `0b83033` then made the drop visible:
+`channel.droppedNoClose` lists the dropped dates within the last 36 sessions.
+
+**Fixtures** (`channel.check.mjs` §6, §8; each resolves to the reading with the entry
+removed, `droppedNoClose` aside, and matches `swingZ`):
+
+| fixture | state | z | asOf | bars | droppedNoClose |
+|---|---|---|---|---|---|
+| null close 10 bars back | mid | 0.17 | 2026-03-03 | 61 | `["2026-02-22"]` |
+| trailing no-close entry, after the bell | mid | 0.09 | 2026-03-03 | 62 | `["2026-03-04"]` |
+| the same, before the bell | mid | 0.09 | 2026-03-03 | 62 | `["2026-03-04"]` |
+| no-close duplicate of the last date | mid | 0.09 | 2026-03-03 | 62 | `["2026-03-03"]` |
+| AAPL 2026-12-18 tail, last close nulled, 20:00 ET | mid | −0.39 | 2026-12-17 | 40 | `["2026-12-18"]` |
+| trailing no-close entry, real batch handler | mid | 0.09 (= `swingZ`) | = `swingAsOf` | — | the trailing date |
+
+**The AAPL fixture is INFERRED, not a capture of the blackout**: real bars from the
+2026-12-18 response with the shape the reason string implies applied to its last entry.
 
 ---
 
