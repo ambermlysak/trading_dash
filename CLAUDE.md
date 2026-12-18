@@ -746,7 +746,9 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
 - **The stretch is read ON THE RAIL BAR** (`stretch.asOf`, `stretch.barsAgo`), not the
   latest bar: by the next close back inside it still held on only 12 of 44 bars (23 names,
   2026-12-17), which made an after-close turn rare. With no recent
-  rail close the block is null and no turn can be confirmed, even at the rail.
+  rail close the block is NOT null: it is an object whose fields are all null (`rsi`,
+  `stochK`, `stochD`, `cci`, `count`, `asOf`, `barsAgo`), so test `stretch.barsAgo == null`,
+  and no turn can be confirmed, even at the rail.
 - **Reward:risk is information and grades nothing.** Its 2.0 minimum was deleted 2026-12-17:
   from inside the void level at the rail the far figure is always at least 3.5. The grade
   asks instead whether the live price is beyond `plan.voidClose`.
