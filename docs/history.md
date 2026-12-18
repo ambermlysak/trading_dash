@@ -26,7 +26,8 @@ Where to look for the other halves of the record:
 
 ## Contents
 
-- [The no-close blackout — the channel detector, 2026-12-17](#the-no-close-blackout-the-channel-detector-2026-12-17) *(newest, placed first)*
+- [The channel detector backtest, phase 2A — 2026-12-18](#the-channel-detector-backtest-phase-2a-2026-12-18) *(newest, placed first)*
+- [The no-close blackout — the channel detector, 2026-12-17](#the-no-close-blackout-the-channel-detector-2026-12-17)
 - [The NVDA stop that moved down — the plan engine, 2026-12-15](#the-nvda-stop-that-moved-down-the-plan-engine-2026-12-15)
 - [The first live post-open read — five defects, 2026-11-16](#the-first-live-post-open-read-five-defects-2026-11-16)
 - [Rule 1 — fan-out, `capCost`, and the `_instr` contamination rule](#rule-1-fan-out-capcost-and-the-_instr-contamination-rule)
@@ -58,6 +59,88 @@ Where to look for the other halves of the record:
 - [Data: real vs. stubbed, and the POP caption](#data-real-vs-stubbed-and-the-pop-caption)
 - [`return ''` in a render helper — the full audit](#return-''-in-a-render-helper-the-full-audit)
 - [Appendix — the pre-compaction wording of the rules that stayed](#appendix-the-pre-compaction-wording-of-the-rules-that-stayed)
+
+---
+
+## The channel detector backtest, phase 2A — 2026-12-18
+
+**Research only. No production default changed on the strength of it.** `channel-backtest.mjs`.
+
+**The params object (Task 1).** `channelRead` gained an optional 4th argument read over
+`CHANNEL_PARAM_DEFAULTS`; the batch handler passes none. Zero-difference proof: the full
+`channelRead` output of the pre-change worker (`git show 1b3670a:worker.js`) against the
+new one on 29 saved Yahoo responses (AAPL, AMD, NVDA and SPCX from 2026-12-17 at 4 clocks ×
+3 prices × 3 contexts, plus a day-by-day replay over those, 23 saved 3mo responses and the
+AMD/NVDA 2y fixtures): **2,760 readings, all non-null, 0 differences**, covering every
+state (`not_channel` 1,629 · `mid` 690 · `at_rail` 381 · `turn_confirmed` 51 · `breaking`
+9). `channel.check` 274 at its floor with no fixture changed; `analysis-shape` 137;
+`swing` 101 (live data, so its count moves between runs; 100 that morning).
+
+**Method.** Yahoo `v8/finance/chart/{SYM}?range=2y&interval=1d`, the 40-name
+`watchlist:tickers` plus SPY, fetched sequentially 2026-12-18 16:50 UTC. ANT (21 bars) was
+skipped, leaving 39 names (CRCL 388, CRWV 435 and SNDK 465 bars; the rest 501). The
+fetch was mid-session, so each 2026-12-18 bar was dropped as forming. Entries with no
+close were dropped as the detector drops them. For every day t from bar 36 on:
+`channelRead(bars[0..t], close[t], {today: date[t], etHour: 17})`. That is 17,956
+ticker-days, and the lookahead assertion found 0 violations. An **event** opens on the
+first entry day for a ticker and side with none open, and that side stays closed until it
+resolves or 20 sessions pass. Its levels are the event day's published `targetMid` /
+`targetFar` / `voidClose`, held fixed:
+- **hitMid:** a later high (BUY) or low (SELL) reaches the target before a later close is
+  beyond the void.
+- **hitVoid:** that close comes first. A bar that does both counts as hitVoid.
+- **timeout:** neither within 20 sessions.
+
+**Returns** run from the next open to the target (or that bar's open if it gapped past
+it), to the voiding close, or to the timeout close. The **base rate** applies the
+variant's median target and void distances for that ticker and side from every day's
+close. The variants are V0 (at_rail), V1 (as built), V2 (slow stochastic 14,3,3 · CCI 14
+· MACD 9/21/9), V3 (V2 needing all three turn signals), V4 (V2 plus a close beyond the
+prior bar's high or low), V5 (V2 with a touch on each rail) and V6 (fade
+`not_channel` + `swingSignal`: target the line, void 1σ beyond the entry close).
+Selftest: 26/26.
+
+**Pooled, input bars[0..t]** (`results-2026-12-18.txt`):
+
+| | n | tickers | hitMid% | hitVoid% | timeout% | base% | edge pts | SE | far% | med sess | mean ret% | med ret% | gapped% |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| V0 | 883 | 39 | 31.9 | 65.1 | 2.9 | 34.7 | −2.8 | 1.6 | 14.4 | 4 | −0.47 | −2.04 | 13.8 |
+| V1 | 222 | 39 | 50.0 | 43.2 | 6.8 | 54.0 | −4.0 | 3.4 | 24.3 | 4 | −1.00 | 1.08 | 1.4 |
+| V2 | 148 | 38 | 52.0 | 40.5 | 7.4 | 53.3 | −1.3 | 4.1 | 20.9 | 4 | −0.30 | 2.33 | 1.4 |
+| V3 | 44 | 27 | 50.0 | 38.6 | 11.4 | 57.1 | −7.1 | 7.5 | 20.5 | 4 | −0.98 | 0.48 | 0.0 |
+| V4 | 58 | 29 | 46.6 | 43.1 | 10.3 | 53.6 | −7.0 | 6.5 | 13.8 | 4 | −0.59 | −0.32 | 1.7 |
+| V5 | 133 | 38 | 50.4 | 42.1 | 7.5 | 53.1 | −2.7 | 4.3 | 20.3 | 3 | −0.80 | 1.84 | 1.5 |
+| V6 *(separate setup)* | 1164 | 39 | 43.8 | 52.1 | 4.1 | 42.8 | +1.0 | 1.5 | n/a | 3 | 0.05 | −1.04 | 6.4 |
+
+With the input limited to the last 64 bars (the live 3mo chart), every row moves by under
+4 pts: V1 50.2% against a 54.0% base (n 217), V2 53.8% against 54.1% (n 145).
+
+**Comparisons** (2 combined SE). **V1 vs V0 is +18.1 pts, which exceeds 2 SE, but the base
+rates differ by 19.3 pts** (34.7 vs 54.0): a confirmed turn is back inside the rail, so
+its target is nearer. Net of that, both are below base. V2−V1 +2.0, V3−V2 −2.0, V4−V2
+−5.5 and V5−V2 −1.7 are all *not distinguishable at this sample size*. **No variant's
+edge over its base rate clears 2 SE** (V0–V5 −1.3 to −7.1, V6 +1.0). The one V2 breakdown
+that clears 2 SE is side: SELL 60.0% (n 80, base 52.3) against BUY 42.6% (n 68, base 54.5),
+17.4 pts against 2 SE of 16.2 (64-bar run: 18.2 against 16.3). That result is in-sample,
+on correlated events, and is the kind of split that does not survive a second period;
+it is a question for an out-of-sample test, not a finding. The move ≥ 2 ATR breakdown is
+empty by construction (a turn day sits back inside the zone; the largest V2 event-day move
+was 1.40 ATR). The 10 worst V2 losses exit at a close far past the void (QUBT −43.0%, HOOD
+−34.9%): the void close is not a fillable stop. Turn frequency: `turn_confirmed` on 274 of
+17,956 ticker-days (1.5%), `not_channel` on 61.6%.
+
+**Honesty** (printed on every run):
+- no earnings dates, so the 14-day veto was never applied;
+- no verdict ratings, so "verdict agrees" is untested;
+- events are not independent, so the SEs are too small;
+- thresholds were set beforehand but the watchlist was chosen with hindsight, so the
+  result is in-sample;
+- no costs, slippage or option pricing;
+- two years is one regime;
+- the base rate is in-sample too.
+
+SNDK's series reads 6.38 on 2025-09-02 against 88.03 at the end, and the response carries
+no split events (v8 omits them unless asked), so split adjustment is unverified.
 
 ---
 

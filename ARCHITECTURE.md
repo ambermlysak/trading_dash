@@ -30,6 +30,11 @@ trading_dash/
 ├── channel.check.mjs    # Channel detector — every indicator against a second
 │                        #   implementation, each state and its mirror, the grades, the
 │                        #   rail-close bar, the null paths, and the real batch handler on stubbed I/O
+├── channel-backtest.mjs # RESEARCH, ships nothing: replays 2y of saved Yahoo daily bars
+│                        #   through channelRead (no lookahead) and scores it and six
+│                        #   variants against a base rate. --fetch / --run / --selftest.
+│                        #   Not a check: outside the floor total, and no result from it
+│                        #   changes a production default
 ├── mood.check.mjs       # Market Mood — every candlestick predicate firing AND at
 │                        #   a non-firing boundary, trend-context reclassification,
 │                        #   the emotion cuts, the macro classifier, the stance

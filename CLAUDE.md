@@ -347,6 +347,8 @@ run's output. The gap between floor and observed is mostly the two scripts that 
 counts so a quiet tape reports a verdict rather than a false NO VERDICT. **Never raise
 either to an observed total.**
 
+`channel-backtest.mjs` is research, not a check, and is also outside the total: its
+`--selftest` prints its own pass count.
 `node iv-capture.fixture.mjs` is a nineteenth script, deliberately outside that total,
 and **`postopen.verify.mjs` / `postopen.crosscheck.mjs` are a twentieth and twenty-first
 for the same reason**: both hit the live tape and the live clock, so neither can be a
@@ -793,6 +795,12 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
   or mode throws, and `regBars` cannot change, because `z` IS `swingZ`. `CHANNEL_PARAMS` on
   the envelope is a separate object and does not carry the research keys. **Passing params
   from any production path is a behaviour change**, so it needs its own decision.
+- **`channel-backtest.mjs` is research and SHIPS NOTHING.** It replays saved 2y bars
+  through `channelRead` (`--fetch`, `--run`, `--selftest`) with no lookahead, and scores
+  episodes against a per-ticker base rate. It is not a check, sits outside the floor
+  total, and **no default changes on the strength of its output without a decision from me**.
+  First run 2026-12-18: no variant beat its base rate (V1 50.0% against 54.0%, n 222).
+  The method, the tables and the honesty caveats are in `docs/history.md`.
 **Earnings session timing** (`earningsTs`, `earningsSession` — `bmo`|`amc`|`unknown`,
 **never null** — and `earningsIsEstimate`) **decides a DEADLINE, not a label**: a wrong
 answer moves a deadline by a whole session. The order in `earningsTimingFrom` is
