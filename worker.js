@@ -2227,8 +2227,10 @@ const CHANNEL_PARAMS = {
 };
 
 /** Every daily row of a Yahoo v8 chart result as `{iso, high, low, close, volume}`,
- *  nulls KEPT. `iso` matches the pairs `swingChannel` is handed. A null bar must
- *  stay visible: dropped, it would read as a session that never existed. */
+ *  nulls KEPT. `iso` matches the pairs `swingChannel` is handed. The parser drops
+ *  nothing; `channelRead` decides: a row with no close is not a session and is
+ *  dropped there (as the swing pairs drop it), a row with a close but no high or
+ *  low is a session with a gap and stays visible as one. */
 function channelBarsFromChart(result) {
   const ts = result?.timestamp, q = result?.indicators?.quote?.[0];
   if (!Array.isArray(ts) || !Array.isArray(q?.close) || ts.length !== q.close.length) return [];
@@ -2375,20 +2377,31 @@ function channelRead(bars, livePrice, ctx = {}) {
   if (!Array.isArray(bars) || !bars.length) return none('no daily bars available');
   if (livePrice == null || !Number.isFinite(livePrice)) return none('no live price');
 
-  // The same forming-bar rule as swingChannel.
-  const lastIso = bars[bars.length - 1].iso;
-  const settled = lastIso === today && etHour < SWING_SETTLE_ET_HOUR ? bars.slice(0, -1) : bars;
+  /* THE SAME SESSIONS AS swingChannel's PAIRS: an entry with no finite close is not a
+     session and is DROPPED, exactly as the pair-builder in handleWatchlistBatch drops
+     it, so `channel.z` and `swingZ` are read off one series. It used to be fatal: from
+     about 16:50 PT on 2026-12-17 Yahoo served every row's 2026-12-17 entry with no
+     close, the backward gap scan stopped on the LAST bar, and all 39 rows shipped
+     `channel: null` ("no close for 2026-12-17, inside the 36-bar window") while
+     swingZ kept publishing from the same response. A bar WITH a close but no high or
+     low is a real session with incomplete data and stays fatal below. */
+  const sessions = bars.filter(b => Number.isFinite(b.close));
+  if (!sessions.length) return none('no daily bar carries a close');
+
+  // The same forming-bar rule as swingChannel, applied to the same series.
+  const lastIso = sessions[sessions.length - 1].iso;
+  const settled = lastIso === today && etHour < SWING_SETTLE_ET_HOUR ? sessions.slice(0, -1) : sessions;
   if (settled.length < CHANNEL_MIN_BARS) {
     return none(`${settled.length} completed bars; the longest lookback needs ${CHANNEL_MIN_BARS}`);
   }
   let from = 0;
   for (let i = settled.length - 1; i >= 0 && !from; i--) {
-    if (['high', 'low', 'close'].some(f => settled[i][f] == null)) from = i + 1;
+    if (['high', 'low'].some(f => settled[i][f] == null)) from = i + 1;
   }
-  const done = settled.slice(from);             // contiguous after the last gap
+  const done = settled.slice(from);             // contiguous after the last high/low gap
   if (done.length < CHANNEL_MIN_BARS) {
     const g = settled[from - 1];
-    return none(`no ${['high', 'low', 'close'].filter(f => g[f] == null).join('/')} for ${g.iso}, `
+    return none(`no ${['high', 'low'].filter(f => g[f] == null).join('/')} for ${g.iso}, `
       + `inside the ${CHANNEL_MIN_BARS}-bar window`);
   }
 

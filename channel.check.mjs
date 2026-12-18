@@ -10,7 +10,9 @@
  *   3. `channel.z === swingZ` on every fixture.
  *   4. The plan levels and reward:risk, recomputed from a second regression.
  *   5. Grades: high, moderate with each single missing condition, and conflict.
- *   6. Missing measurements: null with a reason, never a zero.
+ *   6. Missing measurements: null with a reason, never a zero. A bar with no close
+ *      is not a session and is dropped, as the swing pairs drop it (the 2026-12-17
+ *      blackout); a bar with a close but no high or low stays null with a reason.
  *   7. The rail-close bar: the turn zone, the lookback at 2, 3 and 4 bars, AMD on
  *      2026-11-13, and that the side, the stretch and the back-inside signal all
  *      agree about which bar it is.
@@ -291,8 +293,67 @@ console.log('\n§6  MISSING MEASUREMENTS');
   const nul = (label, r, re) => { console.log(`     ${r.channelReason}`); row(`${label}: channel is null`, r.channel, null); row('  reason', re.test(r.channelReason), true); };
   nul('20 bars', read(F.short), /^20 completed bars; the longest lookback needs 36/);
   const hole = (f, back, bars = F.range) => bars.map((b, i) => i === bars.length - back ? { ...b, [f]: null } : b);
-  for (const f of ['high', 'low', 'close']) nul(`null ${f} 10 bars back`, W.channelRead(hole(f, 10), 100, CTX), new RegExp(`^no ${f} for `));
+  /* A close WITH no high or low is a session with a gap: null, naming the bar and the
+     field. The close is never substituted for the missing one. */
+  for (const f of ['high', 'low']) nul(`null ${f}, valid close, 10 bars back`, W.channelRead(hole(f, 10), 100, CTX),
+    new RegExp(`^no ${f} for ${F.range.at(-10).iso}, inside the 36-bar window$`));
   row('a null 40 bars back only shortens the history', W.channelRead(hole('low', 40), 100, CTX).channel?.bars, 39);
+  {
+    const b = hole('high', 1), today = b.at(-1).iso, ctx = { ...CTX, today, etHour: 20 };
+    nul('null high on the settled last bar, valid close', W.channelRead(b, 100, ctx), new RegExp(`^no high for ${today}, `));
+    row('  swingZ still reads (its pairs need only the close)', W.swingChannel(b.map(({ iso: i, close }) => ({ iso: i, close })), 100, today, 20).swingZ != null, true);
+  }
+
+  /* THE 2026-12-17 BLACKOUT. A bar with NO CLOSE is not a session: dropped, as the
+     batch handler's swing pairs drop it, never fatal. Each case asserts the reading is
+     byte-identical to the one with the entry removed, and that channel.z === swingZ. */
+  const pairsOf = b => b.filter(x => Number.isFinite(x.close)).map(({ iso: i, close }) => ({ iso: i, close }));
+  const same = (label, b, px, ctx) => {
+    const got = W.channelRead(b, px, ctx), want = W.channelRead(b.filter(x => Number.isFinite(x.close)), px, ctx);
+    const sw = W.swingChannel(pairsOf(b), px, ctx.today, ctx.etHour), c = got.channel;
+    console.log(`     ${label}: ${c ? `${c.state} · z ${c.z} · asOf ${c.asOf} · ${c.bars} bars · swingEvalX ${sw.swingEvalX}` : `null · ${got.channelReason}`}`);
+    row(`${label}: resolves`, c != null, true);
+    row('  state is the reading without the entry', c?.state, want.channel?.state);
+    row('  whole block identical to the reading without it', JSON.stringify(got), JSON.stringify(want));
+    row('  channel.z === swingZ', c?.z, sw.swingZ);
+    return { c, sw };
+  };
+  const noClose = (b, i) => ({ iso: i, high: b.at(-1).close + 0.6, low: b.at(-1).close - 0.6, close: null, volume: 1000 });
+  let s = same('null close 10 bars back', hole('close', 10), 100, CTX);
+  row('  one bar fewer, nothing else lost', s.c?.bars, F.range.length - 1);
+  const trail = [...F.range, noClose(F.range, iso(F.range.length))], tday = iso(F.range.length);
+  s = same('trailing null close dated today, after the bell', trail, 100, { ...CTX, today: tday, etHour: 20 });
+  row('  read through the bar before, line at x = 30', `${s.c?.asOf}/${s.sw.swingEvalX}`, `${F.range.at(-1).iso}/30`);
+  same('trailing null close dated today, before the bell', trail, 100, { ...CTX, today: tday, etHour: 10 });
+  const dup = [...F.range, { ...F.range.at(-1), close: null }], dday = F.range.at(-1).iso;
+  s = same('null-close duplicate of the settled last date', dup, 100, { ...CTX, today: dday, etHour: 20 });
+  row('  the entry with the close is the one kept', `${s.c?.asOf}/${s.c?.bars}`, `${dday}/${F.range.length}`);
+
+  /* The tail shape the blackout reason implies, on REAL bars: AAPL's Yahoo v8 response
+     saved 2026-12-18 15:33 UTC (the last 41 entries, 2dp), with the last entry's close
+     set to null and its high, low and volume kept, through the real chart parser. That
+     is the only shape "no close for <date>" can come from: the reason lists every null
+     field of the bar, and it named the close alone. Inferred, not a capture of the
+     blackout itself. */
+  const AAPL_TAIL = [
+    [1792675800,348.36,342.28,348.22,46898900], [1792762200,351.73,345.75,347.73,39539700], [1793021400,347.09,341.03,343.91,42743600], [1793107800,347.78,342.39,347.1,39984400],
+    [1793194200,347.18,343.52,343.83,35714300], [1793280600,351.43,347.3,348.91,42582100], [1793367000,349.19,334.35,344.63,67841600], [1793629800,343.8,335.82,338.32,64757700],
+    [1793716200,334.5,325.33,331.9,63160000], [1793802600,354.5,340.99,349.51,89637700], [1793889000,355.38,342.06,344.17,75678900], [1793975400,345.79,338.3,342.37,44703800],
+    [1794234600,352.33,344.78,350.69,48753100], [1794321000,353.87,346.46,348.51,29756100], [1794407400,355.91,349.33,355.63,34453500], [1794493800,359.37,354.41,354.88,31875000],
+    [1794580200,360.83,355.75,356.27,40027500], [1794839400,357.13,351.31,352.78,50292200], [1794925800,355.36,349.67,351.91,37407500], [1795012200,356.42,351.47,352.45,34209900],
+    [1795098600,355.28,346.47,349.21,40906900], [1795185000,354.34,340.56,342.56,80692500], [1795444200,352.6,345.44,349.08,58588700], [1795530600,354.4,345.88,354.07,41270400],
+    [1795617000,356.75,345.13,355.58,54285300], [1795789800,359.5,355.64,358.54,22683900], [1796049000,359.44,352.11,354,62214900], [1796135400,351.72,348.45,351.19,38480700],
+    [1796221800,352.31,349.46,350.95,30797300], [1796308200,349.49,343.72,346.85,33543900], [1796394600,350.92,344.27,345.87,34402400], [1796653800,352.16,345.33,349.46,30014900],
+    [1796740200,354.7,348.16,354.05,38081400], [1796826600,353.85,348.14,352.27,31704400], [1796913000,351.78,340.87,341.43,40286200], [1796999400,342.35,338.15,338.65,41327100],
+    [1797258600,340.46,331.28,332.67,46795800], [1797345000,333.38,327.63,327.68,39987700], [1797431400,328.5,323.2,326.57,55215800], [1797517800,329.9,324.96,328.73,62507700],
+    [1797604200,335.84,326.33,null,20282163],
+  ];
+  const res = { timestamp: AAPL_TAIL.map(x => x[0]), indicators: { quote: [{ high: AAPL_TAIL.map(x => x[1]),
+    low: AAPL_TAIL.map(x => x[2]), close: AAPL_TAIL.map(x => x[3]), volume: AAPL_TAIL.map(x => x[4]) }] } };
+  const aapl = W.channelBarsFromChart(res);
+  row('AAPL tail: the parser keeps the null-close entry', `${aapl.length}/${aapl.at(-1).iso}/${aapl.at(-1).close}`, '41/2026-12-18/null');
+  s = same('AAPL tail, last close null, 20:00 ET', aapl, 335.7, { ...CTX, today: '2026-12-18', etHour: 20 });
+  row('  read through 2026-12-17, 40 sessions', `${s.c?.asOf}/${s.c?.bars}`, '2026-12-17/40');
   nul('flat closes', W.channelRead(mk(Array(60).fill(50)), 50, CTX), /σ ≤ 0/);
   nul('no price', W.channelRead(F.range, null, CTX), /no live price/);
   nul('no clock', W.channelRead(F.range, 100, {}), /clock/);
@@ -400,8 +461,10 @@ console.log('\n§8  THE REAL BATCH HANDLER, stubbed I/O');
     indicators: { quote: [{ close: b.map(x => x.close), high: b.map(x => x.high), low: b.map(x => x.low), volume: b.map(x => x.volume) }] } }] } });
   const names = ['TURN', 'OLD', 'SHORT', ...Array.from({ length: 12 }, (_, i) => `F${String.fromCharCode(65 + i)}`)];
   const turned = s => ['TURN', 'OLD', 'FUND', 'STOCK'].includes(s);
-  const barsOf = s => s === 'SHORT' ? F.short : turned(s) ? F.turn : F.range;
-  const priceOf = s => s === 'SHORT' ? 100 : at(barsOf(s), turned(s) ? -1.7 : 0.3);
+  /* NULLC: the blackout shape, a trailing entry with a high and low but no close. */
+  const NULLC = [...F.range, { iso: 'x', high: 101, low: 99, close: null, volume: 1000 }];
+  const barsOf = s => s === 'SHORT' ? F.short : s === 'NULLC' ? NULLC : turned(s) ? F.turn : F.range;
+  const priceOf = s => s === 'SHORT' || s === 'NULLC' ? 100 : at(barsOf(s), turned(s) ? -1.7 : 0.3);
   respond = u => {
     const s = u.match(/(?:chart|quoteSummary)\/([A-Z]+)/)?.[1];
     if (!s || s === 'GONE') return new Response('{}', { status: 404 });
@@ -411,7 +474,7 @@ console.log('\n§8  THE REAL BATCH HANDLER, stubbed I/O');
   };
   const rec = (rating, age) => ({ rating, confidence: 60, recommendation: 'x', drivers: ['a'], summary: 's', ts: Date.now() - age });
   const store = { 'yahoo:crumb': { crumb: 'c', cookie: '', ts: Date.now() }, 'analysis:OLD': rec('BUY', 49 * 3600e3) };
-  for (const s of [...names, 'FUND', 'STOCK']) store[`analysis:${s}`] ??= rec('BUY', 3600e3);
+  for (const s of [...names, 'FUND', 'STOCK', 'NULLC']) store[`analysis:${s}`] ??= rec('BUY', 3600e3);
   const ops = [];
   const env = { AI_GATE_SECRET: 's', REC_LOG: {
     async get(k) { ops.push(k); return store[k] ?? null; }, async put(k) { ops.push(`put ${k}`); },
@@ -443,6 +506,10 @@ console.log('\n§8  THE REAL BATCH HANDLER, stubbed I/O');
   const pair = (await batch('FUND,STOCK')).stocks;
   row('no earnings date: the ETF row is not vetoed, the stock row is', ['FUND', 'STOCK'].map(s =>
     `${pair[s].channel?.confidence}:${kinds(pair[s].channel?.vetoes)}`).join(' '), 'high:news moderate:earnings,news');
+  const nc = (await batch('NULLC')).stocks.NULLC, ncAsOf = new Date((end - day) * 1000).toISOString().slice(0, 10);
+  console.log(`     NULLC: ${nc.channel ? `${nc.channel.state} · z ${nc.channel.z} · asOf ${nc.channel.asOf}` : `null · ${nc.channelReason}`} · swingZ ${nc.swingZ} · swingAsOf ${nc.swingAsOf}`);
+  row('trailing no-close entry, real handler: resolves, z === swingZ', `${nc.channel != null}/${nc.channel?.z === nc.swingZ}`, 'true/true');
+  row('  channel and swing read through the same last session', `${nc.channel?.asOf}/${nc.swingAsOf}`, `${ncAsOf}/${ncAsOf}`);
   const gone = (await batch('GONE')).stocks.GONE;
   console.log(`     GONE: ${gone.channelReason}`);
   row('chart fetch failed: null, and the reason says so', `${gone.channel}/${/chart/.test(gone.channelReason)}`, 'null/true');
@@ -461,4 +528,4 @@ if (process.argv[2]) {
 }
 
 /* Offline on fixed inputs, so the floor IS the fixed count. §9 prints and adds none. */
-process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 236 }));
+process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 264 }));

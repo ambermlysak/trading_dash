@@ -730,7 +730,9 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
 - **Structure is decided on completed bars.** Only `z`, the plan's reward:risk and
   `plan.extended` use the live price, and `channel.z` IS `swingZ`: it is read from `swingChannel`, not recomputed.
 - **`channel: null` always carries `channelReason`**, never a zero for a missing
-  measurement. A null volume disables only the one-close-on-volume break test, and
+  measurement. **An entry with no close is not a session: `channelRead` drops it** before
+  the forming-bar rule, as the Swing pairs do; a close with no high or low stays null with
+  the bar and field named, and the close is never substituted. A null volume disables only the one-close-on-volume break test, and
   `breaking.volumeReason` says so. An absent earnings date is an **unchecked** veto, which
   blocks `high`, **except for an ETF or mutual fund** (`quoteType` from the price module
   the row already fetches), which reports none. An absent `quoteType` keeps the veto.
@@ -832,10 +834,11 @@ http servers left running between tasks.
 
 ## Named failure modes
 
-Seventeen failure modes are named in this repo, each from a specific incident. **The
+Eighteen failure modes are named in this repo, each from a specific incident. **The
 assertion is here; the narrative and post-mortem are in
 [`docs/failure-modes.md`](docs/failure-modes.md)** under the same heading, except the
-last eight, whose evidence is in [`docs/history.md`](docs/history.md).
+last nine: the evidence for eight of them is in [`docs/history.md`](docs/history.md), and
+the newest (the channel blackout) carries its evidence inline below until it is moved there.
 
 - **No hit rate goes on screen without its base rate**
 - **A single negative probe right after a deploy is UNCONFIRMED, not a failure**
@@ -903,6 +906,22 @@ last eight, whose evidence is in [`docs/history.md`](docs/history.md).
   traded to 123.54 and closed 123.62, and the next pass said *"stop below 118"*. **A stop
   must persist, state its basis, only tighten, and be tested against price before the next
   call is made.**
+- **A BAR WITH NO CLOSE IS NOT A SESSION: DROP IT, NEVER FAIL ON IT — and two readings of
+  one response must agree on which entries are sessions.** From about 16:50 PT on
+  2026-12-17 (after the 4:00pm ET bell, so the forming-bar rule kept the day's bar) every
+  one of 39 `/api/watchlist/batch` rows shipped `channel: null` with *"no close for
+  2026-12-17, inside the 36-bar window"*, and the Channels tab read 39 No reading. The
+  reason lists every null field of the bar and named the close alone, so Yahoo's v8 daily
+  response carried an entry dated 2026-12-17 with a high and a low but no close.
+  `channelRead()` scanned back for the last high/low/close gap, found it on the LAST bar,
+  and had zero bars left. `swingZ` kept publishing from the same response throughout,
+  because the batch handler builds the Swing pairs by skipping a null close. The fix makes
+  `channelRead` drop a no-close entry before the forming-bar rule, so both read the same
+  sessions and `channel.z === swingZ` holds by construction. A close with a missing high or
+  low is still a gap (null, bar and field named), and the close is never substituted.
+  **Not reproduced**: at 10:33 ET on 2026-12-18 the three probed responses (AAPL, AMD,
+  MRVL) had no null close, no duplicate date, and no UTC/ET date split. The shape is inferred from
+  the reason string; whether the entry was the day's only one or a duplicate is unknown.
 
 ## Verification standard
 
