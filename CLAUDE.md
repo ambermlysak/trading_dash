@@ -325,10 +325,10 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 of saved Yahoo chart responses it also prints each one's full block.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
-144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 603 / 227** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 603 / 307** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan / channel — **3,741** (channel 177 → 227 on 2026-12-17, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
+printtape / postopen / plan / channel — **3,821** (channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
 80 → 108 → 111 → 113 → 116 the same day, its new §8 importing the default export to drive the real batch
 and analysis handlers; the last full run that day observed 3,584 with 3 failing, all
@@ -778,9 +778,17 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
   `_MIN_TOUCHES` · `_HIGH_MIN_TOUCHES` · `_TURN_ZONE_Z` · `_TURN_LOOKBACK` · `_EARNINGS_VETO_DAYS` ·
   `_BREAK_VOL_MULT` · `_PERIOD` · `_BAND_BARS` · `_RSI_LOW` · `_STOCH_LOW` · `_CCI_ABS` ·
   `_MIN_VOTES` · `_MIN_BARS`; values in `worker.js`.
+- **THE INDICATOR SETTINGS ARE THE CHARTS' (decision 2026-12-18)**: slow stochastic (14-bar
+  %K smoothed over 3, %D a further 3), CCI 14, MACD 9/21/9. ATR, ADX and RSI stay 14, and the
+  RSI cut-offs stay 35/65. Before that they were fast %K(14)/%D 3, CCI 20 and MACD 12/26/9.
+  `_STOCH_MODE` · `_STOCH_SMOOTH` · `_STOCH_D` · `_CCI_PERIOD` · `_MACD_FAST` · `_MACD_SLOW` ·
+  `_MACD_SIGNAL` are the constants; `CHANNEL_PARAMS` (the envelope's `channelParams`) ships
+  them with `rsiPeriod`, so the page can name them. **It was a readability decision, not an
+  edge**: the backtest could not tell the two apart (V1 against V2). The chart settings
+  confirm fewer turns (175 against 262 of 17,956 ticker-days). `_MIN_BARS` stayed 36.
 - **KNOWN WEAKNESS: the turn test is mostly one fact.** A close back inside fires
-  `back-inside` by definition and usually drags %K across %D with it (15 of 21 such bars),
-  so two of three signals is close to one. All 5 of the 21 that passed the gate confirmed.
+  `back-inside` by definition and usually drags %K across %D with it (15 of 21 such bars,
+  measured under the old fast stochastic), so two of three signals is close to one. All 5 of the 21 that passed the gate confirmed.
   The phase 2 backtest will score this rule against stricter variants: requiring both the
   %K cross and the MACD histogram turn, and requiring a close beyond the prior bar's high
   or low.
@@ -793,7 +801,11 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
   fixture changed. It adds three named modes: `stochMode` `fast`|`slow`, `turnRule`
   `two-of-three`|`all-three`|`prior-bar`, and `touchRule` `total`|`each-rail`. An unknown key
   or mode throws, and `regBars` cannot change, because `z` IS `swingZ`. `CHANNEL_PARAMS` on
-  the envelope is a separate object and does not carry the research keys. **Passing params
+  the envelope carries the indicator settings but not the research-only keys (`atrPeriod`,
+  `turnRule`, `touchRule`). **Since the 2026-12-18 settings change, `channel-backtest.mjs`'s
+  `default` set reads the NEW defaults, so a rerun's V0, V1 and V6 are no longer the
+  2026-12-18 tables' and V1 equals V2.** To reproduce those tables, pass the old settings
+  as a param set. **Passing params
   from any production path is a behaviour change**, so it needs its own decision.
 - **`channel-backtest.mjs` is research and SHIPS NOTHING.** It replays saved 2y bars
   through `channelRead` (`--fetch`, `--run`, `--selftest`) with no lookahead, and scores

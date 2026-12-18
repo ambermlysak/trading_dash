@@ -2207,13 +2207,27 @@ const CHANNEL_TURN_LOOKBACK      = 3;     // completed closes BEFORE the latest 
 const CHANNEL_EARNINGS_VETO_DAYS = 14;    // calendar days
 const CHANNEL_BREAK_VOL_MULT     = 1.5;   // × the average volume of the 20 bars BEFORE the break
 const CHANNEL_PERIOD             = 14;    // ADX, ATR, RSI, Stochastic %K
-const CHANNEL_BAND_BARS          = 20;    // Bollinger, CCI, average volume
+const CHANNEL_BAND_BARS          = 20;    // Bollinger, average volume
+/* THE INDICATOR SETTINGS MATCH AMBER'S CHARTS (decision 2026-12-18): a SLOW stochastic
+   (14-bar %K smoothed over 3, %D a further 3), CCI 14, MACD 9/21/9. They were fast
+   %K(14)/%D 3, CCI 20 and MACD 12/26/9. The phase 2A backtest could not tell the two
+   apart (V1 against V2, docs/history.md), so this is a readability decision, not an
+   edge: the page's figures now agree with the charts the reader checks them against. */
+const CHANNEL_STOCH_MODE         = 'slow';
+const CHANNEL_STOCH_SMOOTH       = 3;     // bars the raw %K is smoothed over
+const CHANNEL_STOCH_D            = 3;     // %D: a further mean of the smoothed %K
+const CHANNEL_CCI_PERIOD         = 14;
+const CHANNEL_MACD_FAST          = 9;
+const CHANNEL_MACD_SLOW          = 21;
+const CHANNEL_MACD_SIGNAL        = 9;
 const CHANNEL_RSI_LOW            = 35;    // upper rail mirrors it: 100 − 35
 const CHANNEL_STOCH_LOW          = 20;    // upper rail mirrors it: 100 − 20
 const CHANNEL_CCI_ABS            = 100;
 const CHANNEL_MIN_VOTES          = 2;     // of 3, for both the stretch and the turn
-/* The longest lookback: a MACD(12,26,9) histogram first exists at bar 34, and "moved
-   the same way two bars running" needs three of them. */
+/* Set when the MACD was 12/26/9, whose histogram first exists at bar 34 and needs three
+   values for "moved the same way two bars running". Kept at 36 when the MACD became
+   9/21/9 (2026-12-18), so the settings change moved no row into or out of the null
+   state on bar count alone. */
 const CHANNEL_MIN_BARS           = 36;
 
 const CHANNEL_PARAMS = {
@@ -2224,22 +2238,23 @@ const CHANNEL_PARAMS = {
   breakVolMult: CHANNEL_BREAK_VOL_MULT, period: CHANNEL_PERIOD, bandBars: CHANNEL_BAND_BARS,
   rsiLow: CHANNEL_RSI_LOW, stochLow: CHANNEL_STOCH_LOW, cciAbs: CHANNEL_CCI_ABS,
   minVotes: CHANNEL_MIN_VOTES, minBars: CHANNEL_MIN_BARS,
+  // The indicator settings, so the page can name them (2026-12-18).
+  stochMode: CHANNEL_STOCH_MODE, stochSmooth: CHANNEL_STOCH_SMOOTH, stochD: CHANNEL_STOCH_D,
+  cciPeriod: CHANNEL_CCI_PERIOD, macdFast: CHANNEL_MACD_FAST, macdSlow: CHANNEL_MACD_SLOW,
+  macdSignal: CHANNEL_MACD_SIGNAL, rsiPeriod: CHANNEL_PERIOD,
 };
 
 /* RESEARCH ONLY: the optional 4th argument to `channelRead`. The batch handler passes
-   NONE, so every row reads these defaults, which are the constants above and the
-   periods the helpers had hard-coded: omitted, the output is byte-identical to the
-   detector before the argument existed. `channel-backtest.mjs` is the only caller that
-   passes one. `regBars` is NOT overridable: `z` IS the Swing column's, read from
+   NONE, so every row reads these defaults, which are the constants above. Since
+   2026-12-18 they include the chart indicator settings, which CHANNEL_PARAMS (the
+   envelope object) also carries; the research-only keys below (atrPeriod, turnRule,
+   touchRule) stay off the envelope. `channel-backtest.mjs` is the only caller that
+   passes params. `regBars` is NOT overridable: `z` IS the Swing column's, read from
    `swingChannel`, which fits SWING_REG_BARS. An unknown key throws, so a misspelt
-   variant cannot silently read the defaults. This object is NOT CHANNEL_PARAMS, which
-   rides on the envelope and is unchanged. */
+   variant cannot silently read the defaults. */
 const CHANNEL_PARAM_DEFAULTS = {
-  ...CHANNEL_PARAMS,
-  atrPeriod: CHANNEL_PERIOD, rsiPeriod: CHANNEL_PERIOD, cciPeriod: CHANNEL_BAND_BARS,
-  stochMode: 'fast',        // 'fast': raw %K, %D its stochD mean · 'slow': %K smoothed over stochSmooth, %D a further stochD
-  stochD: 3, stochSmooth: 3,
-  macdFast: 12, macdSlow: 26, macdSignal: 9,
+  ...CHANNEL_PARAMS,        // stochMode 'fast': raw %K, %D its stochD mean · 'slow': %K smoothed over stochSmooth, %D a further stochD
+  atrPeriod: CHANNEL_PERIOD,
   turnRule: 'two-of-three', // · 'all-three': back-inside AND stoch-cross AND macd-hist · 'prior-bar': two-of-three AND the latest close beyond the prior bar's high (BUY) / low (SELL)
   touchRule: 'total',       // · 'each-rail': at least one touch on each rail
 };
@@ -2291,10 +2306,11 @@ function channelAdx(bars, p = CHANNEL_PERIOD) {
   return adx;
 }
 
-/** Stochastic %K(14) with %D its 3-bar mean: the last three values of each,
- *  oldest first, or null when a 14-bar range is zero. `mode` 'slow' (research
- *  only) first smooths the raw %K over `smooth` bars, and %D is `d` bars of that. */
-function channelStoch(bars, p = CHANNEL_PERIOD, d = 3, mode = 'fast', smooth = 3) {
+/** Stochastic over `p` bars: the last three values of %K and %D, oldest first, or
+ *  null when a `p`-bar range is zero. `mode` 'slow' (the default since 2026-12-18)
+ *  smooths the raw %K over `smooth` bars and %D is `d` bars of that; 'fast' takes the
+ *  raw %K, with %D its `d`-bar mean. */
+function channelStoch(bars, p = CHANNEL_PERIOD, d = CHANNEL_STOCH_D, mode = CHANNEL_STOCH_MODE, smooth = CHANNEL_STOCH_SMOOTH) {
   const extra = mode === 'slow' ? smooth - 1 : 0;
   const k = [];
   for (let i = bars.length - (d + 2) - extra; i < bars.length; i++) {
@@ -2309,8 +2325,8 @@ function channelStoch(bars, p = CHANNEL_PERIOD, d = 3, mode = 'fast', smooth = 3
   return { k: K.slice(-3), d: D.slice(-3) };
 }
 
-/** CCI(20) on the last bar; null when the mean deviation is zero. */
-function channelCci(bars, p = CHANNEL_BAND_BARS) {
+/** CCI(p) on the last bar (14 by default); null when the mean deviation is zero. */
+function channelCci(bars, p = CHANNEL_CCI_PERIOD) {
   if (bars.length < p) return null;
   const tp = bars.slice(-p).map(b => (b.high + b.low + b.close) / 3);
   const m = tp.reduce((a, b) => a + b, 0) / p;
@@ -2318,8 +2334,8 @@ function channelCci(bars, p = CHANNEL_BAND_BARS) {
   return dev > 0 ? (tp[p - 1] - m) / (0.015 * dev) : null;
 }
 
-/** The last three MACD(12,26,9) histogram values, oldest first. */
-function channelMacdHist(closes, f = 12, s = 26, g = 9) {
+/** The last three MACD histogram values, oldest first (9/21/9 by default). */
+function channelMacdHist(closes, f = CHANNEL_MACD_FAST, s = CHANNEL_MACD_SLOW, g = CHANNEL_MACD_SIGNAL) {
   const fast = emaSeries(closes, f), slow = emaSeries(closes, s);
   if (!fast || !slow) return null;
   const macd = slow.flatMap((s, i) => s == null ? [] : [fast[i] - s]);

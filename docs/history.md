@@ -26,7 +26,8 @@ Where to look for the other halves of the record:
 
 ## Contents
 
-- [The channel detector backtest, phase 2A — 2026-12-18](#the-channel-detector-backtest-phase-2a-2026-12-18) *(newest, placed first)*
+- [The channel detector's indicator settings match the charts — 2026-12-18](#the-channel-detectors-indicator-settings-match-the-charts-2026-12-18) *(newest, placed first)*
+- [The channel detector backtest, phase 2A — 2026-12-18](#the-channel-detector-backtest-phase-2a-2026-12-18)
 - [The no-close blackout — the channel detector, 2026-12-17](#the-no-close-blackout-the-channel-detector-2026-12-17)
 - [The NVDA stop that moved down — the plan engine, 2026-12-15](#the-nvda-stop-that-moved-down-the-plan-engine-2026-12-15)
 - [The first live post-open read — five defects, 2026-11-16](#the-first-live-post-open-read-five-defects-2026-11-16)
@@ -61,6 +62,65 @@ Where to look for the other halves of the record:
 - [Appendix — the pre-compaction wording of the rules that stayed](#appendix-the-pre-compaction-wording-of-the-rules-that-stayed)
 
 ---
+
+## The channel detector's indicator settings match the charts — 2026-12-18
+
+**Decision by Amber, 2026-12-18.** `CHANNEL_PARAM_DEFAULTS`, and so every
+`/api/watchlist/batch` row, now reads:
+- a slow stochastic: 14-bar %K smoothed over 3, %D a further 3;
+- CCI 14;
+- MACD 9/21/9.
+
+They were a fast %K(14)/%D 3, CCI 20 and MACD 12/26/9. ATR, ADX and RSI stay 14, the RSI
+cut-offs stay 35/65, and `CHANNEL_MIN_BARS` stays 36. The envelope's `channelParams` now
+ships `stochMode`, `stochSmooth`, `stochD`, `cciPeriod`, `macdFast`, `macdSlow`,
+`macdSignal` and `rsiPeriod`. Swing fields are untouched (`swing.check` 102 against a
+floor of 87, live).
+
+**Why, and what it is not.** The page's figures should agree with the charts the reader
+checks them against. The phase 2A backtest below could not tell the two settings apart:
+- V1 (old settings) against V2 (chart settings) on the 64-bar input, SNDK excluded: 51.2%
+  (n 213) against 54.9% (n 142), a difference of 3.8 pts against 2 SE of 10.8;
+- full history: 2.2 against 10.7;
+- mean return per trade: −0.88% against 0.00%, each inside 2 SE of its base rate.
+
+**So this is not an edge.** The chart settings confirm about a third fewer turns: 175
+against 262 of 17,956 ticker-days (1.0% against 1.5%, 64-bar input, state counts).
+
+**What moved in `channel.check`** (274 → **307**, the new floor). Every changed expectation
+is now taken from the check's second implementation, rewritten for the new settings:
+nested means for the slow stochastic, a CCI and an MACD histogram with their periods as
+arguments, and a new `signals2`.
+- **§1:** each seed tests the new defaults and the old settings (explicit arguments),
+  adding 30 comparisons. The old settings stay reachable as research params.
+- **`F.turn`:** signals `macd-hist,back-inside` → `stoch-cross,macd-hist,back-inside`.
+  The slow %K now crosses. Still `turn_confirmed`, grade unchanged.
+- **`F.backIn`:** `stoch-cross,back-inside` → `back-inside`. The slow %K has not crossed
+  yet, so this fixture no longer shows the %K cross (`F.turn` does now). It is asserted
+  `at_rail`.
+- **The rising-tilt pair:** `lean(F.turn, 0.5)` no longer confirms, because its rail bar
+  is stretched on 1 of 3. It is replaced by `lean(mk(tail(50, 4, 3, 0.8, 86)), 0.7)`
+  (drift 0.56), found with the second implementation. Both rails still grade `high` with
+  the tilt.
+- **`G.twoAgo` / `G.shallow`:** the middle close 93.5 → 94. At 93.5 only `back-inside`
+  fired, so the after-close turn no longer confirmed. At 94 it confirms with the same
+  `stoch-cross,back-inside`.
+- **`G.threeAgo`:** was one signal and `mid`. The slow %K crosses, so it is now
+  `turn_confirmed`. The 3-bar lookback boundary is still asserted (side set,
+  `back-inside` fires).
+- **AMD 2026-11-13 (real bars):** was a confirmed SELL (`stoch-cross,back-inside`). Now
+  only `back-inside` fires, so it reads `mid` on the upper side at 1.23σ.
+
+**On the saved data** (`node channel.check.mjs <dir> --old-vs-new`, 40 names: each one's
+latest completed day, 2026-12-17, read after the close on its last 64 sessions):
+- **No name changed state.** Both settings give turn_confirmed 1 (AAPL), at_rail 7,
+  mid 12, breaking 1, not_channel 18 and null 1 (ANT, 20 bars).
+- **One signal list changed:** AVGO `[]` → `[stoch-cross]`, still `at_rail`.
+
+**A consequence for the research script.** Its `default` set is `null`, so a rerun now
+reads the new defaults: V0, V1 and V6 are no longer the tables below, and V1 equals V2.
+The script was not changed: it was not in this task's write list. Its selftest still
+passes 32/32.
 
 ## The channel detector backtest, phase 2A — 2026-12-18
 

@@ -1,11 +1,14 @@
 /* The channel detector — `channel` on every /api/watchlist/batch row.
  *
  *   node channel.check.mjs              offline, deterministic
+ *   node channel.check.mjs <dir> --old-vs-new  prints each saved name's state on its
+ *                                       latest completed day, old settings beside new
  *   node channel.check.mjs <directory>  also prints the full block for every saved
  *                                       Yahoo v8 chart response (*.json) in it
  *
  * WHAT THIS CHECKS:
- *   1. Every indicator against a SECOND implementation written here, unrounded.
+ *   1. Every indicator against a SECOND implementation written here, unrounded, at the
+ *      chart settings (the defaults since 2026-12-18) and at the old ones.
  *   2. The states: synthetic series with known answers, each rail and its mirror.
  *   3. `channel.z === swingZ` on every fixture.
  *   4. The plan levels and reward:risk, recomputed from a second regression.
@@ -106,10 +109,14 @@ const k2 = (bars, end) => {
   const hs = w.map(b => b.high).sort((a, b) => b - a), ls = w.map(b => b.low).sort((a, b) => a - b);
   return (bars[end].close - ls[0]) / (hs[0] - ls[0]) * 100;
 };
-const d2 = (bars, end) => (k2(bars, end) + k2(bars, end - 1) + k2(bars, end - 2)) / 3;
-function cci2(bars) {
-  const tp = bars.slice(-20).map(typical), m = mean(tp);
-  return (tp[19] - m) / mean(tp.map(v => Math.abs(v - m))) / 0.015;
+const d2 = (bars, end) => (k2(bars, end) + k2(bars, end - 1) + k2(bars, end - 2)) / 3;   // FAST %D (pre-2026-12-18)
+/* SLOW, the default since 2026-12-18: %K is the 3-bar mean of the raw %K, %D the
+   3-bar mean of that. Written as nested means, where the Worker smooths a series. */
+const sk2 = (bars, end) => d2(bars, end);
+const sd2 = (bars, end) => (sk2(bars, end) + sk2(bars, end - 1) + sk2(bars, end - 2)) / 3;
+function cci2(bars, p = 14) {
+  const tp = bars.slice(-p).map(typical), m = mean(tp);
+  return (tp[p - 1] - m) / mean(tp.map(v => Math.abs(v - m))) / 0.015;
 }
 /* EMA as an explicit weighted sum of the whole history, not a recursion. */
 const ema2 = (v, p, end) => {
@@ -118,10 +125,10 @@ const ema2 = (v, p, end) => {
   for (let i = p; i <= end; i++) s += (1 - q) * v[i] * q ** (end - i);
   return s;
 };
-function hist2(closes) {
+function hist2(closes, f = 9, s = 21, g = 9) {
   const macd = [];
-  for (let i = 25; i < closes.length; i++) macd.push(ema2(closes, 12, i) - ema2(closes, 26, i));
-  return [3, 2, 1].map(b => macd[macd.length - b] - ema2(macd, 9, macd.length - b));
+  for (let i = s - 1; i < closes.length; i++) macd.push(ema2(closes, f, i) - ema2(closes, s, i));
+  return [3, 2, 1].map(b => macd[macd.length - b] - ema2(macd, g, macd.length - b));
 }
 function pctB2(closes) {
   const w = closes.slice(-20), m = mean(w), sd = Math.sqrt(mean(w.map(v => v * v)) - m * m);
@@ -131,6 +138,19 @@ function rsi2(closes) {
   const d = closes.slice(1).map((c, i) => c - closes[i]);
   const g = wilder(d.map(v => Math.max(v, 0)), 14).at(-1), l = wilder(d.map(v => Math.max(-v, 0)), 14).at(-1);
   return 100 * g / (g + l);
+}
+/* The turn signals from the second implementation, on completed bars `b`, toward
+   `dir` (1 = lower rail): the expected list for every fixture whose signals depend on
+   the indicator settings. The rail bar is found from the second regression. */
+function signals2(b, dir) {
+  const f = fit(b), zs = b.slice(-30).map((x, i) => r2((x.close - f.c - f.m * i) / f.s));
+  const ago = [0, 1, 2, 3].find(i => zs[29 - i] * dir <= -1.5), e = b.length - 1, out = [];
+  const gap = [2, 1, 0].map(i => (sk2(b, e - i) - sd2(b, e - i)) * dir);
+  if ((gap[0] <= 0 && gap[1] > 0) || (gap[1] <= 0 && gap[2] > 0)) out.push('stoch-cross');
+  const h = hist2(b.map(x => x.close)).map(v => v * dir);
+  if (h[1] > h[0] && h[2] > h[1]) out.push('macd-hist');
+  if (ago >= 1) out.push('back-inside');
+  return out.join();
 }
 function walk(seed, n = 64) {
   let s = seed, p = 100;
@@ -147,13 +167,20 @@ for (const seed of [7, 99, 2026]) {
   console.log(`  seeded walk ${seed}, ${b.length} bars`);
   row('ADX(14)', W.channelAdx(b), adx2(b), 1e-9);
   row('ATR(14)', W.planAtr(b.map(x => ({ d: x.iso, h: x.high, l: x.low, c: x.close })), 14).atr, atr2(b), 1e-9);
+  /* The defaults (the chart settings since 2026-12-18), then the old settings by
+     explicit argument: the research path still reads them. */
   const st = W.channelStoch(b), h = W.channelMacdHist(c), h2 = hist2(c);
+  const fs_ = W.channelStoch(b, 14, 3, 'fast', 3), ho = W.channelMacdHist(c, 12, 26, 9), ho2 = hist2(c, 12, 26, 9);
   for (let i = 0; i < 3; i++) {
-    row(`Stochastic %K, ${2 - i} bars back`, st.k[i], k2(b, n - 2 + i), 1e-9);
-    row(`Stochastic %D, ${2 - i} bars back`, st.d[i], d2(b, n - 2 + i), 1e-9);
-    row(`MACD histogram, ${2 - i} bars back`, h[i], h2[i], 1e-9);
+    row(`slow Stochastic %K (14,3), ${2 - i} bars back`, st.k[i], sk2(b, n - 2 + i), 1e-9);
+    row(`slow Stochastic %D (3), ${2 - i} bars back`, st.d[i], sd2(b, n - 2 + i), 1e-9);
+    row(`MACD(9,21,9) histogram, ${2 - i} bars back`, h[i], h2[i], 1e-9);
+    row(`  old: fast %K(14), ${2 - i} bars back`, fs_.k[i], k2(b, n - 2 + i), 1e-9);
+    row(`  old: fast %D(3), ${2 - i} bars back`, fs_.d[i], d2(b, n - 2 + i), 1e-9);
+    row(`  old: MACD(12,26,9) histogram, ${2 - i} bars back`, ho[i], ho2[i], 1e-9);
   }
-  row('CCI(20)', W.channelCci(b), cci2(b), 1e-9);
+  row('CCI(14), the default', W.channelCci(b), cci2(b), 1e-9);
+  row('  old: CCI(20)', W.channelCci(b, 20), cci2(b, 20), 1e-9);
   row('Bollinger %B', W.channelPctB(c), pctB2(c), 1e-9);
   const ch = read(b).channel;
   row('shipped RSI(14), 1dp', W.channelStretch(b, 1).rsi,Math.round(rsi2(c) * 10) / 10);
@@ -185,10 +212,16 @@ const show = (name, r) => { const c = r.channel;
 
   c = show('lower rail, turned', read(F.turn, -1.7));
   row('reversal: turn_confirmed', c.state, 'turn_confirmed'); row('  call', c.call, 'BUY');
-  row('  signals', c.turn.signals.join(), 'macd-hist,back-inside');
+  /* Since the chart settings (2026-12-18) all three signals fire here; under the old
+     fast stochastic the %K cross did not. */
+  row('  signals, against the second implementation', c.turn.signals.join(), signals2(F.turn, 1));
+  row('  all three kinds fire', c.turn.signals.join(), 'stoch-cross,macd-hist,back-inside');
 
   c = show('lower rail, one close back inside', read(F.backIn, -1.7));
-  row('the third kind of signal fires',c.turn.signals.join(), 'stoch-cross,back-inside');
+  /* Under the old fast stochastic this fixture's %K crossed its %D; the slow one has not
+     crossed yet, so only back-inside fires; the price is at -1.7σ, so the state is at_rail. */
+  row('signals, against the second implementation', c.turn.signals.join(), signals2(F.backIn, 1));
+  row('  one signal, price at the rail: at_rail', `${c.state}/${c.side}`, 'at_rail/lower');
 
   const low = read(F.turn, -1.7).channel, up = mirror(F.turn);
   c = show('upper rail, turned (mirror)', read(up, 1.7));
@@ -275,7 +308,10 @@ console.log('\n§5  GRADES');
       `trade is against the channel's tilt (${tilt}); the midline target moves ${slope} per bar`);
     return c;
   };
-  const falling = lean(F.turn, -0.2), rising = lean(F.turn, 0.5);
+  /* `rising` was lean(F.turn, 0.5) until the chart settings (2026-12-18): under the
+     slow %K and CCI 14 that rail bar is no longer stretched (1 of 3), so a deeper,
+     longer drop under a steeper lean stands in. Found with the second implementation. */
+  const falling = lean(F.turn, -0.2), rising = lean(mk(tail(50, 4, 3, 0.8, 86)), 0.7);
   tilted('lower rail, falling channel', falling, -1.7, 'BUY', 'turn_confirmed/falling/true/moderate/[tilt]', 'falling');
   const up = tilted('lower rail, rising channel', rising, -1.7, 'BUY', 'turn_confirmed/rising/false/high/[]');
   row('  targetMidDriftPerBar is the slope', `${up.plan.targetMidDriftPerBar}/${up.slopePerBar}`, `${Math.round(fit(rising).m * 1e4) / 1e4}/${up.slopePerBar}`);
@@ -409,18 +445,20 @@ console.log('\n§7  THE RAIL-CLOSE BAR');
   const settled = (b, ctx = {}) => W.channelRead(b, b[b.length - 1].close,
     { today: b[b.length - 1].iso, etHour: 17, daysToEarnings: 60, rating: 'BUY', ...ctx }).channel;
   const drop = bottom => tail(53, 4, 0, 0, bottom);
-  const G = { twoAgo: closeAt([...drop(92), 93.5], -1.2), shallow: closeAt([...drop(92), 93.5], -0.8),
+  /* The middle close was 93.5 until the chart settings (2026-12-18): there the slow %K
+     has not crossed by the last bar, so only back-inside fired. At 94 it has. */
+  const G = { twoAgo: closeAt([...drop(92), 94], -1.2), shallow: closeAt([...drop(92), 94], -0.8),
     threeAgo: closeAt([...drop(91), 94, 94], -1.2), fourAgo: closeAt([...drop(91), 94, 94, 94], -1.2) };
   const say = (name, b) => { const c = settled(b);
     console.log(`  ${name}: last closes at z ${residuals(b).slice(-5).join(', ')} · ${c.state} · ${c.side} · stretch ${c.stretch.count} read on ${c.stretch.asOf} (${c.stretch.barsAgo} ago) · signals [${c.turn.signals}]`); return c; };
 
   let c = say('rail close 2 bars ago, price at -1.2σ', G.twoAgo);
   row('confirmed after the close', `${c.state}/${c.side}/${c.z}/${c.call}/${c.confidence}`, 'turn_confirmed/lower/-1.2/BUY/high');
-  row('  signals', c.turn.signals.join(), 'stoch-cross,back-inside');
+  row('  signals, against the second implementation', c.turn.signals.join(), signals2(G.twoAgo, 1));
   const railBar = G.twoAgo.slice(0, -2), rc = railBar.map(x => x.close), e = railBar.length - 1;
   row('  stretch is read 2 bars back, and dated', `${c.stretch.barsAgo}/${c.stretch.asOf}`, `2/${railBar[e].iso}`);
   row('  its values are that bar\'s', `${c.stretch.rsi}/${c.stretch.stochK}/${c.stretch.stochD}/${c.stretch.cci}`,
-    `${Math.round(rsi2(rc) * 10) / 10}/${r2(k2(railBar, e))}/${r2(d2(railBar, e))}/${r2(cci2(railBar))}`);
+    `${Math.round(rsi2(rc) * 10) / 10}/${r2(sk2(railBar, e))}/${r2(sd2(railBar, e))}/${r2(cci2(railBar))}`);
   const px = G.twoAgo.at(-1).close, rail = r2(at(G.twoAgo, -1.5, 29));
   row('  extended past the entry zone, as a % of price', `${c.plan.extended}/${c.plan.extendedPct}`, `true/${r2((px - rail) / px * 100)}`);
   const ar = read(F.atRail, -1.7).channel.plan;
@@ -434,7 +472,11 @@ console.log('\n§7  THE RAIL-CLOSE BAR');
   row('upper mirror, too far back inside: mid', `${c.state}/${c.side}/${c.z}/${c.call}`, 'mid/mid/0.8/null');
   c = say('rail close exactly 3 bars ago', G.threeAgo);
   row('3 bars: side set and back-inside fires', `${c.side}/${c.stretch.barsAgo}/${c.turn.signals.includes('back-inside')}`, 'lower/3/true');
-  row('  one signal only, so the state is mid', `${c.turn.signals.length}/${c.state}`, '1/mid');
+  /* Was one signal and mid under the fast stochastic. The slow %K crosses here, so two
+     signals confirm it: the 3-bar boundary is asserted by the row above, not by the state. */
+  const s3 = signals2(G.threeAgo, 1);
+  row('  signals, against the second implementation', c.turn.signals.join(), s3);
+  row('  two signals with a stretch of 2: confirmed', `${c.turn.signals.length}/${c.state}`, `${s3.split(',').length}/turn_confirmed`);
   c = say('rail close exactly 4 bars ago', G.fourAgo);
   row('4 bars: neither', `${c.side}/${c.stretch.barsAgo}/${c.turn.signals.includes('back-inside')}`, 'mid/null/false');
   c = read(F.range, -1.7).channel;
@@ -443,11 +485,14 @@ console.log('\n§7  THE RAIL-CLOSE BAR');
   c = say('AMD on 2026-11-13', AMD);
   console.log(`     stretch on the rail bar: RSI ${c.stretch.rsi} · %K ${c.stretch.stochK} · %D ${c.stretch.stochD} · CCI ${c.stretch.cci}`);
   const prev = AMD.slice(0, -1);
-  row('AMD: confirmed at the upper rail', `${c.state}/${c.side}/${c.z}/${c.call}`, 'turn_confirmed/upper/1.23/SELL');
+  /* Under the old fast stochastic AMD confirmed a SELL here (stoch-cross + back-inside).
+     The slow %K has not crossed, so one signal: the side stays upper inside the turn
+     zone, and at 1.23σ, short of the rail, the state is mid. */
+  row('AMD: no longer confirmed, mid on the upper side', `${c.state}/${c.side}/${c.z}/${c.call}`, 'mid/upper/1.23/null');
   row('AMD: stretch read on 12 Nov', `${c.stretch.count}/${c.stretch.barsAgo}/${c.stretch.asOf}`, '2/1/2026-11-12');
   row('AMD: its values', `${c.stretch.rsi}/${c.stretch.stochK}/${c.stretch.cci}`,
-    `${Math.round(rsi2(prev.map(x => x.close)) * 10) / 10}/${r2(k2(prev, prev.length - 1))}/${r2(cci2(prev))}`);
-  row('AMD: signals', c.turn.signals.join(), 'stoch-cross,back-inside');
+    `${Math.round(rsi2(prev.map(x => x.close)) * 10) / 10}/${r2(sk2(prev, prev.length - 1))}/${r2(cci2(prev))}`);
+  row('AMD: signals, against the second implementation', c.turn.signals.join(), signals2(AMD, -1));
 
   console.log('  side · bar · back-inside · date, against a second derivation:');
   const agree = (name, b) => {
@@ -510,7 +555,8 @@ console.log('\n§8  THE REAL BATCH HANDLER, stubbed I/O');
   row('TURN: the six swing fields match swingChannel called directly', JSON.stringify(Object.keys(sw).map(k => S.TURN[k])), JSON.stringify(Object.values(sw)));
   const P = { regBars: 30, railZ: 1.5, bandZ: 2, voidZ: 2.5, adxMax: 25, minWidthAtr: 3, trendDrift: 1.5, flatDrift: 0.5,
     minTouches: 2, highMinTouches: 3, turnZoneZ: 1, turnLookback: 3, earningsVetoDays: 14, breakVolMult: 1.5, period: 14, bandBars: 20,
-    rsiLow: 35, stochLow: 20, cciAbs: 100, minVotes: 2, minBars: 36 };
+    rsiLow: 35, stochLow: 20, cciAbs: 100, minVotes: 2, minBars: 36,
+    stochMode: 'slow', stochSmooth: 3, stochD: 3, cciPeriod: 14, macdFast: 9, macdSlow: 21, macdSignal: 9, rsiPeriod: 14 };
   row('envelope channelParams', JSON.stringify(body.channelParams), JSON.stringify(P));
   row('envelope swing fields unchanged', `${body.swingThreshold}/${body.swingBars}`, '1.5/30');
   const pair = (await batch('FUND,STOCK')).stocks;
@@ -531,7 +577,35 @@ console.log('\n§8  THE REAL BATCH HANDLER, stubbed I/O');
 }
 globalThis.fetch = realFetch;
 
-if (process.argv[2]) {
+if (process.argv[2] && process.argv[3] === '--old-vs-new') {
+  /* The 2026-12-18 settings change on saved responses: each name's state on its LATEST
+     COMPLETED day, read after that day's close on its last 64 sessions (the live 3mo
+     chart's length), under the old settings (by research param) and the new defaults.
+     A response fetched before 21:00 UTC carries a forming bar for its fetch date; that
+     entry and any later are dropped. Prints only; adds no comparisons. */
+  const dir = process.argv[2], OLD = { stochMode: 'fast', cciPeriod: 20, macdFast: 12, macdSlow: 26, macdSignal: 9 };
+  let manifest = {}; try { manifest = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')).symbols || {}; } catch (_) {}
+  console.log(`\n§10 OLD SETTINGS AGAINST NEW, latest completed day, ${dir}`);
+  const tally2 = { old: {}, new: {} }, changed = [];
+  for (const f of fs.readdirSync(dir).filter(x => x.endsWith('.json')).sort()) {
+    let res; try { res = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')).chart?.result?.[0]; } catch (_) { continue; }
+    const sym = f.slice(0, -5);
+    if (!res || sym === 'SPY') continue;
+    const at_ = manifest[sym]?.fetchedAt, fd = at_?.slice(0, 10), early = at_ && new Date(at_).getUTCHours() < 21;
+    const bars = W.channelBarsFromChart(res).filter(b => Number.isFinite(b.close) && !(early && b.iso >= fd)).slice(-64);
+    const last = bars.at(-1), ctx = { today: last?.iso, etHour: 17 };
+    const o = last ? W.channelRead(bars, last.close, ctx, OLD) : { channel: null, channelReason: 'no bars' };
+    const n = last ? W.channelRead(bars, last.close, ctx) : o;
+    const so = o.channel?.state ?? 'null', sn = n.channel?.state ?? 'null';
+    tally2.old[so] = (tally2.old[so] || 0) + 1; tally2.new[sn] = (tally2.new[sn] || 0) + 1;
+    const sig = r => r.channel ? `[${r.channel.turn.signals}]` : `(${r.channelReason})`;
+    console.log(`  ${sym.padEnd(6)} ${String(last?.iso).padEnd(10)} old ${so.padEnd(14)} ${sig(o).padEnd(36)} new ${sn.padEnd(14)} ${sig(n)}${so !== sn ? '   ← CHANGED' : ''}`);
+    if (so !== sn) changed.push(`${sym} ${so} → ${sn}`);
+  }
+  const states = [...new Set([...Object.keys(tally2.old), ...Object.keys(tally2.new)])];
+  console.log(`  state counts (old · new): ${states.map(s => `${s} ${tally2.old[s] || 0} · ${tally2.new[s] || 0}`).join('  |  ')}`);
+  console.log(`  names whose state changed: ${changed.length ? changed.join(', ') : 'none'}`);
+} else if (process.argv[2]) {
   console.log(`\n§9  SAVED YAHOO RESPONSES in ${process.argv[2]} (no earnings date or rating supplied)`);
   const now = new Date(), et = o => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', ...o }).format(now);
   const clock = { today: et({}), etHour: Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', hourCycle: 'h23' }).format(now)) };
@@ -543,4 +617,4 @@ if (process.argv[2]) {
 }
 
 /* Offline on fixed inputs, so the floor IS the fixed count. §9 prints and adds none. */
-process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 274 }));
+process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 307 }));
