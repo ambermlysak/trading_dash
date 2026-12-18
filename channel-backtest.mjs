@@ -128,7 +128,7 @@ function compact(r) {
   if (!c) return { state: null, reason: r.channelReason };
   return { state: c.state, side: c.side, call: c.call, z: c.z, mid: c.mid, sigma: c.sigma, tilt: c.tilt,
     tl: c.touches.lower, tu: c.touches.upper,
-    plan: c.plan && { targetMid: c.plan.targetMid, targetFar: c.plan.targetFar, voidClose: c.plan.voidClose, againstTilt: c.plan.againstTilt } };
+    plan: c.plan && { targetMid: c.plan.targetMid, targetFar: c.plan.targetFar, voidClose: c.plan.voidClose, againstTilt: c.plan.againstTilt, rrMid: c.plan.rrMid } };
 }
 
 /** NO LOOKAHEAD. Every param set read on bars[0..t] (or its last `window`), clock set so
@@ -181,7 +181,12 @@ function resolve(bars, t, dir, lv, H = HORIZON) {
   const ret = entry != null && exit != null && outcome !== 'truncated' ? dir * (exit - entry) / entry * 100 : null;
   const gapTarget = entry != null && dir * (entry - lv.targetMid) >= 0;
   const gapVoid = entry != null && dir * (entry - lv.voidClose) < 0;
-  return { outcome, j0, sessions: j0 - t, sameBar, farBeforeVoid, entry, exit, ret, gapTarget, gapVoid,
+  /* On a void: how far the exit close landed BEYOND the void level, as a % of the entry
+     price (positive = past it), and whether the voiding bar OPENED beyond the level (a
+     gap through it) rather than crossing it during a normal session. */
+  const voidPast = outcome === 'hitVoid' && entry != null ? dir * (lv.voidClose - exit) / entry * 100 : null;
+  const voidBarGap = outcome === 'hitVoid' ? bars[j0].open != null && dir * (bars[j0].open - lv.voidClose) < 0 : null;
+  return { outcome, j0, sessions: j0 - t, sameBar, farBeforeVoid, entry, exit, ret, gapTarget, gapVoid, voidPast, voidBarGap,
     endT: outcome === 'timeout' ? t + H : j0 };
 }
 
@@ -214,17 +219,47 @@ function entryOf(v, d, close) {
 }
 
 /** Base rate: the variant's median target and void distances for this ticker and side,
- *  applied from EVERY day's close in the same direction. */
+ *  applied from EVERY day's close in the same direction. Each entry's return is taken by
+ *  `resolve`, exactly as an event's is (next open in; target / voiding close / 20th close
+ *  out, the same gap handling). */
 function baseRate(bars, start, dir, dT, dV) {
   let hit = 0, n = 0;
+  const rets = [];
   for (let k = start; k < bars.length; k++) {
     const c = bars[k].close;
     const r = resolve(bars, k, dir, { targetMid: c * (1 + dir * dT), targetFar: null, voidClose: c * (1 - dir * dV) });
     if (r.outcome === 'truncated') continue;
     n++; if (r.outcome === 'hitMid') hit++;
+    if (r.ret != null) rets.push(r.ret);
   }
-  return n ? { rate: hit / n, n } : null;
+  return n ? { rate: hit / n, n, rets } : null;
 }
+
+/** Event-weighted pool of base-rate entries: each (ticker, side) group counts as many
+ *  times as the variant has events in it, matching how the base RATE is weighted. Mean is
+ *  Σ k·μ / Σ k; its SE treats the entries in a group as independent, which overlapping
+ *  20-session windows are not. Median is the weighted median (weight k / n per entry). */
+function pooledBase(groups) {
+  const gs = groups.filter(g => g.rets.length);
+  const K = gs.reduce((a, g) => a + g.k, 0);
+  if (!K) return { n: 0, mean: null, median: null, se: null };
+  let m = 0, v = 0;
+  for (const g of gs) {
+    const mu = mean(g.rets), sd2 = g.rets.length > 1 ? g.rets.reduce((a, x) => a + (x - mu) ** 2, 0) / (g.rets.length - 1) : 0;
+    m += g.k * mu; v += g.k ** 2 * sd2 / g.rets.length;
+  }
+  const w = gs.flatMap(g => g.rets.map(x => [x, g.k / g.rets.length])).sort((a, b) => a[0] - b[0]);
+  const half = w.reduce((a, x) => a + x[1], 0) / 2;
+  let acc = 0, med = null;
+  for (const [x, wt] of w) { acc += wt; if (acc >= half) { med = x; break; } }
+  return { n: w.length, mean: m / K, median: med, se: Math.sqrt(v) / K };
+}
+const sdOf = a => { if (a.length < 2) return null; const m = mean(a); return Math.sqrt(a.reduce((s, x) => s + (x - m) ** 2, 0) / (a.length - 1)); };
+const quantile = (a, q) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.ceil(q * s.length) - 1)]; };   // nearest rank
+
+/* Tickers left out of every pooled figure, each with its reason. Still replayed, so the
+   sensitivity section can show what including it would change. */
+const EXCLUDE = { SNDK: 'price history unexplained: 6.38 on 2025-09-02 against 88.03 at the end, and the response carries no split events' };
 
 /* ── selftest ─────────────────────────────────────────────────────────────── */
 if (flag('--selftest')) {
@@ -348,6 +383,33 @@ if (flag('--selftest')) {
   r = resolve(gap, 0, 1, { targetMid: 110, targetFar: null, voidClose: 90 });
   row('next open gapped past the target: flagged, exit at that open, return 0', `${r.gapTarget}/${r.exit}/${r.ret}`, 'true/112/0');
 
+  console.log('\n§6  BASE-RATE RETURNS AND EXIT DISTANCE, worked by hand');
+  /* BUY, target +10%, void −10%, from every close.
+       k0 close 100: target 110, void 90. Bar 1 high 112 ≥ 110, close 105 not < 90 → hitMid.
+          In at bar 1's open 101; bar 1 opened under 110, so out at 110: +9/101 = +8.9109%.
+       k1 close 105: target 115.5, void 94.5. Bar 2 close 85 < 94.5 → hitVoid.
+          In at bar 2's open 104, out at the voiding close 85: −19/104 = −18.2692%.
+          Past the void: (94.5 − 85) / 104 = 9.1346% of entry; bar 2 opened at 104, above
+          the void, so it crossed in session: no gap.
+       k2 close 85: target 93.5, void 76.5. Bar 3 neither, data ends → truncated, excluded.
+       k3: no later bar → truncated.  n 2 · rate 1/2 · returns +8.9109, −18.2692. */
+  const hb = [{ iso: isoOf(0), open: 100, high: 100, low: 100, close: 100 }, { iso: isoOf(1), open: 101, high: 112, low: 100, close: 105 },
+    { iso: isoOf(2), open: 104, high: 104, low: 80, close: 85 }, { iso: isoOf(3), open: 86, high: 87, low: 85, close: 86 }];
+  const br = baseRate(hb, 0, 1, 0.1, 0.1), f4 = x => Math.round(x * 1e4) / 1e4;
+  row('base entries scored / hit rate', `${br.n}/${br.rate}`, '2/0.5');
+  row('base returns, %', br.rets.map(f4), [8.9109, -18.2692]);
+  row('base mean and median return, %', [f4(mean(br.rets)), f4(median(br.rets))], [-4.6792, -4.6792]);
+  r = resolve(hb, 1, 1, { targetMid: 115.5, targetFar: null, voidClose: 94.5 });
+  row('k1: void exit distance past the level, % of entry / bar opened beyond it', [f4(r.voidPast), r.voidBarGap], [9.1346, false]);
+  const gapThrough = [...hb.slice(0, 2), { iso: isoOf(2), open: 90, high: 91, low: 84, close: 85 }];
+  r = resolve(gapThrough, 1, 1, { targetMid: 115.5, targetFar: null, voidClose: 94.5 });
+  row('same void, bar opened at 90 (below 94.5): a gap through it', r.voidBarGap, true);
+  /* Two groups: A has 1 event, returns [1, 3] (mean 2, var 2); B has 3 events, returns
+     [10] (mean 10, var 0). Event-weighted mean (1·2 + 3·10) / 4 = 8. SE = √(1²·2/2) / 4
+     = 0.25. Weighted median: weights 0.5, 0.5, 3 → the 50% point falls on 10. */
+  const pb = pooledBase([{ k: 1, rets: [1, 3] }, { k: 3, rets: [10] }]);
+  row('pooled base: entries / weighted mean / SE / weighted median', [pb.n, pb.mean, pb.se, pb.median], [3, 8, 0.25, 10]);
+
   console.log(`\nSELFTEST: ${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 }
@@ -414,7 +476,8 @@ for (const f of files.filter(f => f !== 'SPY.json').sort()) {
   tickers.push(sym);
   const { days, start } = replay(bars, PARAM_SETS, { window, guard });
   totalDays += bars.length - start;
-  for (const d of days) if (d) for (const k of Object.keys(PARAM_SETS)) { const st = d[k].state ?? 'null'; stateCounts[k][st] = (stateCounts[k][st] || 0) + 1; }
+  const excluded = sym in EXCLUDE;
+  if (!excluded) for (const d of days) if (d) for (const k of Object.keys(PARAM_SETS)) { const st = d[k].state ?? 'null'; stateCounts[k][st] = (stateCounts[k][st] || 0) + 1; }
   const atr = t => W.planAtr(bars.slice(window ? Math.max(0, t + 1 - window) : 0, t + 1).map(b => ({ d: b.iso, h: b.high, l: b.low, c: b.close })), DEF.atrPeriod).atr;
   for (const v of VARIANTS) {
     const ev = collectEvents(bars.length, start, t => entryOf(v, days[t], bars[t].close), (t, e) => resolve(bars, t, e.dir, e.lv));
@@ -429,6 +492,11 @@ for (const f of files.filter(f => f !== 'SPY.json').sort()) {
       e.moveAtr = a > 0 && move != null ? Math.abs(move) / a : null;
       e.spyRelAtr = a > 0 && move != null && sp != null ? Math.abs(move - bars[t - 1].close * sp) / a : null;
       e.outcomeDate = bars[e.j0]?.iso;
+      e.excluded = excluded;
+      /* Planned reward:risk to the midline: the detector's own plan.rrMid where it
+         published one (V0–V5); for V6, the same formula on its levels. */
+      const risk = e.dir * (c - e.lv.voidClose);
+      e.rrPlanned = e.lv.rrMid !== undefined ? e.lv.rrMid : risk > 0 ? r2(e.dir * (e.lv.targetMid - c) / risk) : null;
       delete e.rd;
     }
     /* Base rate per (ticker, side), from that variant's own events on that ticker. */
@@ -437,19 +505,21 @@ for (const f of files.filter(f => f !== 'SPY.json').sort()) {
       if (!mine.length) continue;
       const br = baseRate(bars, start, side, median(mine.map(e => e.targetDist)), median(mine.map(e => e.voidDist)));
       baseCache.set(`${v.id}|${sym}|${side}`, br);
-      for (const e of mine) e.base = br?.rate ?? null;
+      for (const e of mine) { e.base = br?.rate ?? null; e.baseKey = `${v.id}|${sym}|${side}`; }
     }
     all[v.id].push(...ev);
   }
 }
 say(`  ${tickers.length} tickers replayed${skipped.length ? ` · skipped: ${skipped.join(', ')}` : ''} · SPY ${spy.length ? `${spy.length} bars` : 'MISSING — the SPY breakdown cannot run'}`);
 say(`  ticker-days replayed: ${totalDays}`);
+for (const [sym, why] of Object.entries(EXCLUDE)) say(`  EXCLUDED from every pooled figure (still replayed, see the sensitivity section): ${sym} — ${why}${tickers.includes(sym) ? '' : ' (not in this data)'}`);
 say('');
 say(`LOOKAHEAD ASSERTION: ${guard.checked} calls checked, ${guard.violations} saw a bar dated after its day t`);
 say('');
 
 /* ── tables ─────────────────────────────────────────────────────────────── */
-const scored = id => all[id].filter(e => e.outcome !== 'truncated');
+const scoredAll = id => all[id].filter(e => e.outcome !== 'truncated');
+const scored = id => scoredAll(id).filter(e => !e.excluded);       // every POOLED figure
 function stats(ev) {
   const n = ev.length, k = o => ev.filter(e => e.outcome === o).length;
   const p = n ? k('hitMid') / n : null, bases = ev.map(e => e.base).filter(x => x != null);
@@ -459,12 +529,15 @@ function stats(ev) {
     base, edge: p != null && base != null ? p - base : null, se: n ? Math.sqrt(p * (1 - p) / n) : null,
     far: fars.length ? fars.filter(e => e.farBeforeVoid).length / fars.length : null,
     medSess: median(ev.filter(e => e.outcome === 'hitMid').map(e => e.sessions)),
-    meanRet: mean(rets), medRet: median(rets), gap: n ? ev.filter(e => e.gapTarget || e.gapVoid).length / n : null,
+    meanRet: mean(rets), medRet: median(rets), retN: rets.length, retSE: rets.length > 1 ? sdOf(rets) / Math.sqrt(rets.length) : null,
+    gapT: n ? ev.filter(e => e.gapTarget).length / n : null, gapV: n ? ev.filter(e => e.gapVoid).length / n : null,
     sameBar: ev.filter(e => e.sameBar).length, beyondVoid: ev.filter(e => e.entryBeyondVoid).length };
 }
-const HEAD = 'events n · tick · hitMid% · hitVoid% · timeout% · base% · edge pts · SE pts · far% · med sess→mid · mean ret% · med ret% · gapped%';
+const f2 = x => x == null ? 'n/a' : x.toFixed(2);
+const HEAD = 'events n · tick · hitMid% · hitVoid% · timeout% · base% · edge pts · SE pts · far% · med sess→mid · mean ret% · med ret% · gapT% · gapV%';
 const fmtRow = (label, s) => s.n === 0 ? `${label.padEnd(16)} n 0 — no events` :
-  `${label.padEnd(16)} ${String(s.n).padStart(5)} · ${String(s.tickers).padStart(3)} · ${pct(s.hitMid).padStart(5)} · ${pct(s.hitVoid).padStart(5)} · ${pct(s.timeout).padStart(5)} · ${pct(s.base).padStart(5)} · ${(s.edge == null ? 'n/a' : (s.edge * 100).toFixed(1)).padStart(6)} · ${pct(s.se).padStart(4)} · ${pct(s.far).padStart(5)} · ${String(s.medSess ?? 'n/a').padStart(4)} · ${(s.meanRet == null ? 'n/a' : s.meanRet.toFixed(2)).padStart(6)} · ${(s.medRet == null ? 'n/a' : s.medRet.toFixed(2)).padStart(6)} · ${pct(s.gap).padStart(5)}`;
+  `${label.padEnd(16)} ${String(s.n).padStart(5)} · ${String(s.tickers).padStart(3)} · ${pct(s.hitMid).padStart(5)} · ${pct(s.hitVoid).padStart(5)} · ${pct(s.timeout).padStart(5)} · ${pct(s.base).padStart(5)} · ${(s.edge == null ? 'n/a' : (s.edge * 100).toFixed(1)).padStart(6)} · ${pct(s.se).padStart(4)} · ${pct(s.far).padStart(5)} · ${String(s.medSess ?? 'n/a').padStart(4)} · ${f2(s.meanRet).padStart(6)} · ${f2(s.medRet).padStart(6)} · ${pct(s.gapT).padStart(5)} · ${pct(s.gapV).padStart(5)}`;
+const GAP_NOTE = '  gapT% / gapV% = share of events whose NEXT open (the entry) was already at or past the target / beyond the void.';
 
 say('POOLED — V0 to V5 (channel setups)');
 say(`  ${''.padEnd(16)} ${HEAD}`);
@@ -476,8 +549,54 @@ say(`  ${''.padEnd(16)} ${HEAD}`);
 say(`  ${'V6'.padEnd(16)} ${fmtRow('', S.V6).trim()}`);
 say('  V6 levels: target = the regression line on the event day; void = a close 1σ beyond the entry close; there is no far target.');
 say('');
+say(GAP_NOTE);
 say('  counts per variant: truncated (data ended inside the horizon, excluded) · same bar reached target AND closed beyond void (counted hitVoid) · entry close already beyond the void');
-for (const v of VARIANTS) say(`    ${v.id}: truncated ${all[v.id].length - scored(v.id).length} · same-bar-both ${S[v.id].sameBar} · entry beyond void ${S[v.id].beyondVoid}`);
+for (const v of VARIANTS) say(`    ${v.id}: truncated ${all[v.id].filter(e => !e.excluded).length - scored(v.id).length} · same-bar-both ${S[v.id].sameBar} · entry beyond void ${S[v.id].beyondVoid}`);
+say('');
+
+say('RETURNS — events against their base-rate entries (% per trade, signed for direction, next open → exit; the same exit rules for both)');
+say('  base entries: every day\'s close on the same ticker and side, at that variant\'s median distances; pooled event-weighted (each ticker-side group weighted by its event count).');
+say('  The base entries overlap (a new 20-session window every day), so their SE is far too small; the difference test leans almost entirely on the events\' own SE.');
+say(`  ${''.padEnd(4)} events: n · mean · median · SE  ||  base: entries · mean · median · SE  ||  mean difference · 2 SE · verdict`);
+for (const v of VARIANTS) {
+  const s = S[v.id];
+  const groups = new Map();
+  for (const e of scored(v.id)) { const g = groups.get(e.baseKey) || { k: 0, rets: baseCache.get(e.baseKey)?.rets || [] }; g.k++; groups.set(e.baseKey, g); }
+  const b = pooledBase([...groups.values()]);
+  if (!s.retN || b.mean == null) { say(`  ${v.id}: no events with a return`); continue; }
+  const d = s.meanRet - b.mean, se2 = 2 * Math.sqrt((s.retSE ?? 0) ** 2 + (b.se ?? 0) ** 2);
+  say(`  ${v.id}  ${String(s.retN).padStart(5)} · ${f2(s.meanRet).padStart(6)} · ${f2(s.medRet).padStart(6)} · ${f2(s.retSE).padStart(5)}  ||  ${String(b.n).padStart(6)} · ${f2(b.mean).padStart(6)} · ${f2(b.median).padStart(6)} · ${f2(b.se).padStart(5)}  ||  ${f2(d).padStart(6)} · ${f2(se2).padStart(5)} · ${Math.abs(d) > se2 ? `clears 2 SE (events ${d > 0 ? 'above' : 'below'} base)` : 'not distinguishable at this sample size'}`);
+}
+say('');
+
+say('EXIT DISTANCE PAST THE VOID — hitVoid events only: how far the voiding close landed beyond voidClose, % of the entry price');
+say('  "bar gapped" = the voiding bar OPENED beyond the level (a gap through it), as opposed to crossing it during the session. p75 is nearest-rank.');
+say(`  ${''.padEnd(4)} hitVoid n · median · p75 · worst · bar gapped (count)`);
+for (const v of VARIANTS) {
+  const hv = scored(v.id).filter(e => e.outcome === 'hitVoid' && e.voidPast != null), d = hv.map(e => e.voidPast);
+  say(hv.length ? `  ${v.id}  ${String(hv.length).padStart(5)} · ${f2(median(d)).padStart(6)} · ${f2(quantile(d, 0.75)).padStart(6)} · ${f2(Math.max(...d)).padStart(6)} · ${hv.filter(e => e.voidBarGap).length}` : `  ${v.id}  no hitVoid events`);
+}
+say('');
+
+say('REALISED REWARD:RISK — planned rrMid against what the trades paid');
+say('  planned = median event-day rrMid (the detector\'s plan; for V6 the same formula on its levels). realised = mean return of hitMid events ÷ |mean return of hitVoid events|.');
+say('  break-even hit rate = 1 ÷ (1 + realised), to compare with hitMid as a share of (hitMid + hitVoid); timeouts are left out of both.');
+say(`  ${''.padEnd(4)} planned rrMid (n) · mean gain hitMid (n) · mean loss hitVoid (n) · realised · break-even · actual hitMid/(hitMid+hitVoid) · hitMid% of all`);
+for (const v of VARIANTS) {
+  const ev = scored(v.id), rr = ev.map(e => e.rrPlanned).filter(x => x != null);
+  const g = ev.filter(e => e.outcome === 'hitMid' && e.ret != null).map(e => e.ret), l = ev.filter(e => e.outcome === 'hitVoid' && e.ret != null).map(e => e.ret);
+  if (!g.length || !l.length) { say(`  ${v.id}  too few resolved events`); continue; }
+  const G = mean(g), L = -mean(l), R = G / L, be = 1 / (1 + R), act = g.length / (g.length + l.length);
+  say(`  ${v.id}  ${f2(median(rr))} (${rr.length}) · ${f2(G)}% (${g.length}) · ${f2(L)}% (${l.length}) · ${f2(R)} · ${pct(be)}% · ${pct(act)}% · ${pct(S[v.id].hitMid)}%`);
+}
+say('');
+
+say(`SENSITIVITY — pooled V1 and V2 with and without the excluded tickers (${Object.keys(EXCLUDE).join(', ')})`);
+say(`  ${''.padEnd(16)} ${HEAD}`);
+for (const id of ['V1', 'V2']) {
+  say(`  ${fmtRow(`${id} excluded`, stats(scored(id)))}`);
+  say(`  ${fmtRow(`${id} included`, stats(scoredAll(id)))}`);
+}
 say('');
 
 say('COMPARISONS (difference in hitMid against 2 combined standard errors, treating the samples as independent, which they are not)');
@@ -507,7 +626,17 @@ const groups = [
   ['≤1 ATR of SPY', e => e.spyRelAtr != null && e.spyRelAtr <= 1], ['>1 ATR of SPY', e => e.spyRelAtr != null && e.spyRelAtr > 1],
   ['side: BUY', e => e.dir > 0], ['side: SELL', e => e.dir < 0],
 ];
-for (const [label, fn] of groups) { const s = stats(v2.filter(fn)); say(`  ${fmtRow(label, s)}${s.n && s.n < 5 ? '   ← under 5 events: too few to rate' : ''}`); }
+let rated = 0, cleared = 0;
+for (const [label, fn] of groups) {
+  const s = stats(v2.filter(fn));
+  let tag = '';
+  if (s.n && s.n < 5) tag = '   ← under 5 events: too few to rate';
+  else if (s.n && !(s.se > 0)) tag = '   ← hitMid is 0% or 100%: the binomial SE is 0, so no 2-SE test is possible';
+  else if (s.n) { rated++; const c = s.edge != null && Math.abs(s.edge) > 2 * s.se; if (c) cleared++; tag = `   edge ${c ? 'CLEARS' : 'within'} 2 SE`; }
+  say(`  ${fmtRow(label, s)}${tag}`);
+}
+say(`  ${groups.length} breakdown rows · ${rated} with 5+ events tested (edge against 2 SE) · ${cleared} clear it · expected by chance alone at 2 SE (≈4.6% per test): ${(rated * 0.0455).toFixed(1)}. The rows overlap and the events are correlated, so the tests are not independent.`);
+say(GAP_NOTE);
 say(`  (structural high = touches ≥ ${DEF.highMinTouches}, not against the tilt, entry close inside the void. SPY-implied move = the prior close × SPY's same-day % move, i.e. beta 1.)`);
 {
   const b = stats(v2.filter(e => e.dir > 0)), s = stats(v2.filter(e => e.dir < 0));
@@ -525,10 +654,10 @@ say('PER TICKER — V1 and V2 (under 5 events: counts only, too few to rate)');
 for (const id of ['V1', 'V2']) {
   say(`  ${id}`);
   for (const sym of tickers) {
-    const ev = scored(id).filter(e => e.ticker === sym), h = ev.filter(e => e.outcome === 'hitMid').length;
-    const bases = ev.map(e => e.base).filter(x => x != null);
-    say(ev.length < 5 ? `    ${sym.padEnd(6)} n ${ev.length} · hitMid ${h} · too few to rate`
-      : `    ${sym.padEnd(6)} n ${String(ev.length).padStart(3)} · hitMid ${pct(h / ev.length).padStart(5)}% · base ${pct(mean(bases)).padStart(5)}%`);
+    const ev = scoredAll(id).filter(e => e.ticker === sym), h = ev.filter(e => e.outcome === 'hitMid').length;
+    const bases = ev.map(e => e.base).filter(x => x != null), ex = sym in EXCLUDE ? ' · EXCLUDED from pooled figures' : '';
+    say(ev.length < 5 ? `    ${sym.padEnd(6)} n ${ev.length} · hitMid ${h} · too few to rate${ex}`
+      : `    ${sym.padEnd(6)} n ${String(ev.length).padStart(3)} · hitMid ${pct(h / ev.length).padStart(5)}% · base ${pct(mean(bases)).padStart(5)}%${ex}`);
   }
 }
 say('');

@@ -100,34 +100,125 @@ prior bar's high or low), V5 (V2 with a touch on each rail) and V6 (fade
 `not_channel` + `swingSignal`: target the line, void 1σ beyond the entry close).
 Selftest: 26/26.
 
-**Pooled, input bars[0..t]** (`results-2026-12-18.txt`):
+**Second pass, same day (returns, exit distance, realised reward:risk).** Run on the saved
+data only. **Headline: `--window 64`** (the live 3mo chart), `results-2026-12-18-window64-v2.txt`.
+**Sensitivity: full history**, `results-2026-12-18-v2.txt`. **SNDK is excluded from every
+pooled figure** until its price history is explained; ANT is still skipped (20 bars). That
+leaves 38 names in the pooled figures. Selftest: 32/32. The new §6 is worked by hand: base
+returns +8.9109 and −18.2692, a void exit 9.1346% past the level, and a weighted pool with
+mean 8, SE 0.25 and median 10.
 
-| | n | tickers | hitMid% | hitVoid% | timeout% | base% | edge pts | SE | far% | med sess | mean ret% | med ret% | gapped% |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| V0 | 883 | 39 | 31.9 | 65.1 | 2.9 | 34.7 | −2.8 | 1.6 | 14.4 | 4 | −0.47 | −2.04 | 13.8 |
-| V1 | 222 | 39 | 50.0 | 43.2 | 6.8 | 54.0 | −4.0 | 3.4 | 24.3 | 4 | −1.00 | 1.08 | 1.4 |
-| V2 | 148 | 38 | 52.0 | 40.5 | 7.4 | 53.3 | −1.3 | 4.1 | 20.9 | 4 | −0.30 | 2.33 | 1.4 |
-| V3 | 44 | 27 | 50.0 | 38.6 | 11.4 | 57.1 | −7.1 | 7.5 | 20.5 | 4 | −0.98 | 0.48 | 0.0 |
-| V4 | 58 | 29 | 46.6 | 43.1 | 10.3 | 53.6 | −7.0 | 6.5 | 13.8 | 4 | −0.59 | −0.32 | 1.7 |
-| V5 | 133 | 38 | 50.4 | 42.1 | 7.5 | 53.1 | −2.7 | 4.3 | 20.3 | 3 | −0.80 | 1.84 | 1.5 |
-| V6 *(separate setup)* | 1164 | 39 | 43.8 | 52.1 | 4.1 | 42.8 | +1.0 | 1.5 | n/a | 3 | 0.05 | −1.04 | 6.4 |
+**Pooled, 64-bar input, SNDK excluded.** gapT% and gapV% are the share of events whose next
+open was already past the target or beyond the void:
 
-With the input limited to the last 64 bars (the live 3mo chart), every row moves by under
-4 pts: V1 50.2% against a 54.0% base (n 217), V2 53.8% against 54.1% (n 145).
+| | n | tickers | hitMid% | hitVoid% | timeout% | base% | edge pts | SE | far% | med sess | mean ret% | med ret% | gapT% | gapV% |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| V0 | 856 | 38 | 32.7 | 64.7 | 2.6 | 34.8 | −2.1 | 1.6 | 14.4 | 4 | −0.34 | −2.04 | 0.6 | 13.4 |
+| V1 | 213 | 38 | 51.2 | 42.3 | 6.6 | 54.2 | −3.0 | 3.4 | 24.9 | 3 | −0.88 | 1.21 | 0.9 | 0.5 |
+| V2 | 142 | 36 | 54.9 | 38.0 | 7.0 | 54.3 | +0.7 | 4.2 | 21.8 | 4 | 0.00 | 2.91 | 0.0 | 1.4 |
+| V3 | 42 | 26 | 52.4 | 38.1 | 9.5 | 57.6 | −5.3 | 7.7 | 21.4 | 4 | −0.79 | 1.73 | 0.0 | 0.0 |
+| V4 | 56 | 28 | 48.2 | 42.9 | 8.9 | 53.6 | −5.4 | 6.7 | 14.3 | 4 | −0.57 | −0.32 | 0.0 | 1.8 |
+| V5 | 127 | 36 | 53.5 | 39.4 | 7.1 | 54.1 | −0.5 | 4.4 | 21.3 | 3 | −0.46 | 2.52 | 0.0 | 1.6 |
+| V6 *(separate setup)* | 1138 | 38 | 43.3 | 52.4 | 4.3 | 42.7 | +0.6 | 1.5 | n/a | 3 | −0.03 | −1.11 | 1.3 | 4.7 |
 
-**Comparisons** (2 combined SE). **V1 vs V0 is +18.1 pts, which exceeds 2 SE, but the base
-rates differ by 19.3 pts** (34.7 vs 54.0): a confirmed turn is back inside the rail, so
-its target is nearer. Net of that, both are below base. V2−V1 +2.0, V3−V2 −2.0, V4−V2
-−5.5 and V5−V2 −1.7 are all *not distinguishable at this sample size*. **No variant's
-edge over its base rate clears 2 SE** (V0–V5 −1.3 to −7.1, V6 +1.0). The one V2 breakdown
-that clears 2 SE is side: SELL 60.0% (n 80, base 52.3) against BUY 42.6% (n 68, base 54.5),
-17.4 pts against 2 SE of 16.2 (64-bar run: 18.2 against 16.3). That result is in-sample,
-on correlated events, and is the kind of split that does not survive a second period;
-it is a question for an out-of-sample test, not a finding. The move ≥ 2 ATR breakdown is
-empty by construction (a turn day sits back inside the zone; the largest V2 event-day move
-was 1.40 ATR). The 10 worst V2 losses exit at a close far past the void (QUBT −43.0%, HOOD
-−34.9%): the void close is not a fillable stop. Turn frequency: `turn_confirmed` on 274 of
-17,956 ticker-days (1.5%), `not_channel` on 61.6%.
+**Returns, events against base-rate entries** (% per trade, the same exit rules; base pooled
+event-weighted; base entries overlap, so their SE is far too small):
+
+| | events n | mean | median | SE | base entries | mean | median | SE | difference | 2 SE | verdict |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| V0 | 856 | −0.34 | −2.04 | 0.29 | 34,816 | 0.02 | −2.19 | 0.04 | −0.36 | 0.58 | not distinguishable |
+| V1 | 213 | −0.88 | 1.21 | 0.66 | 33,828 | 0.07 | 2.21 | 0.05 | −0.95 | 1.33 | not distinguishable |
+| V2 | 142 | 0.00 | 2.91 | 0.84 | 28,358 | 0.08 | 2.24 | 0.06 | −0.08 | 1.67 | not distinguishable |
+| V3 | 42 | −0.79 | 1.73 | 1.89 | 15,160 | 0.24 | 2.81 | 0.07 | −1.03 | 3.79 | not distinguishable |
+| V4 | 56 | −0.57 | −0.32 | 1.27 | 17,372 | 0.01 | 2.22 | 0.08 | −0.58 | 2.54 | not distinguishable |
+| V5 | 127 | −0.46 | 2.52 | 0.90 | 28,341 | 0.03 | 2.22 | 0.06 | −0.49 | 1.80 | not distinguishable |
+| V6 | 1138 | −0.03 | −1.11 | 0.26 | 34,798 | 0.02 | −2.00 | 0.04 | −0.05 | 0.53 | not distinguishable |
+
+**Exit distance past the void** (hitVoid only; % of entry price past `voidClose`; p75 is
+nearest-rank; "bar gapped" means the voiding bar opened beyond the level):
+
+| | hitVoid n | median | p75 | worst | bar gapped |
+|---|---|---|---|---|---|
+| V0 | 554 | 1.63 | 3.97 | 27.65 | 210 |
+| V1 | 90 | 1.75 | 4.23 | 36.44 | 27 |
+| V2 | 54 | 1.68 | 3.75 | 36.44 | 13 |
+| V3 | 16 | 1.57 | 2.92 | 34.57 | 4 |
+| V4 | 24 | 2.10 | 4.01 | 14.69 | 7 |
+| V5 | 50 | 1.78 | 3.75 | 36.44 | 11 |
+| V6 | 596 | 1.53 | 3.55 | 32.31 | 179 |
+
+**Realised reward:risk** (realised = mean hitMid gain ÷ mean hitVoid loss; break-even =
+1 ÷ (1 + realised), against hitMid as a share of hitMid + hitVoid; timeouts left out):
+
+| | planned rrMid (median) | mean gain (n) | mean loss (n) | realised | break-even | actual |
+|---|---|---|---|---|---|---|
+| V0 | 2.65 | 8.82% (280) | 5.14% (554) | 1.72 | 36.8% | 33.6% |
+| V1 | 1.03 | 6.73% (109) | 9.99% (90) | 0.67 | 59.8% | 54.8% |
+| V2 | 0.99 | 7.23% (78) | 9.90% (54) | 0.73 | 57.8% | 59.1% |
+| V3 | 0.86 | 7.61% (22) | 11.68% (16) | 0.65 | 60.6% | 57.9% |
+| V4 | 0.89 | 7.51% (27) | 9.31% (24) | 0.81 | 55.4% | 52.9% |
+| V5 | 0.99 | 7.12% (68) | 10.13% (50) | 0.70 | 58.7% | 57.6% |
+| V6 | 1.92 | 7.54% (493) | 6.55% (596) | 1.15 | 46.5% | 45.3% |
+
+**V2 breakdowns, 64-bar input.** "Clears?" asks whether the edge clears 2 SE:
+
+| row | n | hitMid% | base% | edge | SE | mean ret% | clears? |
+|---|---|---|---|---|---|---|---|
+| tilt: with | 12 | 58.3 | 57.5 | +0.8 | 14.2 | 1.98 | no |
+| tilt: against | 45 | 57.8 | 53.8 | +4.0 | 7.4 | 0.31 | no |
+| tilt: flat | 85 | 52.9 | 54.1 | −1.1 | 5.4 | −0.44 | no |
+| touches: 2 | 88 | 53.4 | 54.6 | −1.2 | 5.3 | 0.49 | no |
+| touches: 3+ | 54 | 57.4 | 53.8 | +3.6 | 6.7 | −0.79 | no |
+| structural high | 30 | 60.0 | 53.5 | +6.5 | 8.9 | −1.13 | no |
+| not structural high | 112 | 53.6 | 54.5 | −0.9 | 4.7 | 0.30 | no |
+| move < 2 ATR | 142 | 54.9 | 54.3 | +0.7 | 4.2 | 0.00 | no |
+| move ≥ 2 ATR | 0 | — | — | — | — | — | (no events) |
+| within 1 ATR of SPY | 138 | 55.8 | 54.3 | +1.5 | 4.2 | 0.13 | no |
+| beyond 1 ATR of SPY | 4 | 25.0 | 53.7 | −28.7 | 21.7 | −4.57 | (too few) |
+| side: BUY | 67 | 44.8 | 54.5 | −9.7 | 6.1 | −1.08 | no |
+| side: SELL | 75 | 64.0 | 54.1 | +9.9 | 5.5 | 0.97 | no |
+
+That is 13 rows, 11 of them tested, and none clears 2 SE; chance alone at 2 SE would give
+about 0.5. The one pairwise breakdown comparison, SELL against BUY, gives 64.0% against
+44.8%: a gap of 19.2 pts against 2 SE of 16.4, which clears. Neither side's edge clears
+on its own (+9.9 and −9.7, SE 5.5 and 6.1).
+
+**SNDK sensitivity, 64-bar input.**
+- **V1:** excluded n 213, hitMid 51.2%, edge −3.0, mean −0.88. Included n 217, 50.2%,
+  −3.7, −1.03.
+- **V2:** excluded n 142, 54.9%, +0.7, 0.00. Included n 145, 53.8%, −0.3, −0.17.
+
+**Full-history sensitivity** (SNDK excluded). Every verdict is unchanged:
+- **V1:** 50.9% against a 54.2% base (n 218).
+- **V2:** 53.1% against 53.4% (n 145).
+- **Returns:** every difference from base is not distinguishable (V1 −0.92 against 2 SE
+  1.33).
+- **Realised reward:risk:** V1 0.69, V2 0.77.
+- **Exit distance past the void:** V2 median 1.54%, worst 36.44%.
+- **Breakdowns:** 11 tested and none clears. SELL against BUY is 18.3 pts against 2 SE
+  of 16.4.
+
+**What it supports.**
+- **No variant's turn is distinguishable from its base rate**, either in hit rate or in
+  mean return per trade (every row of both tables above).
+- **The planned rrMid near 1.0 for V1–V5 becomes a realised 0.65–0.81.** Losses on hitVoid
+  average 9–12% of entry against gains of 7–8%.
+- **Losses run past the void level.**
+  - The median overshoot is about 1.6–1.8% of entry, but the worst is 36% (V1, V2 and V5
+    share that event).
+  - The voiding bar opened beyond the level on 13 of 54 V2 voids and 210 of 554 V0 voids.
+  - The void close is not a fillable stop.
+- **V0 has the only realised ratio above 1 (1.72)**, but it hits 33.6%, against a
+  break-even of 36.8%.
+
+**First pass** (`results-2026-12-18.txt`, full history, SNDK included, no return tables):
+V1 50.0% against a 54.0% base (n 222), V2 52.0% against 53.3% (n 148). **V1 vs V0 is +18.1
+pts, which exceeds 2 SE, but the base rates differ by 19.3 pts** (34.7 vs 54.0): a confirmed
+turn is back inside the rail, so its target is nearer. The second pass repeats this: +18.5
+pts against base rates of 34.8 and 54.2. The move ≥ 2 ATR breakdown is empty by
+construction, because a turn day sits back inside the zone; the largest V2 event-day move
+was 1.40 ATR. Turn frequency: `turn_confirmed` on 274 of 17,956 ticker-days (1.5%),
+`not_channel` on 61.6%.
 
 **Honesty** (printed on every run):
 - no earnings dates, so the 14-day veto was never applied;

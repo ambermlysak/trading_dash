@@ -799,7 +799,10 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
   through `channelRead` (`--fetch`, `--run`, `--selftest`) with no lookahead, and scores
   episodes against a per-ticker base rate. It is not a check, sits outside the floor
   total, and **no default changes on the strength of its output without a decision from me**.
-  First run 2026-12-18: no variant beat its base rate (V1 50.0% against 54.0%, n 222).
+  On the 2026-12-18 runs, no variant beat its base rate in hit rate or in mean return per
+  trade (64-bar input: V1 51.2% against 54.2%, n 213). V1–V5's planned 1.0 reward:risk
+  became a realised 0.65–0.81, because losses run past the void level. **`EXCLUDE` in
+  the script keeps SNDK out of every pooled figure** until its price history is explained.
   The method, the tables and the honesty caveats are in `docs/history.md`.
 **Earnings session timing** (`earningsTs`, `earningsSession` — `bmo`|`amc`|`unknown`,
 **never null** — and `earningsIsEstimate`) **decides a DEADLINE, not a label**: a wrong
