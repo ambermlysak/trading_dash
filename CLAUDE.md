@@ -735,7 +735,8 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
   the bar and field named, and the close is never substituted. A null volume disables only the one-close-on-volume break test, and
   `breaking.volumeReason` says so. An absent earnings date is an **unchecked** veto, which
   blocks `high`, **except for an ETF or mutual fund** (`quoteType` from the price module
-  the row already fetches), which reports none. An absent `quoteType` keeps the veto.
+  the row already fetches, and shipped on the row as `quoteType`, null when the module
+  returned none), which reports none. An absent `quoteType` keeps the veto.
 - **One helper, `channelRailBar()`, finds the rail-close bar**: the most recent close at or
   beyond the rail among the latest completed close and the `_TURN_LOOKBACK` (3) before it.
   The side, the stretch and the `back-inside` signal all read that answer; **never look for

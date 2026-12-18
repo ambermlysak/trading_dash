@@ -510,8 +510,10 @@ console.log('\n§8  THE REAL BATCH HANDLER, stubbed I/O');
   console.log(`     NULLC: ${nc.channel ? `${nc.channel.state} · z ${nc.channel.z} · asOf ${nc.channel.asOf}` : `null · ${nc.channelReason}`} · swingZ ${nc.swingZ} · swingAsOf ${nc.swingAsOf}`);
   row('trailing no-close entry, real handler: resolves, z === swingZ', `${nc.channel != null}/${nc.channel?.z === nc.swingZ}`, 'true/true');
   row('  channel and swing read through the same last session', `${nc.channel?.asOf}/${nc.swingAsOf}`, `${ncAsOf}/${ncAsOf}`);
+  row('quoteType ships on the row, as the price module gave it', `${pair.FUND.quoteType}/${pair.STOCK.quoteType}/${S.TURN.quoteType}`, 'ETF/EQUITY/EQUITY');
   const gone = (await batch('GONE')).stocks.GONE;
   console.log(`     GONE: ${gone.channelReason}`);
+  row('  no price module: quoteType is null, and the key is present', `${gone.quoteType}/${'quoteType' in gone}`, 'null/true');
   row('chart fetch failed: null, and the reason says so', `${gone.channel}/${/chart/.test(gone.channelReason)}`, 'null/true');
 }
 globalThis.fetch = realFetch;
@@ -528,4 +530,4 @@ if (process.argv[2]) {
 }
 
 /* Offline on fixed inputs, so the floor IS the fixed count. §9 prints and adds none. */
-process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 264 }));
+process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 266 }));

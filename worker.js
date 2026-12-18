@@ -15897,6 +15897,9 @@ async function handleWatchlistBatch(symbols, origin, env, ctx, request) {
           earningsTs,
           earningsSession,
           earningsIsEstimate,
+          // Yahoo's instrument type, from the price module already fetched (null when
+          // it returned none). Shipped so a page can say why a fund has no earnings veto.
+          quoteType,
           sma50:    sma50  != null ? Math.round(sma50  * 100) / 100 : null,
           sma200:   sma200 != null ? Math.round(sma200 * 100) / 100 : null,
           pctVs50:  price != null && sma50  ? Math.round((price - sma50)  / sma50  * 10000) / 100 : null,
