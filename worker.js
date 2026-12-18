@@ -2387,6 +2387,11 @@ function channelRead(bars, livePrice, ctx = {}) {
      low is a real session with incomplete data and stays fatal below. */
   const sessions = bars.filter(b => Number.isFinite(b.close));
   if (!sessions.length) return none('no daily bar carries a close');
+  /* REPORTED, NOT GATED: the dropped entries dated within the last CHANNEL_MIN_BARS
+     sessions, oldest first. Non-empty means the reading stands on a shortened series;
+     a dropped entry dated after `asOf` means the reading is behind the feed. */
+  const cutoff = sessions[Math.max(0, sessions.length - CHANNEL_MIN_BARS)].iso;
+  const droppedNoClose = bars.filter(b => !Number.isFinite(b.close) && b.iso >= cutoff).map(b => b.iso);
 
   // The same forming-bar rule as swingChannel, applied to the same series.
   const lastIso = sessions[sessions.length - 1].iso;
@@ -2532,7 +2537,7 @@ function channelRead(bars, livePrice, ctx = {}) {
     bollinger: { pctB: r2(raw.Bollinger) },
     stretch,
     turn: { confirmed, signals },
-    breaking, vetoes, plan, asOf: sw.swingAsOf, bars: done.length,
+    breaking, vetoes, plan, asOf: sw.swingAsOf, bars: done.length, droppedNoClose,
   } };
 }
 

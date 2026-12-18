@@ -732,7 +732,12 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
 - **`channel: null` always carries `channelReason`**, never a zero for a missing
   measurement. **An entry with no close is not a session: `channelRead` drops it** before
   the forming-bar rule, as the Swing pairs do; a close with no high or low stays null with
-  the bar and field named, and the close is never substituted. A null volume disables only the one-close-on-volume break test, and
+  the bar and field named, and the close is never substituted. **Every non-null channel
+  ships `droppedNoClose`**: the dates of the no-close entries dropped from the last
+  `minBars` (36) sessions, oldest first, `[]` when none. It is a report, not a gate: it
+  changes no state, call, confidence or plan. **A reading with a non-empty
+  `droppedNoClose` is built on a shortened series**, and when the dropped date is after
+  `asOf` the reading is behind the feed. A null volume disables only the one-close-on-volume break test, and
   `breaking.volumeReason` says so. An absent earnings date is an **unchecked** veto, which
   blocks `high`, **except for an ETF or mutual fund** (`quoteType` from the price module
   the row already fetches, and shipped on the row as `quoteType`, null when the module

@@ -310,24 +310,33 @@ console.log('\n§6  MISSING MEASUREMENTS');
   const pairsOf = b => b.filter(x => Number.isFinite(x.close)).map(({ iso: i, close }) => ({ iso: i, close }));
   const same = (label, b, px, ctx) => {
     const got = W.channelRead(b, px, ctx), want = W.channelRead(b.filter(x => Number.isFinite(x.close)), px, ctx);
+    // droppedNoClose is the one field that SHOULD differ: it reports what was removed.
+    const bare = r => JSON.stringify({ ...r, channel: r.channel && { ...r.channel, droppedNoClose: undefined } });
     const sw = W.swingChannel(pairsOf(b), px, ctx.today, ctx.etHour), c = got.channel;
     console.log(`     ${label}: ${c ? `${c.state} · z ${c.z} · asOf ${c.asOf} · ${c.bars} bars · swingEvalX ${sw.swingEvalX}` : `null · ${got.channelReason}`}`);
     row(`${label}: resolves`, c != null, true);
     row('  state is the reading without the entry', c?.state, want.channel?.state);
-    row('  whole block identical to the reading without it', JSON.stringify(got), JSON.stringify(want));
+    row('  whole block, droppedNoClose aside, identical to the reading without it', bare(got), bare(want));
+    console.log(`       droppedNoClose ${JSON.stringify(c?.droppedNoClose)}`);
     row('  channel.z === swingZ', c?.z, sw.swingZ);
     return { c, sw };
   };
   const noClose = (b, i) => ({ iso: i, high: b.at(-1).close + 0.6, low: b.at(-1).close - 0.6, close: null, volume: 1000 });
   let s = same('null close 10 bars back', hole('close', 10), 100, CTX);
   row('  one bar fewer, nothing else lost', s.c?.bars, F.range.length - 1);
+  row('  droppedNoClose names the mid-window date', JSON.stringify(s.c?.droppedNoClose), JSON.stringify([F.range.at(-10).iso]));
+  row('no entry dropped: droppedNoClose is an empty array', JSON.stringify(read(F.range).channel.droppedNoClose), '[]');
+  row('a no-close entry 40 bars back, outside the last 36 sessions, is not listed', JSON.stringify(W.channelRead(hole('close', 40), 100, CTX).channel?.droppedNoClose), '[]');
+  row('droppedNoClose is an array on every fixture reading', Object.values(F).flatMap(b => [read(b, -1.7), read(b, 0.3)]).filter(r => r.channel).every(r => Array.isArray(r.channel.droppedNoClose)), true);
   const trail = [...F.range, noClose(F.range, iso(F.range.length))], tday = iso(F.range.length);
   s = same('trailing null close dated today, after the bell', trail, 100, { ...CTX, today: tday, etHour: 20 });
   row('  read through the bar before, line at x = 30', `${s.c?.asOf}/${s.sw.swingEvalX}`, `${F.range.at(-1).iso}/30`);
+  row('  droppedNoClose names the trailing date, after asOf', JSON.stringify(s.c?.droppedNoClose), JSON.stringify([tday]));
   same('trailing null close dated today, before the bell', trail, 100, { ...CTX, today: tday, etHour: 10 });
   const dup = [...F.range, { ...F.range.at(-1), close: null }], dday = F.range.at(-1).iso;
   s = same('null-close duplicate of the settled last date', dup, 100, { ...CTX, today: dday, etHour: 20 });
   row('  the entry with the close is the one kept', `${s.c?.asOf}/${s.c?.bars}`, `${dday}/${F.range.length}`);
+  row('  the dropped duplicate is still reported', JSON.stringify(s.c?.droppedNoClose), JSON.stringify([dday]));
 
   /* The tail shape the blackout reason implies, on REAL bars: AAPL's Yahoo v8 response
      saved 2026-12-18 15:33 UTC (the last 41 entries, 2dp), with the last entry's close
@@ -354,6 +363,7 @@ console.log('\n§6  MISSING MEASUREMENTS');
   row('AAPL tail: the parser keeps the null-close entry', `${aapl.length}/${aapl.at(-1).iso}/${aapl.at(-1).close}`, '41/2026-12-18/null');
   s = same('AAPL tail, last close null, 20:00 ET', aapl, 335.7, { ...CTX, today: '2026-12-18', etHour: 20 });
   row('  read through 2026-12-17, 40 sessions', `${s.c?.asOf}/${s.c?.bars}`, '2026-12-17/40');
+  row('  droppedNoClose: the reading is behind the feed by 2026-12-18', JSON.stringify(s.c?.droppedNoClose), '["2026-12-18"]');
   nul('flat closes', W.channelRead(mk(Array(60).fill(50)), 50, CTX), /σ ≤ 0/);
   nul('no price', W.channelRead(F.range, null, CTX), /no live price/);
   nul('no clock', W.channelRead(F.range, 100, {}), /clock/);
@@ -510,6 +520,9 @@ console.log('\n§8  THE REAL BATCH HANDLER, stubbed I/O');
   console.log(`     NULLC: ${nc.channel ? `${nc.channel.state} · z ${nc.channel.z} · asOf ${nc.channel.asOf}` : `null · ${nc.channelReason}`} · swingZ ${nc.swingZ} · swingAsOf ${nc.swingAsOf}`);
   row('trailing no-close entry, real handler: resolves, z === swingZ', `${nc.channel != null}/${nc.channel?.z === nc.swingZ}`, 'true/true');
   row('  channel and swing read through the same last session', `${nc.channel?.asOf}/${nc.swingAsOf}`, `${ncAsOf}/${ncAsOf}`);
+  const ncDrop = new Date(end * 1000).toISOString().slice(0, 10);
+  console.log(`     NULLC droppedNoClose ${JSON.stringify(nc.channel?.droppedNoClose)}`);
+  row('  the shipped row reports the dropped trailing date', JSON.stringify(nc.channel?.droppedNoClose), JSON.stringify([ncDrop]));
   row('quoteType ships on the row, as the price module gave it', `${pair.FUND.quoteType}/${pair.STOCK.quoteType}/${S.TURN.quoteType}`, 'ETF/EQUITY/EQUITY');
   const gone = (await batch('GONE')).stocks.GONE;
   console.log(`     GONE: ${gone.channelReason}`);
@@ -530,4 +543,4 @@ if (process.argv[2]) {
 }
 
 /* Offline on fixed inputs, so the floor IS the fixed count. §9 prints and adds none. */
-process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 266 }));
+process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 274 }));
