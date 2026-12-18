@@ -783,7 +783,16 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
   %K cross and the MACD histogram turn, and requiring a close beyond the prior bar's high
   or low.
 - **Cost: no added fetch or KV read.** It reads the 3mo chart response the batch already has.
-
+- **`channelRead(bars, price, ctx, params)`: the 4th argument is RESEARCH ONLY, and the
+  batch handler passes NONE.** Omitted, every value comes from `CHANNEL_PARAM_DEFAULTS`
+  (the constants above, plus the periods the helpers used to hard-code), and the output is
+  unchanged. Proven 2026-12-18: 2,760 readings of the full block compared against the
+  pre-change worker, every state covered, 0 differences; `channel.check` still 274 with no
+  fixture changed. It adds three named modes: `stochMode` `fast`|`slow`, `turnRule`
+  `two-of-three`|`all-three`|`prior-bar`, and `touchRule` `total`|`each-rail`. An unknown key
+  or mode throws, and `regBars` cannot change, because `z` IS `swingZ`. `CHANNEL_PARAMS` on
+  the envelope is a separate object and does not carry the research keys. **Passing params
+  from any production path is a behaviour change**, so it needs its own decision.
 **Earnings session timing** (`earningsTs`, `earningsSession` — `bmo`|`amc`|`unknown`,
 **never null** — and `earningsIsEstimate`) **decides a DEADLINE, not a label**: a wrong
 answer moves a deadline by a whole session. The order in `earningsTimingFrom` is

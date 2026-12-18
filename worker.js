@@ -2226,6 +2226,34 @@ const CHANNEL_PARAMS = {
   minVotes: CHANNEL_MIN_VOTES, minBars: CHANNEL_MIN_BARS,
 };
 
+/* RESEARCH ONLY: the optional 4th argument to `channelRead`. The batch handler passes
+   NONE, so every row reads these defaults, which are the constants above and the
+   periods the helpers had hard-coded: omitted, the output is byte-identical to the
+   detector before the argument existed. `channel-backtest.mjs` is the only caller that
+   passes one. `regBars` is NOT overridable: `z` IS the Swing column's, read from
+   `swingChannel`, which fits SWING_REG_BARS. An unknown key throws, so a misspelt
+   variant cannot silently read the defaults. This object is NOT CHANNEL_PARAMS, which
+   rides on the envelope and is unchanged. */
+const CHANNEL_PARAM_DEFAULTS = {
+  ...CHANNEL_PARAMS,
+  atrPeriod: CHANNEL_PERIOD, rsiPeriod: CHANNEL_PERIOD, cciPeriod: CHANNEL_BAND_BARS,
+  stochMode: 'fast',        // 'fast': raw %K, %D its stochD mean · 'slow': %K smoothed over stochSmooth, %D a further stochD
+  stochD: 3, stochSmooth: 3,
+  macdFast: 12, macdSlow: 26, macdSignal: 9,
+  turnRule: 'two-of-three', // · 'all-three': back-inside AND stoch-cross AND macd-hist · 'prior-bar': two-of-three AND the latest close beyond the prior bar's high (BUY) / low (SELL)
+  touchRule: 'total',       // · 'each-rail': at least one touch on each rail
+};
+const CHANNEL_MODES = { stochMode: ['fast', 'slow'], turnRule: ['two-of-three', 'all-three', 'prior-bar'], touchRule: ['total', 'each-rail'] };
+function channelParamsFrom(params) {
+  if (params == null) return CHANNEL_PARAM_DEFAULTS;
+  for (const k of Object.keys(params)) {
+    if (!(k in CHANNEL_PARAM_DEFAULTS)) throw new Error(`channelRead: unknown param ${k}`);
+    if (k === 'regBars' && params[k] !== CHANNEL_REG_BARS) throw new Error('channelRead: regBars is fixed to the Swing column\'s');
+    if (CHANNEL_MODES[k] && !CHANNEL_MODES[k].includes(params[k])) throw new Error(`channelRead: ${k} must be one of ${CHANNEL_MODES[k].join(', ')}`);
+  }
+  return { ...CHANNEL_PARAM_DEFAULTS, ...params };
+}
+
 /** Every daily row of a Yahoo v8 chart result as `{iso, high, low, close, volume}`,
  *  nulls KEPT. `iso` matches the pairs `swingChannel` is handed. The parser drops
  *  nothing; `channelRead` decides: a row with no close is not a session and is
@@ -2264,18 +2292,21 @@ function channelAdx(bars, p = CHANNEL_PERIOD) {
 }
 
 /** Stochastic %K(14) with %D its 3-bar mean: the last three values of each,
- *  oldest first, or null when a 14-bar range is zero. */
-function channelStoch(bars, p = CHANNEL_PERIOD, d = 3) {
+ *  oldest first, or null when a 14-bar range is zero. `mode` 'slow' (research
+ *  only) first smooths the raw %K over `smooth` bars, and %D is `d` bars of that. */
+function channelStoch(bars, p = CHANNEL_PERIOD, d = 3, mode = 'fast', smooth = 3) {
+  const extra = mode === 'slow' ? smooth - 1 : 0;
   const k = [];
-  for (let i = bars.length - (d + 2); i < bars.length; i++) {
+  for (let i = bars.length - (d + 2) - extra; i < bars.length; i++) {
     if (i < p - 1) return null;
     const w = bars.slice(i - p + 1, i + 1);
     const hi = Math.max(...w.map(b => b.high)), lo = Math.min(...w.map(b => b.low));
     if (!(hi > lo)) return null;
     k.push(100 * (bars[i].close - lo) / (hi - lo));
   }
-  const D = smaSeries(k, d);
-  return { k: k.slice(-3), d: D.slice(-3) };
+  const K = mode === 'slow' ? smaSeries(k, smooth).slice(extra) : k;
+  const D = smaSeries(K, d);
+  return { k: K.slice(-3), d: D.slice(-3) };
 }
 
 /** CCI(20) on the last bar; null when the mean deviation is zero. */
@@ -2288,12 +2319,12 @@ function channelCci(bars, p = CHANNEL_BAND_BARS) {
 }
 
 /** The last three MACD(12,26,9) histogram values, oldest first. */
-function channelMacdHist(closes) {
-  const fast = emaSeries(closes, 12), slow = emaSeries(closes, 26);
+function channelMacdHist(closes, f = 12, s = 26, g = 9) {
+  const fast = emaSeries(closes, f), slow = emaSeries(closes, s);
   if (!fast || !slow) return null;
   const macd = slow.flatMap((s, i) => s == null ? [] : [fast[i] - s]);
-  const sig = emaSeries(macd, 9);
-  if (!sig || macd.length < 11) return null;
+  const sig = emaSeries(macd, g);
+  if (!sig || macd.length < g + 2) return null;
   return [3, 2, 1].map(b => macd[macd.length - b] - sig[sig.length - b]);
 }
 
@@ -2307,14 +2338,14 @@ function channelPctB(closes, p = CHANNEL_BAND_BARS) {
 
 /** Distinct touches per rail over residual z's. Two on the same side are one
  *  touch unless a close crossed the fitted line between them. */
-function channelTouches(zs) {
+function channelTouches(zs, railZ = CHANNEL_RAIL_Z) {
   const out = { lower: 0, upper: 0 };
   let lowArmed = true, upArmed = true;
   for (const z of zs) {
     if (z > 0) lowArmed = true;
     if (z < 0) upArmed = true;
-    if (z <= -CHANNEL_RAIL_Z && lowArmed) { out.lower++; lowArmed = false; }
-    if (z >=  CHANNEL_RAIL_Z && upArmed)  { out.upper++; upArmed = false; }
+    if (z <= -railZ && lowArmed) { out.lower++; lowArmed = false; }
+    if (z >=  railZ && upArmed)  { out.upper++; upArmed = false; }
   }
   return out;
 }
@@ -2323,41 +2354,42 @@ function channelTouches(zs) {
  *  on `dir`'s side was (1 = lower, −1 = upper), over the latest completed close and
  *  the CHANNEL_TURN_LOOKBACK before it. 0 is the latest close, null is none. The
  *  side, the stretch and the back-inside signal all read THIS answer. */
-function channelRailBar(zs, dir) {
-  for (let ago = 0; ago <= CHANNEL_TURN_LOOKBACK; ago++) {
-    if (zs[zs.length - 1 - ago] * dir <= -CHANNEL_RAIL_Z) return ago;
+function channelRailBar(zs, dir, railZ = CHANNEL_RAIL_Z, lookback = CHANNEL_TURN_LOOKBACK) {
+  for (let ago = 0; ago <= lookback; ago++) {
+    if (zs[zs.length - 1 - ago] * dir <= -railZ) return ago;
   }
   return null;
 }
 
 /** RSI, Stochastic and CCI on the LAST bar handed in, and how many are stretched
  *  toward `dir`'s rail. Null when any of them cannot be measured. */
-function channelStretch(bars, dir) {
+function channelStretch(bars, dir, P = CHANNEL_PARAM_DEFAULTS) {
   const r2 = v => Math.round(v * 100) / 100;
-  const st = channelStoch(bars), c = channelCci(bars), rsi = computeRSI(bars.map(b => b.close), CHANNEL_PERIOD);
+  const st = channelStoch(bars, P.period, P.stochD, P.stochMode, P.stochSmooth), c = channelCci(bars, P.cciPeriod),
+    rsi = computeRSI(bars.map(b => b.close), P.rsiPeriod);
   if (!st || c == null || rsi == null) return null;
   const stochK = r2(st.k[2]), stochD = r2(st.d[2]), cci = r2(c);
   const count = dir > 0
-    ? (rsi <= CHANNEL_RSI_LOW) + (stochK <= CHANNEL_STOCH_LOW) + (cci <= -CHANNEL_CCI_ABS)
-    : (rsi >= 100 - CHANNEL_RSI_LOW) + (stochK >= 100 - CHANNEL_STOCH_LOW) + (cci >= CHANNEL_CCI_ABS);
+    ? (rsi <= P.rsiLow) + (stochK <= P.stochLow) + (cci <= -P.cciAbs)
+    : (rsi >= 100 - P.rsiLow) + (stochK >= 100 - P.stochLow) + (cci >= P.cciAbs);
   return { rsi, stochK, stochD, cci, count };
 }
 
 /** Has a completed close left the range? Two in a row beyond the void level on one
  *  side, or one on heavy volume. An unreadable volume bar disables only the volume
  *  route, and `volumeReason` says so. */
-function channelBreaking(zs, bars) {
+function channelBreaking(zs, bars, P = CHANNEL_PARAM_DEFAULTS) {
   const last = zs[zs.length - 1], prev = zs[zs.length - 2];
-  const beyond = z => z <= -CHANNEL_VOID_Z ? 'lower' : z >= CHANNEL_VOID_Z ? 'upper' : null;
-  const base = bars.slice(-(CHANNEL_BAND_BARS + 1), -1), bar = bars[bars.length - 1];
+  const beyond = z => z <= -P.voidZ ? 'lower' : z >= P.voidZ ? 'upper' : null;
+  const base = bars.slice(-(P.bandBars + 1), -1), bar = bars[bars.length - 1];
   const gap = [...base, bar].find(b => b.volume == null);
   const avg = gap ? null : base.reduce((a, b) => a + b.volume, 0) / base.length;
   const volumeReason = gap ? `no volume for ${gap.iso}, so the one-close-on-volume test did not run`
-    : !(avg > 0) ? `the ${CHANNEL_BAND_BARS}-bar average volume is zero, so the one-close-on-volume test did not run` : null;
+    : !(avg > 0) ? `the ${P.bandBars}-bar average volume is zero, so the one-close-on-volume test did not run` : null;
   const volumeRatio = volumeReason ? null : Math.round(bar.volume / avg * 100) / 100;
   const side = beyond(last);
   const via = !side ? null : beyond(prev) === side ? 'two-closes'
-    : volumeRatio != null && volumeRatio >= CHANNEL_BREAK_VOL_MULT ? 'volume' : null;
+    : volumeRatio != null && volumeRatio >= P.breakVolMult ? 'volume' : null;
   return { fired: via != null, via, side: via ? side : null, volumeRatio, volumeReason };
 }
 
@@ -2369,8 +2401,13 @@ function channelBreaking(zs, bars) {
  *
  * Returns `{ channel, channelReason }`. `channel` is null, with the reason named,
  * whenever the window cannot be measured — never a zero standing in for a gap.
+ *
+ * `params` is RESEARCH ONLY (`channel-backtest.mjs`): keys of CHANNEL_PARAM_DEFAULTS
+ * to override. THE BATCH HANDLER PASSES NONE, and omitted it reads the defaults, so
+ * the shipped block is unchanged by its existence.
  */
-function channelRead(bars, livePrice, ctx = {}) {
+function channelRead(bars, livePrice, ctx = {}, params = null) {
+  const P = channelParamsFrom(params);
   const none = channelReason => ({ channel: null, channelReason });
   const { today, etHour, daysToEarnings = null, quoteType = null, rating = null } = ctx;
   if (!today || !Number.isFinite(etHour)) return none('no session clock supplied');
@@ -2390,24 +2427,24 @@ function channelRead(bars, livePrice, ctx = {}) {
   /* REPORTED, NOT GATED: the dropped entries dated within the last CHANNEL_MIN_BARS
      sessions, oldest first. Non-empty means the reading stands on a shortened series;
      a dropped entry dated after `asOf` means the reading is behind the feed. */
-  const cutoff = sessions[Math.max(0, sessions.length - CHANNEL_MIN_BARS)].iso;
+  const cutoff = sessions[Math.max(0, sessions.length - P.minBars)].iso;
   const droppedNoClose = bars.filter(b => !Number.isFinite(b.close) && b.iso >= cutoff).map(b => b.iso);
 
   // The same forming-bar rule as swingChannel, applied to the same series.
   const lastIso = sessions[sessions.length - 1].iso;
   const settled = lastIso === today && etHour < SWING_SETTLE_ET_HOUR ? sessions.slice(0, -1) : sessions;
-  if (settled.length < CHANNEL_MIN_BARS) {
-    return none(`${settled.length} completed bars; the longest lookback needs ${CHANNEL_MIN_BARS}`);
+  if (settled.length < P.minBars) {
+    return none(`${settled.length} completed bars; the longest lookback needs ${P.minBars}`);
   }
   let from = 0;
   for (let i = settled.length - 1; i >= 0 && !from; i--) {
     if (['high', 'low'].some(f => settled[i][f] == null)) from = i + 1;
   }
   const done = settled.slice(from);             // contiguous after the last high/low gap
-  if (done.length < CHANNEL_MIN_BARS) {
+  if (done.length < P.minBars) {
     const g = settled[from - 1];
     return none(`no ${['high', 'low'].filter(f => g[f] == null).join('/')} for ${g.iso}, `
-      + `inside the ${CHANNEL_MIN_BARS}-bar window`);
+      + `inside the ${P.minBars}-bar window`);
   }
 
   // z IS the Swing column's, by construction rather than by a second derivation.
@@ -2418,9 +2455,10 @@ function channelRead(bars, livePrice, ctx = {}) {
 
   const r2 = v => Math.round(v * 100) / 100;
   const closes = done.map(b => b.close);
-  const atr = planAtr(done.map(b => ({ d: b.iso, h: b.high, l: b.low, c: b.close })), CHANNEL_PERIOD).atr;
-  const raw = { ADX: channelAdx(done), ATR: atr > 0 ? atr : null, Stochastic: channelStoch(done),
-    MACD: channelMacdHist(closes), Bollinger: channelPctB(closes) };
+  const atr = planAtr(done.map(b => ({ d: b.iso, h: b.high, l: b.low, c: b.close })), P.atrPeriod).atr;
+  const raw = { ADX: channelAdx(done, P.period), ATR: atr > 0 ? atr : null,
+    Stochastic: channelStoch(done, P.period, P.stochD, P.stochMode, P.stochSmooth),
+    MACD: channelMacdHist(closes, P.macdFast, P.macdSlow, P.macdSignal), Bollinger: channelPctB(closes, P.bandBars) };
   const missing = Object.keys(raw).filter(k => raw[k] == null);
   if (missing.length) return none(`${missing.join(', ')} could not be measured on these bars`);
 
@@ -2431,28 +2469,30 @@ function channelRead(bars, livePrice, ctx = {}) {
   const zs = win.map((b, i) => r2((b.close - (intercept + slope * i)) / sigma));
 
   // Stage 1: is it a channel at all?
-  const width = 2 * CHANNEL_BAND_Z * sigma;
+  const width = 2 * P.bandZ * sigma;
   const widthAtr = r2(width / raw.ATR);
   const drift = r2(slope * (CHANNEL_REG_BARS - 1) / width);       // in widths, signed
   const adx = r2(raw.ADX);
-  const touches = channelTouches(zs);
+  const touches = channelTouches(zs, P.railZ);
   const touchCount = touches.lower + touches.upper;
-  const tilt = Math.abs(drift) < CHANNEL_FLAT_DRIFT ? 'flat' : drift > 0 ? 'rising' : 'falling';
+  const tilt = Math.abs(drift) < P.flatDrift ? 'flat' : drift > 0 ? 'rising' : 'falling';
   const slopePerBar = Math.round(slope * 10000) / 10000;
   const reasons = [];
-  if (adx >= CHANNEL_ADX_MAX) reasons.push({ kind: 'adx', detail: `ADX(${CHANNEL_PERIOD}) ${adx} is at or above ${CHANNEL_ADX_MAX}` });
-  if (Math.abs(drift) > CHANNEL_TREND_DRIFT) reasons.push({ kind: 'drift', detail: `the line moved ${drift} channel widths over ${CHANNEL_REG_BARS} bars, past ${CHANNEL_TREND_DRIFT}` });
-  if (widthAtr < CHANNEL_MIN_WIDTH_ATR) reasons.push({ kind: 'width', detail: `the channel is ${widthAtr} ATRs wide, under ${CHANNEL_MIN_WIDTH_ATR}` });
-  if (touchCount < CHANNEL_MIN_TOUCHES) reasons.push({ kind: 'touches', detail: `${touchCount} distinct rail touches, under ${CHANNEL_MIN_TOUCHES}` });
+  if (adx >= P.adxMax) reasons.push({ kind: 'adx', detail: `ADX(${P.period}) ${adx} is at or above ${P.adxMax}` });
+  if (Math.abs(drift) > P.trendDrift) reasons.push({ kind: 'drift', detail: `the line moved ${drift} channel widths over ${CHANNEL_REG_BARS} bars, past ${P.trendDrift}` });
+  if (widthAtr < P.minWidthAtr) reasons.push({ kind: 'width', detail: `the channel is ${widthAtr} ATRs wide, under ${P.minWidthAtr}` });
+  if (touchCount < P.minTouches) reasons.push({ kind: 'touches', detail: `${touchCount} distinct rail touches, under ${P.minTouches}` });
+  else if (P.touchRule === 'each-rail' && !(touches.lower >= 1 && touches.upper >= 1)) reasons.push({ kind: 'touches',
+    detail: `${touches.lower} lower and ${touches.upper} upper rail touches; the each-rail rule needs one on each` });
   const pass = reasons.length === 0;
 
   // Stage 2: which rail is this about? At or beyond one, or inside the turn zone
   // of one that a recent close reached.
-  const railAgo = { lower: channelRailBar(zs, 1), upper: channelRailBar(zs, -1) };
-  const side = z <= -CHANNEL_RAIL_Z || (z <= -CHANNEL_TURN_ZONE_Z && railAgo.lower != null) ? 'lower'
-    : z >= CHANNEL_RAIL_Z || (z >= CHANNEL_TURN_ZONE_Z && railAgo.upper != null) ? 'upper' : 'mid';
+  const railAgo = { lower: channelRailBar(zs, 1, P.railZ, P.turnLookback), upper: channelRailBar(zs, -1, P.railZ, P.turnLookback) };
+  const side = z <= -P.railZ || (z <= -P.turnZoneZ && railAgo.lower != null) ? 'lower'
+    : z >= P.railZ || (z >= P.turnZoneZ && railAgo.upper != null) ? 'upper' : 'mid';
   const dir = side === 'lower' ? 1 : side === 'upper' ? -1 : 0;   // the direction a reversal goes
-  const priceAtRail = Math.abs(z) >= CHANNEL_RAIL_Z;
+  const priceAtRail = Math.abs(z) >= P.railZ;
 
   /* Stage 3: was it stretched AT THE RAIL, and has it turned since? The stretch is
      read on the rail-close bar because it has usually gone by the next close back
@@ -2461,7 +2501,7 @@ function channelRead(bars, livePrice, ctx = {}) {
   const ago = dir ? railAgo[side] : null;
   let stretch = { rsi: null, stochK: null, stochD: null, cci: null, count: null, asOf: null, barsAgo: null };
   if (ago != null) {
-    const at = done.slice(0, done.length - ago), read = channelStretch(at, dir), asOf = at[at.length - 1].iso;
+    const at = done.slice(0, done.length - ago), read = channelStretch(at, dir, P), asOf = at[at.length - 1].iso;
     if (!read) return none(`RSI, Stochastic or CCI could not be measured on the rail bar ${asOf}`);
     stretch = { ...read, asOf, barsAgo: ago };
   }
@@ -2473,19 +2513,29 @@ function channelRead(bars, livePrice, ctx = {}) {
     if (h[1] > h[0] && h[2] > h[1]) signals.push('macd-hist');
     if (ago >= 1) signals.push('back-inside');   // the rail close is recent and is not the latest one
   }
-  const confirmed = dir !== 0 && stretch.count >= CHANNEL_MIN_VOTES && signals.length >= CHANNEL_MIN_VOTES;
+  let confirmed = dir !== 0 && stretch.count >= P.minVotes && signals.length >= P.minVotes;
+  /* Research-only turn rules. Default 'two-of-three' is the line above, and with it
+     the turn block keeps exactly its shipped shape. */
+  let priorBarBreak = null;
+  if (P.turnRule === 'all-three') {
+    confirmed = confirmed && ['stoch-cross', 'macd-hist', 'back-inside'].every(s => signals.includes(s));
+  } else if (P.turnRule === 'prior-bar') {
+    const last = done[done.length - 1], prev = done[done.length - 2];
+    priorBarBreak = dir > 0 ? last.close > prev.high : dir < 0 ? last.close < prev.low : false;
+    confirmed = confirmed && priorBarBreak;
+  }
 
   // Stage 4: vetoes. The news entry is permanent: the Worker has not looked.
   const vetoes = [];
   if (daysToEarnings == null) {
     // A fund reports no earnings, so for one a missing date is the right answer.
     if (quoteType !== 'ETF' && quoteType !== 'MUTUALFUND') vetoes.push({ kind: 'earnings', checked: false, detail: 'no earnings date available, so the earnings veto could not be tested' });
-  } else if (daysToEarnings >= 0 && daysToEarnings <= CHANNEL_EARNINGS_VETO_DAYS) {
-    vetoes.push({ kind: 'earnings', checked: true, detail: `earnings in ${Math.abs(daysToEarnings)} days, within ${CHANNEL_EARNINGS_VETO_DAYS}` });
+  } else if (daysToEarnings >= 0 && daysToEarnings <= P.earningsVetoDays) {
+    vetoes.push({ kind: 'earnings', checked: true, detail: `earnings in ${Math.abs(daysToEarnings)} days, within ${P.earningsVetoDays}` });
   }
   vetoes.push({ kind: 'news', checked: false, detail: 'not checked: whether this move has a company-specific cause is not something the Worker can decide' });
 
-  const breaking = channelBreaking(zs, done);
+  const breaking = channelBreaking(zs, done, P);
   const state = !pass ? 'not_channel' : breaking.fired ? 'breaking' : confirmed ? 'turn_confirmed' : priceAtRail ? 'at_rail' : 'mid';
   const atRail = state === 'at_rail' || state === 'turn_confirmed';
 
@@ -2493,8 +2543,8 @@ function channelRead(bars, livePrice, ctx = {}) {
   // information: it grades nothing.
   let plan = null;
   if (atRail) {
-    const a = level(-dir * CHANNEL_BAND_Z), b = level(-dir * CHANNEL_RAIL_Z);
-    const voidClose = level(-dir * CHANNEL_VOID_Z), targetMid = level(0), targetFar = level(dir * CHANNEL_BAND_Z);
+    const a = level(-dir * P.bandZ), b = level(-dir * P.railZ);
+    const voidClose = level(-dir * P.voidZ), targetMid = level(0), targetFar = level(dir * P.bandZ);
     const risk = (livePrice - voidClose) * dir;
     const rr = t => risk > 0 ? r2((t - livePrice) * dir / risk) : null;
     plan = { entryLow: Math.min(a, b), entryHigh: Math.max(a, b), targetMid, targetFar, voidClose,
@@ -2514,7 +2564,7 @@ function channelRead(bars, livePrice, ctx = {}) {
   let confidence = null, confidenceMissing = null;
   if (call) {
     confidenceMissing = vetoes.filter(v => v.kind !== 'news').map(v => ({ kind: v.kind, detail: v.detail }));
-    if (touchCount < CHANNEL_HIGH_MIN_TOUCHES) confidenceMissing.push({ kind: 'touches', detail: `${touchCount} distinct rail touches, under ${CHANNEL_HIGH_MIN_TOUCHES}` });
+    if (touchCount < P.highMinTouches) confidenceMissing.push({ kind: 'touches', detail: `${touchCount} distinct rail touches, under ${P.highMinTouches}` });
     if (plan.againstTilt) confidenceMissing.push({ kind: 'tilt',
       detail: `trade is against the channel's tilt (${tilt}); the midline target moves ${slopePerBar} per bar` });
     if ((livePrice - plan.voidClose) * dir < 0) confidenceMissing.push({ kind: 'void', detail: 'price beyond the void level' });
@@ -2531,20 +2581,24 @@ function channelRead(bars, livePrice, ctx = {}) {
     z, mid: r2(mid), sigma: r2(sigma), slopePerBar,
     tilt,
     widthPct: r2(width / mid * 100), widthAtr,
-    rails: { upper: level(CHANNEL_RAIL_Z), lower: level(-CHANNEL_RAIL_Z) },
+    rails: { upper: level(P.railZ), lower: level(-P.railZ) },
     touches,
     gate: { pass, adx, drift, reasons },
     bollinger: { pctB: r2(raw.Bollinger) },
     stretch,
-    turn: { confirmed, signals },
+    // The default rule ships `{ confirmed, signals }` only; a research rule names itself.
+    turn: P.turnRule === 'two-of-three' ? { confirmed, signals } : { confirmed, signals, rule: P.turnRule, priorBarBreak },
     breaking, vetoes, plan, asOf: sw.swingAsOf, bars: done.length, droppedNoClose,
   } };
 }
 
-/* For channel.check.mjs. Every named export must be a function. */
+/** A copy of the research defaults, for channel-backtest.mjs to build variants from. */
+function channelParamDefaults() { return { ...CHANNEL_PARAM_DEFAULTS }; }
+
+/* For channel.check.mjs and channel-backtest.mjs. Every named export must be a function. */
 export { swingChannel, channelRead, channelBarsFromChart, channelAdx, channelStoch, channelCci,
          channelMacdHist, channelPctB, channelTouches,
-         channelRailBar, channelStretch };
+         channelRailBar, channelStretch, channelParamDefaults };
 
 /* Yahoo v7 spark: close-only series for many symbols per request (max 20).
  * Far cheaper than one v8 chart call per symbol. Returns Map<symbol, closes[]>.
