@@ -14846,10 +14846,20 @@ const chanScanKey = d => `chanscan:${d}`;
    The enrichment cap takes the rows with the fewest of these. */
 const CHANSCAN_STRUCTURAL = ['touches', 'tilt', 'void'];
 
+/* The settled-bar window, in PT minutes of the day: 14:00 for 30 minutes, i.e. the
+   2:00pm branch's `h === 14 && m < 30`. ONE definition, read by the cron dispatch
+   (`chanScanDueAt`) and by the manual route's cutoff (`chanScanManualGate`, which
+   refuses before the window's START), so the two cannot drift. */
+const CHANSCAN_WINDOW_START_MIN = 14 * 60;
+const CHANSCAN_WINDOW_LEN_MIN   = 30;
+
 /** True in exactly the 2:00pm PT settled-bar branch's window (`h === 14 && m < 30`).
  *  Dispatched beside the branch chain, not inside it (see scheduled()); the check
  *  pins that the two windows are the same on every quarter-hour of the day. */
-function chanScanDueAt(h, m) { return h === 14 && m < 30; }
+function chanScanDueAt(h, m) {
+  const t = h * 60 + m;
+  return t >= CHANSCAN_WINDOW_START_MIN && t < CHANSCAN_WINDOW_START_MIN + CHANSCAN_WINDOW_LEN_MIN;
+}
 
 /** One screener page through goldenCrossUniverse's POST and 401/403 forced retry
  *  (`yahooScreenerPost`), with this scan's own query. */
@@ -15199,35 +15209,38 @@ async function handleChannelScan(origin, env) {
    nothing: it goes through `collectChannelScan`, so `chanscansweep:last` is
    respected and a second run the same PT day is deduped and says so.
 
-   REFUSED ON A TRADING DAY BEFORE 4:00pm ET (decision 2026-12-19). A run on a
-   still-forming session would write the day's record and stamp it, and the 2:00pm
-   PT settled-bar firing would then skip the day. The test is on the ET date and
-   ET clock, so a late-evening PT run (already the next ET day) is judged on that
-   day. A weekend or NYSE-holiday run is allowed: it writes `chanscan:{that PT
-   date}` and stamps that date, so the next trading day's firing, on a later date,
-   is not deduped. Its bars end at the last completed session (Yahoo has no bar for
-   a closed day) and its price is that session's regularMarketPrice. */
+   REFUSED ON A TRADING DAY BEFORE THE SETTLED-BAR WINDOW OPENS, 2:00pm PT
+   (`CHANSCAN_WINDOW_START_MIN`, the start of the window `chanScanDueAt` tests).
+   Decision 2026-12-19, replacing a 4:00pm ET cut the same day: a run between the
+   close and 2:00pm PT stamped the day, so the settled 2:00pm firing skipped and an
+   earlier reading stood in for it. The PT date, weekday and clock are read exactly
+   as scheduled() reads them, and the trading-day test is the cron gate's own
+   `tradingDayStatus`. A weekend or NYSE-holiday run is allowed: it writes
+   `chanscan:{that PT date}` and stamps that date, so the next trading day's
+   firing, on a later date, is not deduped. Its bars end at the last completed
+   session (Yahoo has no bar for a closed day) and its price is that session's
+   regularMarketPrice. */
 function chanScanManualGate(nowMs) {
-  const et = new Date(new Date(nowMs).toLocaleString('en-US', { timeZone: 'America/New_York' }));
-  const { iso: etIso, dow: etDow } = ptParts(et);   // reads the Date's own fields; ET here
-  const day = tradingDayStatus(etIso, etDow);
-  const etMin = etMinutesOfDay(nowMs);
-  const todayPt = ptDate(new Date(nowMs));
-  const etClock = etMin == null ? '?' : `${String(Math.floor(etMin / 60)).padStart(2, '0')}:${String(etMin % 60).padStart(2, '0')}`;
-  if (day.open && (etMin == null || etMin < 16 * 60)) {
-    return { ok: false, todayPt, etDate: etIso, etClock, tradingDay: true,
-      reason: `refused: ${etIso} is a trading day and it is ${etClock} ET, before the 4:00pm ET close. `
-        + 'A scan now would read a forming session and stamp the day, so the 2:00pm PT scheduled scan would skip it. '
+  const pt = new Date(new Date(nowMs).toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }));
+  const { iso: todayPt, dow } = ptParts(pt);       // the same reading scheduled() makes
+  const day = tradingDayStatus(todayPt, dow);
+  const ptMin = pt.getHours() * 60 + pt.getMinutes();
+  const hhmm = t => `${String(Math.floor(t / 60)).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`;
+  const ptClock = hhmm(ptMin);
+  if (day.open && ptMin < CHANSCAN_WINDOW_START_MIN) {
+    return { ok: false, todayPt, ptClock, tradingDay: true,
+      reason: `refused: ${todayPt} is a trading day and it is ${ptClock} PT, before the settled-bar window opens at `
+        + `${hhmm(CHANSCAN_WINDOW_START_MIN)} PT. A scan now would stamp the day and the scheduled scan would skip it. `
         + 'Nothing was fetched, written or stamped.' };
   }
-  return { ok: true, todayPt, etDate: etIso, etClock, tradingDay: day.open, reason: null };
+  return { ok: true, todayPt, ptClock, tradingDay: day.open, reason: null };
 }
 
 /** The route's work once the token has passed. Returns the stats block and the row
  *  count, never the rows (GET /api/channel/scan serves those). */
 async function handleAdminChannelScan(env, nowMs = Date.now()) {
   const gate = chanScanManualGate(nowMs);
-  const base = { ptDate: gate.todayPt, key: chanScanKey(gate.todayPt), etDate: gate.etDate, etClock: gate.etClock };
+  const base = { ptDate: gate.todayPt, key: chanScanKey(gate.todayPt), ptClock: gate.ptClock, tradingDay: gate.tradingDay };
   if (!gate.ok) {
     return new Response(JSON.stringify({ ok: false, refused: true, deduped: false, ...base, reason: gate.reason }),
       { status: 409, headers: { 'Content-Type': JSON_CT } });

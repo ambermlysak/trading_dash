@@ -1270,7 +1270,7 @@ GET|POST|DELETE /api/analysis/:t   Per-ticker Claude verdict cache. GET normalis
 POST /api/admin/refresh-daily      Bearer-token gated (admin:token in KV)
 POST /api/admin/refresh-midday     Bearer-token gated
 POST /api/admin/channel-scan       Bearer-token gated; manual run of the 2:00pm channel scan, deduped
-                                   by chanscansweep:last, 409 on a trading day before 4:00pm ET
+                                   by chanscansweep:last, 409 on a trading day before 2:00pm PT (the window start)
 ```
 
 ---

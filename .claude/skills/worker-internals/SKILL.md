@@ -81,7 +81,9 @@ GET  /api/channel/scan            Off-watchlist confirmed channel turns (chansca
 POST /api/admin/channel-scan      Manual run of the scan. Bearer-token gated (admin:token), awaited,
                                   like refresh-daily/-midday, but deletes nothing: chanscansweep:last
                                   is respected (200 deduped:true, says so). 409 on a trading day
-                                  before 4:00pm ET (ET date and clock), nothing fetched or stamped.
+                                  before 2:00pm PT, the settled-bar window's start
+                                  (CHANSCAN_WINDOW_START_MIN, shared with chanScanDueAt; PT date
+                                  and clock as scheduled() reads them), nothing fetched or stamped.
                                   Returns stats + rowCount, never the rows. A weekend/holiday run
                                   writes chanscan:{that PT date} and stamps that date
 GET  /api/income/list             The saved income sleeve (income:tickers), origin-gated

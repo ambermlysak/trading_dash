@@ -141,15 +141,20 @@ a 2:00pm firing, which it shares with three jobs.
 **A manual run, `POST /api/admin/channel-scan`** (added the same day). Wired like `refresh-daily` and
 `refresh-midday`: the bearer check against `admin:token`, the job awaited in the request. Unlike them
 it deletes nothing, so `chanscansweep:last` dedups a second run the same PT day, and the response
-says so. **It refuses (409) on a trading day before 4:00pm ET**, judged on the ET date and clock, because
-a forming-session run would stamp the day and the 2:00pm PT settled-bar firing would skip it. A
-weekend or holiday run writes `chanscan:{that PT date}`, reads bars that end at the last completed
-session, and stamps its own date, so the next trading day's firing is not deduped. **Known
-consequence of the 4:00pm ET cut:** a run between 1:00 and 2:00pm PT on a trading day is allowed and
-stamps the day, so that day's 2:00pm firing skips and the manual run's record stands. The response
+says so. **It refuses (409) on a trading day before the settled-bar window opens, 2:00pm PT**, and
+fetches, writes and stamps nothing. The cutoff is `CHANSCAN_WINDOW_START_MIN`, the same constant
+`chanScanDueAt` reads, so the route and the cron dispatch cannot drift; the PT date, weekday and
+clock are read as `scheduled()` reads them, and the trading-day test is the cron gate's own
+`tradingDayStatus`. **The first cut was 4:00pm ET, replaced the same day:** 4:00pm ET is 1:00pm PT, so
+a run between 1:00 and 2:00pm PT was allowed and stamped the day, and that day's 2:00pm firing then
+skipped and an earlier reading stood in for the settled one. A weekend or holiday run is unchanged:
+it writes `chanscan:{that PT date}`, reads bars that end at the last completed session, and stamps
+its own date, so the next trading day's firing is not deduped. **A run inside the window itself
+(14:00–14:29 PT) can overlap the scheduled firing**; both read the stamp before either writes it, so
+both may scan, each rewriting the same key whole. The response
 carries `stats` and `rowCount`, never the rows. It is the only run whose `_instr` measures the scan alone.
 
-**Checks:** `chanscan.check.mjs`, 83 comparisons at build (86 after the walk-back change, 95 after the evidence fields, 115 after the manual run), offline on a fixed clock, so its floor is its count. Its
+**Checks:** `chanscan.check.mjs`, 83 comparisons at build (86 after the walk-back change, 95 after the evidence fields, 115 after the manual run, 122 after the cutoff moved to 2:00pm PT), offline on a fixed clock, so its floor is its count. Its
 `--dry-run <watchlist.json>` reads 60 live names with an in-memory KV and has **not been run**.
 
 ## The channel detector's indicator settings match the charts — 2026-12-18

@@ -486,21 +486,46 @@ console.log('\n§12 THE MANUAL RUN: POST /api/admin/channel-scan');
   r = await at('2026-12-19T10:00:00-08:00', kv({ ...CRUMB, 'watchlist:tickers': WATCH }), `Bearer ${TOKEN}`);
   row('no admin:token in KV: 401', r.status, 401);
 
-  // A trading day before the 4:00pm ET close: Thursday 2026-12-17, 12:00 ET.
-  env = mkEnv(); ext = 0;
-  r = await at('2026-12-17T12:00:00-05:00', env, `Bearer ${TOKEN}`);
+  /* A trading day before the settled-bar window opens at 2:00pm PT: Thursday
+     2026-12-17. 1:30pm PT is AFTER the 4:00pm ET close, the gap the old cut left. */
+  const refusedAt = async (iso, label) => {
+    const e = mkEnv(); ext = 0;
+    const x = await at(iso, e, `Bearer ${TOKEN}`);
+    row(`${label}: 409, refused, with a reason`, `${x.status}/${x.body.refused}/${/before the settled-bar window opens at 14:00 PT/.test(x.body.reason)}`, '409/true/true');
+    row(`  nothing fetched, written or stamped`, `${ext}/${chanPuts(e).length}/${e.store.has('chanscansweep:last')}`, '0/0/false');
+    return x;
+  };
+  r = await refusedAt('2026-12-17T13:30:00-08:00', 'trading day 1:30pm PT (after the ET close)');
   console.log(`     ${r.body.reason}`);
-  row('trading day 12:00 ET: 409, refused, with a reason', `${r.status}/${r.body.refused}/${/before the 4:00pm ET close/.test(r.body.reason)}`, '409/true/true');
-  row('  nothing fetched, written or stamped', `${ext}/${chanPuts(env).length}/${env.store.has('chanscansweep:last')}`, '0/0/false');
-  r = await at('2026-12-17T15:59:00-05:00', mkEnv(), `Bearer ${TOKEN}`);
-  row('  15:59 ET still refused', r.status, 409);
-  /* PT evening, already the next ET day: judged on that ET day (a trading Friday
-     at 00:30 ET is before its close). */
-  r = await at('2026-12-17T21:30:00-08:00', mkEnv(), `Bearer ${TOKEN}`);
-  row('  21:30 PT Thu = 00:30 ET Fri: judged on Friday, refused', `${r.status}/${r.body.etDate}`, '409/2026-12-18');
+  await refusedAt('2026-12-17T09:00:00-08:00', 'trading day 9:00am PT');
+  r = await at('2026-12-17T13:59:00-08:00', mkEnv(), `Bearer ${TOKEN}`);
+  row('  13:59 PT still refused', r.status, 409);
   env = mkEnv();
-  r = await at('2026-12-17T16:30:00-05:00', env, `Bearer ${TOKEN}`);
-  row('trading day 16:30 ET: runs, writes that PT date', `${r.status}/${r.body.deduped}/${r.body.key}/${env.store.has('chanscan:2026-12-17')}`, '200/false/chanscan:2026-12-17/true');
+  r = await at('2026-12-17T14:00:00-08:00', env, `Bearer ${TOKEN}`);
+  row('trading day 2:00pm PT: runs, writes that PT date', `${r.status}/${r.body.deduped}/${r.body.key}/${env.store.has('chanscan:2026-12-17')}`, '200/false/chanscan:2026-12-17/true');
+  r = await at('2026-12-17T21:30:00-08:00', mkEnv(), `Bearer ${TOKEN}`);
+  row('  21:30 PT Thu: judged on the PT date, after the window, runs', `${r.status}/${r.body.ptDate}`, '200/2026-12-17');
+  r = await at('2026-12-25T10:00:00-08:00', mkEnv(), `Bearer ${TOKEN}`);
+  row('NYSE holiday (Christmas) 10:00 PT: runs, unchanged', `${r.status}/${r.body.tradingDay}/${r.body.key}`, '200/false/chanscan:2026-12-25');
+
+  // One definition of the window, read by both the dispatch and the cutoff.
+  {
+    const src = fs.readFileSync(new URL('./worker.js', import.meta.url), 'utf8');
+    const grab = name => src.slice(src.indexOf(`function ${name}(`), src.indexOf('\n}\n', src.indexOf(`function ${name}(`)));
+    const start = Number(src.match(/const CHANSCAN_WINDOW_START_MIN\s*=\s*(\d+)\s*\*\s*60;/)?.[1]);
+    row('window start from source, in PT hours', start, 14);
+    row('chanScanDueAt and chanScanManualGate both read CHANSCAN_WINDOW_START_MIN',
+        `${grab('chanScanDueAt').includes('CHANSCAN_WINDOW_START_MIN')}/${grab('chanScanManualGate').includes('CHANSCAN_WINDOW_START_MIN')}`, 'true/true');
+    row('  and neither repeats the literal hour', /h === 14|14 \* 60|16 \* 60/.test(grab('chanScanDueAt') + grab('chanScanManualGate')), false);
+    let agree = 0, n = 0;
+    for (let mins = 0; mins < 24 * 60; mins += 15) {
+      n++;
+      const iso = `2026-12-17T${String(Math.floor(mins / 60)).padStart(2, '0')}:${String(mins % 60).padStart(2, '0')}:00-08:00`;
+      const allowed = W.chanScanManualGate(Date.parse(iso)).ok;
+      if (allowed === (mins >= start * 60)) agree++;
+    }
+    row('trading day: the gate allows from the window start on every quarter-hour', `${agree}/${n}`, '96/96');
+  }
 
   // A weekend run: Saturday 2026-12-19, 10:00 PT.
   env = mkEnv(); ext = 0;
@@ -536,4 +561,4 @@ console.log('\n§12 THE MANUAL RUN: POST /api/admin/channel-scan');
 }
 
 globalThis.fetch = realFetch;
-process.exit(reportVerdict({ label: 'channel scan', comparisons: t.comparisons, failures: t.failures, minComparisons: 115 }));
+process.exit(reportVerdict({ label: 'channel scan', comparisons: t.comparisons, failures: t.failures, minComparisons: 122 }));
