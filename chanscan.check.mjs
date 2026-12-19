@@ -237,13 +237,26 @@ console.log('\n§1  THE UNIVERSE: paging and every gate');
   row('removed on the rows: no $-volume / under the floor', [u.removed['no-dollar-volume'], u.removed['dollar-volume']], [EX.noAvg, EX.lowDv]);
   row('eligible = the good names', u.eligible, GOOD);
   row('exchange term was in the query', u.exchangeInQuery, true);
+  row('  and honoured (nothing removed on the rows)', u.exchangeHonoured, true);
   row('universe complete', u.complete, true);
 
-  for (const [mode, label, inQuery] of [['ignore', 'ignored by the screener', true], ['reject', 'refused with a 400', false]]) {
+  /* stats.rowFields: every field on any returned row, listed ONCE at the top of
+     stats. The fixture's rows carry neither `sector` nor `shortName`, and two lack
+     the 3-month average volume, so the missing counts are known in advance. */
+  console.log(`     rowFields: ${JSON.stringify(S1.rowFields)}`);
+  row('rowFields: the fixture row shape, sorted', S1.rowFields,
+      ['averageDailyVolume3Month', 'exchange', 'longName', 'marketCap', 'quoteType', 'regularMarketPrice', 'symbol']);
+  row('  listed once: not repeated in the universe block', 'rowFields' in u || 'rowFieldsMissing' in u, false);
+  row('rowFieldsMissing: sector / shortName / 3-month avg volume / symbol',
+      [S1.rowFieldsMissing.sector, S1.rowFieldsMissing.shortName, S1.rowFieldsMissing.averageDailyVolume3Month, S1.rowFieldsMissing.symbol],
+      [passQuery, passQuery, EX.noAvg, 0]);
+
+  for (const [mode, label, inQuery, honoured] of [['ignore', 'ignored by the screener', true, false], ['reject', 'refused with a 400', false, null]]) {
     install({ rows: U, types: {}, exch: mode });
     const r = await scan(kv({ ...CRUMB, 'watchlist:tickers': WATCH }), { dryRun: { maxNames: 4, watchlist: WATCH } });
     const x = r.stats.universe;
     row(`exchange term ${label}: in query / removed on rows`, `${x.exchangeInQuery}/${x.removed.exchange}`, `${inQuery}/${EX.otc}`);
+    row(`  exchangeHonoured`, x.exchangeHonoured, honoured);
     row(`  eligible unchanged`, x.eligible, GOOD);
     row(`  complete`, x.complete, true);
   }
@@ -326,6 +339,26 @@ console.log('\n§6  THE RECORD AND THE STAMP');
   console.log(`     _instr: ext ${stored.stats._instr.extFetches} · bindings ${stored.stats._instr.bindingOps} (the KV stub is not wrapped) · stub calls ${EXT1}`);
   row('external calls = 3 counts + 3 pages + 200 charts + 2×25 enrichment', EXT1, 3 + 3 + 200 + 50);
   row('_instr extFetches agrees with the stub', stored.stats._instr.extFetches, EXT1);
+  const { ranAt, finishedAt, wallMs } = stored.stats;
+  console.log(`     wall: ranAt ${ranAt} · finishedAt ${finishedAt} · wallMs ${wallMs}`);
+  row('wall time recorded: wallMs = finishedAt − ranAt, a whole number ≥ 0',
+      Number.isInteger(wallMs) && wallMs >= 0 && Date.parse(finishedAt) - Date.parse(ranAt) === wallMs, true);
+
+  /* The `ran:` line is the log half of the first-run evidence: one fresh run in its
+     own KV, console.log captured for its length only. */
+  install(W1);
+  const lines = [], realLog = console.log;
+  console.log = (...a) => lines.push(a.join(' '));
+  let R6;
+  try { R6 = await scan(kv({ ...CRUMB, 'watchlist:tickers': WATCH })); } finally { console.log = realLog; }
+  const ran = lines.find(l => l.startsWith(`[chanscan] ${TODAY} · ran:`)) || '';
+  console.log(`     ${ran}`);
+  const i6 = R6.stats._instr;
+  row('ran line: universe / scanned / unscanned (capped) / turned / kept',
+      /universe 515 · scanned 200 · unscanned 315 \(capped\) · turned 30 · kept 28 · complete true/.test(ran), true);
+  row('ran line: wall time and capCost from the record',
+      ran.includes(`wall ${(R6.stats.wallMs / 1000).toFixed(1)}s`)
+      && ran.includes(`capCost ${i6.capCost} (ext ${i6.extFetches} · bind ${i6.bindingOps} · invocation ${i6.invocationCapCost})`), true);
 }
 
 console.log('\n§7  DEDUP: a second run the same day');
@@ -425,4 +458,4 @@ console.log('\n§11 DISPATCH: the 2:00pm PT settled-bar window');
 }
 
 globalThis.fetch = realFetch;
-process.exit(reportVerdict({ label: 'channel scan', comparisons: t.comparisons, failures: t.failures, minComparisons: 86 }));
+process.exit(reportVerdict({ label: 'channel scan', comparisons: t.comparisons, failures: t.failures, minComparisons: 95 }));

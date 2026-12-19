@@ -130,7 +130,15 @@ equal to the branch's `h === 14 && m < 30` on every quarter-hour (`chanscan.chec
 enriched; the offline check counts 256 external calls at a 528-row universe. The 2:00pm branch
 derives to ≈ 248 today and ≈ 511 with the scan, every input but market-mood's 19 unmeasured.
 
-**Checks:** `chanscan.check.mjs`, 83 comparisons at build (86 after the walk-back change), offline on a fixed clock, so its floor is its count. Its
+**The first run is the measurement Step 0 could not make** (added the same day). Every record now carries
+`stats.rowFields` (every screener-row field seen, listed once) and `stats.rowFieldsMissing` (rows
+lacking each field the scan reads), `stats.universe.exchangeHonoured` (true / false / null if the
+term was dropped), and `wallMs`/`finishedAt` beside `ranAt`; the `ran:` log line prints wall time
+and capCost. With the counts, page sizes, per-gate removals, scanned/unscanned and chart failures
+by status already there, a record answers every Step 0 question. Its `_instr` is an upper bound on
+a 2:00pm firing, which it shares with three jobs.
+
+**Checks:** `chanscan.check.mjs`, 83 comparisons at build (86 after the walk-back change, 95 after the evidence fields), offline on a fixed clock, so its floor is its count. Its
 `--dry-run <watchlist.json>` reads 60 live names with an in-memory KV and has **not been run**.
 
 ## The channel detector's indicator settings match the charts — 2026-12-18

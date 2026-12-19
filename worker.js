@@ -14886,6 +14886,13 @@ async function chanScanUniverse(env) {
     removed: { 'market-cap': null, price: null, 'exchange-query': null,
                shape: 0, duplicate: 0, exchange: 0, 'no-dollar-volume': 0, 'dollar-volume': 0 },
     eligible: 0, complete: true, reason: null,
+    /* What Step 0 could not measure, recorded on every run. `rowFields` is every
+       field seen on any returned row, sorted; `rowFieldsMissing` counts the rows
+       lacking each field THIS SCAN READS. Both are hoisted to the top of the job's
+       stats. `exchangeHonoured`: true when the term was in the query and the client
+       filter removed nothing, false when it removed rows, null when the term was
+       dropped after a 400. */
+    rowFields: null, rowFieldsMissing: null, exchangeHonoured: null,
   };
 
   /* Per-gate removals inside the query: the screener's own `total` with the gates
@@ -14931,6 +14938,14 @@ async function chanScanUniverse(env) {
     }
   }
   stats.returned = raw.length;
+  const fieldSet = new Set();
+  const missing = Object.fromEntries(CHANSCAN_ROW_FIELDS_READ.map(f => [f, 0]));
+  for (const q of raw) {
+    if (q && typeof q === 'object') for (const k of Object.keys(q)) fieldSet.add(k);
+    for (const f of CHANSCAN_ROW_FIELDS_READ) if (q?.[f] == null) missing[f]++;
+  }
+  stats.rowFields = [...fieldSet].sort();
+  stats.rowFieldsMissing = missing;
   stats.removed['exchange-query'] = stats.exchangeInQuery ? diff(stats.counts.price, stats.screenerTotal) : null;
 
   const seen = new Set(), rows = [];
@@ -14947,12 +14962,16 @@ async function chanScanUniverse(env) {
     rows.push({ ticker, name: q.longName || q.shortName || null, exchange: q.exchange,
       quoteType: q.quoteType ?? null, marketCap: num(q.marketCap), dollarVol, sector: q.sector ?? null });
   }
+  stats.exchangeHonoured = stats.exchangeInQuery ? stats.removed.exchange === 0 : null;
   // Market-cap order is the contract the cap relies on, so it is not left to the screener.
   rows.sort((a, b) => (b.marketCap ?? -1) - (a.marketCap ?? -1));
   stats.eligible = rows.length;
   return { rows, stats };
 }
 
+// The screener-row fields the scan reads; `stats.rowFieldsMissing` counts rows lacking each.
+const CHANSCAN_ROW_FIELDS_READ = ['symbol', 'exchange', 'quoteType', 'regularMarketPrice',
+  'averageDailyVolume3Month', 'marketCap', 'longName', 'shortName', 'sector'];
 const chanScanStructural = ch => (ch?.confidenceMissing || []).filter(x => CHANSCAN_STRUCTURAL.includes(x.kind)).length;
 
 /**
@@ -14963,6 +14982,7 @@ const chanScanStructural = ch => (ch?.confidenceMissing || []).filter(x => CHANS
  */
 async function collectChannelScan(env, { nowMs = Date.now(), todayPt = ptDate(new Date(nowMs)), dryRun = null } = {}) {
   const mark = instrMark();
+  const startMs = Date.now();
   const tag = `[chanscan] ${todayPt}`;
 
   if (!dryRun) {
@@ -14981,13 +15001,19 @@ async function collectChannelScan(env, { nowMs = Date.now(), todayPt = ptDate(ne
     universe: null, universeSize: null, onWatchlist: null, cap, scanned: 0, unscanned: null,
     fetchFailures: {}, states: {}, nullReasons: 0, turned: 0, enriched: 0, unenriched: 0,
     enrichCapHit: false, droppedOptions: { total: 0, belowOi: 0, noChain: 0, fetchFailed: 0 },
-    enrichFailures: { quoteSummary: 0 }, asOf: etDate, ranAt: new Date().toISOString(), _instr: null,
+    enrichFailures: { quoteSummary: 0 }, asOf: etDate, ranAt: new Date(startMs).toISOString(),
+    finishedAt: null, wallMs: null, rowFields: null, rowFieldsMissing: null, _instr: null,
   };
   const record = { schema: CHANSCAN_SCHEMA, ptDate: todayPt, complete: false, reason: null, capped: false,
     stoppedAt: null, rows: null, stats };
 
   const finish = async () => {
     stats._instr = instrSince(mark, record.complete ? 'complete' : 'incomplete');
+    /* Wall time. In Workers the clock advances only across I/O, which is all this
+       job waits on, so this is the elapsed time the firing spent on it. */
+    const endMs = Date.now();
+    stats.finishedAt = new Date(endMs).toISOString();
+    stats.wallMs = endMs - startMs;
     if (dryRun) return record;
     try {
       await env?.REC_LOG?.put(chanScanKey(todayPt), JSON.stringify(record), { expirationTtl: CHANSCAN_TTL });
@@ -15002,7 +15028,9 @@ async function collectChannelScan(env, { nowMs = Date.now(), todayPt = ptDate(ne
     }
     console.log(`${tag} · ran: universe ${stats.universeSize ?? '?'} · scanned ${stats.scanned} · unscanned `
       + `${stats.unscanned ?? '?'}${record.capped ? ' (capped)' : ''} · turned ${stats.turned} · kept `
-      + `${record.rows?.length ?? 'null'} · complete ${record.complete}${record.reason ? ` · ${record.reason}` : ''}`);
+      + `${record.rows?.length ?? 'null'} · complete ${record.complete} · wall ${(stats.wallMs / 1000).toFixed(1)}s · `
+      + `capCost ${stats._instr?.capCost ?? '?'} (ext ${stats._instr?.extFetches ?? '?'} · bind ${stats._instr?.bindingOps ?? '?'}`
+      + ` · invocation ${stats._instr?.invocationCapCost ?? '?'})${record.reason ? ` · ${record.reason}` : ''}`);
     return record;
   };
 
@@ -15019,6 +15047,10 @@ async function collectChannelScan(env, { nowMs = Date.now(), todayPt = ptDate(ne
   try { uni = await chanScanUniverse(env); }
   catch (e) { uni = { rows: null, stats: { complete: false, reason: `universe threw — ${e.message}` } }; }
   stats.universe = uni.stats;
+  // Listed once, at the top of stats; the universe block does not repeat them.
+  stats.rowFields = uni.stats.rowFields ?? null;
+  stats.rowFieldsMissing = uni.stats.rowFieldsMissing ?? null;
+  delete uni.stats.rowFields; delete uni.stats.rowFieldsMissing;
   if (!uni.rows) { record.reason = `universe unavailable: ${uni.stats.reason}`; return finish(); }
 
   const off = uni.rows.filter(r => !excluded.has(r.ticker));
