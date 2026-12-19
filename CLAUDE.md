@@ -313,7 +313,7 @@ sends `Origin: null`, which the Worker rejects along with every other absent ori
 Serve over http locally (`npx http-server -p 8123`); `http://localhost:*` and
 `http://127.0.0.1:*` are allowlisted.
 
-There is no build step. **Twenty-one check scripts** (`*.check.mjs`) cover `worker.js`.
+There is no build step. **Twenty-two check scripts** (`*.check.mjs`) cover `worker.js`.
 Every one **prints computed vs expected** rather than asserting, and extracts what it
 tests **from `worker.js` by source**, because every named export there must be a
 function or `workerd` refuses to boot. **`longarch` and `printtape` also IMPORT the
@@ -325,10 +325,10 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 of saved Yahoo chart responses it also prints each one's full block.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
-144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 603 / 307** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 603 / 307 / 83** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan / channel — **3,821** (channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
+printtape / postopen / plan / channel / chanscan — **3,904** (chanscan 83 new on 2026-12-19, offline on a fixed clock, so its floor IS its fixed count; channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
 80 → 108 → 111 → 113 → 116 the same day, its new §8 importing the default export to drive the real batch
 and analysis handlers; the last full run that day observed 3,584 with 3 failing, all
@@ -560,7 +560,7 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
 
 **Prefix discipline — a scanned prefix must not read a sibling as a ticker**
 
-- `ivsweep:last` outside `iv:`, `top3sweep:last` outside `top3:`, `morningrows:last`
+- `ivsweep:last` outside `iv:`, `top3sweep:last` outside `top3:`, `chanscansweep:last` outside `chanscan:`, `morningrows:last`
   outside every scanned prefix, `printtapeday:` outside `printtape:`
 - Income rows are **`incomerow:`**, never `income:`; `longarch:` and `long:` are
   **disjoint**, which is why the archive is not `long:{TICKER}:{DATE}`
@@ -817,6 +817,22 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
   became a realised 0.65–0.81, because losses run past the void level. **`EXCLUDE` in
   the script keeps SNDK out of every pooled figure** until its price history is explained.
   The method, the tables and the honesty caveats are in `docs/history.md`.
+- **THE OFF-WATCHLIST SCAN (`chanscan:{PT-date}`, `GET /api/channel/scan`, 2026-12-19, not
+  deployed, has never fired).** Once a trading day in the 2:00pm PT settled-bar window it reads
+  every universe name NOT on `watchlist:tickers` through the same `channelRead` (default params,
+  the clock passed in, no rating) and keeps `turn_confirmed` only. **The universe is a
+  size-and-liquidity screen, not an index constituent list**: the crumb-authed screener with
+  Radar's gates, paged, never `goldenCrossUniverse`'s `most_actives` fallback or its watchlist
+  union. **`CHANSCAN_MAX_NAMES` caps the scan, the first that many in market-cap order after the
+  watchlist is removed, and RAISING IT IS MY DECISION, made after I have seen the stats and
+  `_instr` of at least two clean scheduled runs.** It is the safety check standing in for the
+  per-name cost Step 0 could not measure (Yahoo 429'd it twice). A capped record says
+  `capped: true` with `stats.unscanned`, so it never reads as a full scan. **`rows: []` on a
+  complete record is a finding; `rows: null` is a refusal or an unreadable universe.** It is
+  dispatched BESIDE the branch chain on `chanScanDueAt`, which equals the 2:00pm branch's window
+  (`chanscan.check` §11), so the branch's job table stays the three jobs `longarch` §6c asserts.
+  Its stamp is `chanscansweep:last`, set only on a complete scan. Cost, gates, record shape: the
+  `worker-internals` skill; the design decisions: `docs/history.md`.
 **Earnings session timing** (`earningsTs`, `earningsSession` — `bmo`|`amc`|`unknown`,
 **never null** — and `earningsIsEstimate`) **decides a DEADLINE, not a label**: a wrong
 answer moves a deadline by a whole session. The order in `earningsTimingFrom` is

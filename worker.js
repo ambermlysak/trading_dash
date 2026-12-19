@@ -14120,6 +14120,29 @@ async function handleScanner(searchParams, origin, env, ctx, request) {
  * ─────────────────────────────────────────────────────────────────────────── */
 const GOLDEN_UNIVERSE_SIZE = 250;
 
+/** The crumb-authed custom-screener POST, with the forced 401/403 re-acquisition.
+ *  Shared by goldenCrossUniverse and the channel scan's universe, so the two cannot
+ *  drift and there is one re-acquisition site, not two. Returns the Response. */
+async function yahooScreenerPost(env, body) {
+  const make = async (crumb, cookie) => {
+    const headers = { ...YAHOO_HEADERS, 'Content-Type': 'application/json' };
+    if (cookie) headers['Cookie'] = cookie;
+    return fetch(
+      `https://query2.finance.yahoo.com/v1/finance/screener?crumb=${encodeURIComponent(crumb)}&formatted=true&lang=en-US&region=US`,
+      { method: 'POST', headers, body: JSON.stringify(body) },
+    );
+  };
+  let { crumb, cookie } = await getYahooCrumb(env);
+  let r = await make(crumb, cookie);
+  // Forced — same reason as yahooAuth's: without it this re-reads the dead crumb.
+  if (r.status === 401 || r.status === 403) {
+    _crumbCache = null;
+    ({ crumb, cookie } = await getYahooCrumb(env, { force: true }));
+    r = await make(crumb, cookie);
+  }
+  return r;
+}
+
 async function goldenCrossUniverse(env) {
   const symbols = new Set();
   let source = 'screener';
@@ -14139,22 +14162,7 @@ async function goldenCrossUniverse(env) {
       },
       userId: '', userIdType: 'guid',
     };
-    const make = async (crumb, cookie) => {
-      const headers = { ...YAHOO_HEADERS, 'Content-Type': 'application/json' };
-      if (cookie) headers['Cookie'] = cookie;
-      return fetch(
-        `https://query2.finance.yahoo.com/v1/finance/screener?crumb=${encodeURIComponent(crumb)}&formatted=true&lang=en-US&region=US`,
-        { method: 'POST', headers, body: JSON.stringify(body) },
-      );
-    };
-    let { crumb, cookie } = await getYahooCrumb(env);
-    let r = await make(crumb, cookie);
-    // Forced — same reason as yahooAuth's: without it this re-reads the dead crumb.
-    if (r.status === 401 || r.status === 403) {
-      _crumbCache = null;
-      ({ crumb, cookie } = await getYahooCrumb(env, { force: true }));
-      r = await make(crumb, cookie);
-    }
+    const r = await yahooScreenerPost(env, body);
     if (r.ok) {
       const d = await r.json();
       for (const q of (d?.finance?.result?.[0]?.quotes || [])) {
@@ -14774,6 +14782,384 @@ async function handleRadar(origin, env, params) {
   }
   return json(radarResponse(built, { cached: false, wantTrail, mark }), 200, origin);
 }
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   CHANNEL SCAN — confirmed channel turns OFF the watchlist, once a trading day.
+   Cron job `channel-scan` (2:00pm PT window) · KV `chanscan:{PT-date}` · GET /api/channel/scan
+
+   NO CLAUDE CALL ANYWHERE. Every row is `channelRead`'s own verdict on the bars,
+   with the default params, the clock passed in, and NO rating: an off-watchlist
+   name has no `analysis:` record, so every kept row grades `moderate` with
+   `verdict` missing. That is the honest grade, not a defect.
+
+   THE UNIVERSE IS A SIZE-AND-LIQUIDITY SCREEN, NOT AN INDEX CONSTITUENT LIST.
+   The crumb-authed custom screener, sorted by market cap and paged until
+   exhausted, with the Radar's gates in the query (region us · EQUITY · market cap
+   > RADAR_MIN_MARKET_CAP · price > RADAR_MIN_PRICE · a major exchange), then the
+   dollar-volume floor on the screener's own `regularMarketPrice ×
+   averageDailyVolume3Month`. No verified constituent source is wired in, and a
+   hand-typed list is the unverifiable constant the Radar's v1 note forbids.
+   It reuses ONLY goldenCrossUniverse's crumb-authed POST and its 401/403 forced
+   retry, lifted into `yahooScreenerPost` so both call one site. Not its query, not its single page, and NEVER its `most_actives`
+   fallback or its watchlist union: a fallback universe would answer a different
+   question under this one's label, and this scan EXCLUDES the watchlist.
+
+   THE EXCHANGE TERM. Whether the screener honours an `exchange` term was never
+   measured (Step 0 met a 429, 2026-12-18/19). So the rows are ALWAYS filtered on
+   SCANNER_MAJOR_EXCHANGES too, and what that removes is counted: a non-zero count
+   with the term in the query means the screener ignored it. A first page refused
+   with a 400 drops the term from the query and says so (`exchangeInQuery: false`).
+
+   CHANSCAN_MAX_NAMES BOUNDS THE SCAN, and is the safety check that replaced the
+   unmeasured per-name cost (decision 2026-12-19). The first CHANSCAN_MAX_NAMES of
+   the universe in market-cap order, AFTER the watchlist names are removed.
+   `capped: true` and `stats.unscanned` say so whenever names were left out, so a
+   capped scan can never read as a full one. RAISING IT IS AMBER'S DECISION, after
+   the stats and `_instr` of at least two clean scheduled runs.
+
+   COST (rule #1), by derivation, since no run has been measured. U = screener
+   rows, S = names scanned (≤ CHANSCAN_MAX_NAMES), T = turned, E = min(T, 25):
+     ext       0–2 crumb (warm 0) + 3 gate counts + ceil(U/250) pages + S charts + 2E
+     bindings  1 stamp get + 1 watchlist get + 0–2 crumb + 1 record put + 0–1 stamp put
+   At S = 200, U ≈ 900, E = 25: 3 + 4 + 200 + 50 = 257 ext + ≤ 6 bindings ≈ 263.
+   It SHARES the 2:00pm invocation with forward-returns, move-series and
+   market-mood, so its `_instr` is an upper bound on the job and a lower bound on
+   the invocation, never a measurement. The universe size has never been measured.
+   ══════════════════════════════════════════════════════════════════════════ */
+const CHANSCAN_SCHEMA                = 1;
+const CHANSCAN_MAX_NAMES             = 200;   // see above: raising it is Amber's decision
+const CHANSCAN_ENRICH_MAX            = 25;    // quoteSummary + option chain, per kept row
+const CHANSCAN_MAX_CONSECUTIVE_FAILS = 8;     // two whole chunks in a row: Yahoo, not the names
+const CHANSCAN_CHUNK                 = 4;     // the batch handler's own chunk size
+const CHANSCAN_PAGE_SIZE             = 250;
+const CHANSCAN_MAX_PAGES             = 20;    // 5,000 rows: a runaway-paging bound, reported if hit
+/* Retention covers a long weekend: a Friday record is still there on a Tuesday after
+   a Monday holiday. Serving is bounded separately, by the walk-back. */
+const CHANSCAN_TTL                   = 5 * 86400;
+const CHANSCAN_SERVE_WALKBACK_DAYS   = 3;     // calendar days before today
+const CHANSCAN_STAMP_KEY             = 'chanscansweep:last';   // OUTSIDE the `chanscan:` prefix
+const chanScanKey = d => `chanscan:${d}`;
+/* The confidenceMissing kinds that describe the CHANNEL, not the calendar or a rating.
+   The enrichment cap takes the rows with the fewest of these. */
+const CHANSCAN_STRUCTURAL = ['touches', 'tilt', 'void'];
+
+/** True in exactly the 2:00pm PT settled-bar branch's window (`h === 14 && m < 30`).
+ *  Dispatched beside the branch chain, not inside it (see scheduled()); the check
+ *  pins that the two windows are the same on every quarter-hour of the day. */
+function chanScanDueAt(h, m) { return h === 14 && m < 30; }
+
+/** One screener page through goldenCrossUniverse's POST and 401/403 forced retry
+ *  (`yahooScreenerPost`), with this scan's own query. */
+async function chanScanScreenerPost(env, operands, size, offset) {
+  const r = await yahooScreenerPost(env, {
+    size, offset, sortField: 'intradaymarketcap', sortType: 'DESC', quoteType: 'EQUITY',
+    query: { operator: 'AND', operands }, userId: '', userIdType: 'guid',
+  });
+  if (!r.ok) return { status: r.status, total: null, quotes: null };
+  const d = await r.json();
+  const res = d?.finance?.result?.[0];
+  return { status: r.status, total: Number.isFinite(res?.total) ? res.total : null,
+           quotes: Array.isArray(res?.quotes) ? res.quotes : null };
+}
+
+/**
+ * The universe, in market-cap order, every gate counted. Returns
+ * `{ rows, stats }`; `rows` is null when the first page could not be read.
+ * `stats.complete` is false when any page failed or the page bound was hit.
+ */
+async function chanScanUniverse(env) {
+  const num = v => (v && typeof v === 'object' ? (v.raw ?? null) : (v ?? null));
+  const G = {
+    region:   { operator: 'eq', operands: ['region', 'us'] },
+    cap:      { operator: 'gt', operands: ['intradaymarketcap', RADAR_MIN_MARKET_CAP] },
+    price:    { operator: 'gt', operands: ['intradayprice', RADAR_MIN_PRICE] },
+    exchange: { operator: 'or', operands: [...SCANNER_MAJOR_EXCHANGES].map(x => ({ operator: 'eq', operands: ['exchange', x] })) },
+  };
+  const stats = {
+    source: 'Yahoo custom screener (crumb-authed), sorted by intradaymarketcap DESC',
+    gates: { minMarketCap: RADAR_MIN_MARKET_CAP, minPrice: RADAR_MIN_PRICE, minDollarVol: RADAR_MIN_DOLLAR_VOL,
+             exchanges: [...SCANNER_MAJOR_EXCHANGES] },
+    exchangeInQuery: true, counts: {}, countReasons: {}, pages: [], screenerTotal: null, returned: 0,
+    removed: { 'market-cap': null, price: null, 'exchange-query': null,
+               shape: 0, duplicate: 0, exchange: 0, 'no-dollar-volume': 0, 'dollar-volume': 0 },
+    eligible: 0, complete: true, reason: null,
+  };
+
+  /* Per-gate removals inside the query: the screener's own `total` with the gates
+     added one at a time, one row each. A failed count is null with its status,
+     never a zero, and never fails the scan. */
+  const steps = [['base', [G.region]], ['market-cap', [G.region, G.cap]], ['price', [G.region, G.cap, G.price]]];
+  for (const [label, ops] of steps) {
+    let r = null;
+    try { r = await chanScanScreenerPost(env, ops, 1, 0); } catch (e) { stats.countReasons[label] = `threw — ${e.message}`; }
+    stats.counts[label] = r?.total ?? null;
+    if (r && r.total == null) stats.countReasons[label] = `HTTP ${r.status}`;
+  }
+  const diff = (a, b) => (a != null && b != null ? a - b : null);
+  stats.removed['market-cap'] = diff(stats.counts.base, stats.counts['market-cap']);
+  stats.removed.price         = diff(stats.counts['market-cap'], stats.counts.price);
+
+  let ops = [G.region, G.cap, G.price, G.exchange];
+  const raw = [];
+  for (let page = 0; page < CHANSCAN_MAX_PAGES; page++) {
+    let r;
+    try { r = await chanScanScreenerPost(env, ops, CHANSCAN_PAGE_SIZE, page * CHANSCAN_PAGE_SIZE); }
+    catch (e) { r = { status: `threw — ${e.message}`, quotes: null }; }
+    if (page === 0 && r.status === 400 && stats.exchangeInQuery) {
+      // The screener refused the exchange term: page without it, filter the rows.
+      stats.exchangeInQuery = false;
+      ops = [G.region, G.cap, G.price];
+      try { r = await chanScanScreenerPost(env, ops, CHANSCAN_PAGE_SIZE, 0); }
+      catch (e) { r = { status: `threw — ${e.message}`, quotes: null }; }
+    }
+    if (!r.quotes) {
+      stats.complete = false;
+      stats.reason = `screener page ${page + 1} failed (${typeof r.status === 'number' ? `HTTP ${r.status}` : r.status})`;
+      if (page === 0) return { rows: null, stats };
+      break;
+    }
+    stats.pages.push(r.quotes.length);
+    if (r.total != null) stats.screenerTotal = r.total;
+    raw.push(...r.quotes);
+    if (r.quotes.length < CHANSCAN_PAGE_SIZE || (r.total != null && raw.length >= r.total)) break;
+    if (page === CHANSCAN_MAX_PAGES - 1) {
+      stats.complete = false;
+      stats.reason = `stopped at CHANSCAN_MAX_PAGES (${CHANSCAN_MAX_PAGES}) with rows still to page`;
+    }
+  }
+  stats.returned = raw.length;
+  stats.removed['exchange-query'] = stats.exchangeInQuery ? diff(stats.counts.price, stats.screenerTotal) : null;
+
+  const seen = new Set(), rows = [];
+  for (const q of raw) {
+    const ticker = String(q?.symbol || '').toUpperCase().trim();
+    if (!REC_SYMBOL_RE.test(ticker) || /[.-](WS|U|R|RT)$/.test(ticker)) { stats.removed.shape++; continue; }
+    if (seen.has(ticker)) { stats.removed.duplicate++; continue; }
+    seen.add(ticker);
+    if (!SCANNER_MAJOR_EXCHANGES.has(q.exchange)) { stats.removed.exchange++; continue; }
+    const price = num(q.regularMarketPrice), avgVol = num(q.averageDailyVolume3Month);
+    if (price == null || avgVol == null) { stats.removed['no-dollar-volume']++; continue; }
+    const dollarVol = Math.round(price * avgVol);
+    if (dollarVol < RADAR_MIN_DOLLAR_VOL) { stats.removed['dollar-volume']++; continue; }
+    rows.push({ ticker, name: q.longName || q.shortName || null, exchange: q.exchange,
+      quoteType: q.quoteType ?? null, marketCap: num(q.marketCap), dollarVol, sector: q.sector ?? null });
+  }
+  // Market-cap order is the contract the cap relies on, so it is not left to the screener.
+  rows.sort((a, b) => (b.marketCap ?? -1) - (a.marketCap ?? -1));
+  stats.eligible = rows.length;
+  return { rows, stats };
+}
+
+const chanScanStructural = ch => (ch?.confidenceMissing || []).filter(x => CHANSCAN_STRUCTURAL.includes(x.kind)).length;
+
+/**
+ * THE JOB. `nowMs` is the clock (the cron passes `event.scheduledTime`); `todayPt`
+ * the PT date it was dispatched under. `dryRun: { maxNames, watchlist }` reads no
+ * stamp and writes nothing, and returns the record; it exists for
+ * `chanscan.check.mjs --dry-run` and nothing else.
+ */
+async function collectChannelScan(env, { nowMs = Date.now(), todayPt = ptDate(new Date(nowMs)), dryRun = null } = {}) {
+  const mark = instrMark();
+  const tag = `[chanscan] ${todayPt}`;
+
+  if (!dryRun) {
+    try {
+      const last = await env?.REC_LOG?.get(CHANSCAN_STAMP_KEY);
+      if (last === todayPt) { console.log(`${tag} · skipped: a complete scan is already stamped for today`); return null; }
+    } catch (_) {}
+  }
+
+  const etDate = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date(nowMs));
+  const etHour = Number(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', hourCycle: 'h23' })
+    .format(new Date(nowMs)));
+  const cap = dryRun?.maxNames ?? CHANSCAN_MAX_NAMES;
+
+  const stats = {
+    universe: null, universeSize: null, onWatchlist: null, cap, scanned: 0, unscanned: null,
+    fetchFailures: {}, states: {}, nullReasons: 0, turned: 0, enriched: 0, unenriched: 0,
+    enrichCapHit: false, droppedOptions: { total: 0, belowOi: 0, noChain: 0, fetchFailed: 0 },
+    enrichFailures: { quoteSummary: 0 }, asOf: etDate, ranAt: new Date().toISOString(), _instr: null,
+  };
+  const record = { schema: CHANSCAN_SCHEMA, ptDate: todayPt, complete: false, reason: null, capped: false,
+    stoppedAt: null, rows: null, stats };
+
+  const finish = async () => {
+    stats._instr = instrSince(mark, record.complete ? 'complete' : 'incomplete');
+    if (dryRun) return record;
+    try {
+      await env?.REC_LOG?.put(chanScanKey(todayPt), JSON.stringify(record), { expirationTtl: CHANSCAN_TTL });
+    } catch (e) {
+      console.error(`${tag} · !! CHANSCAN-WRITE-FAILED !! ${e.message}. Not stamping, so the next firing retries.`);
+      return record;
+    }
+    /* A PARTIAL RUN WRITES BUT DOES NOT STAMP: the record is rewritten whole by the
+       retry, so the 14:15 firing replaces it rather than duplicating it. */
+    if (record.complete) {
+      try { await env?.REC_LOG?.put(CHANSCAN_STAMP_KEY, todayPt, { expirationTtl: 2 * 86400 }); } catch (_) {}
+    }
+    console.log(`${tag} · ran: universe ${stats.universeSize ?? '?'} · scanned ${stats.scanned} · unscanned `
+      + `${stats.unscanned ?? '?'}${record.capped ? ' (capped)' : ''} · turned ${stats.turned} · kept `
+      + `${record.rows?.length ?? 'null'} · complete ${record.complete}${record.reason ? ` · ${record.reason}` : ''}`);
+    return record;
+  };
+
+  // The exclusion set first: with no watchlist the scan cannot be "off-watchlist".
+  let excluded;
+  if (dryRun) excluded = new Set((dryRun.watchlist || []).map(t => String(t).toUpperCase().trim()));
+  else {
+    const ex = await radarExclusionSet(env);
+    if (!ex.set) { record.reason = `scan refused, no watchlist exclusion set — ${ex.reason}`; return finish(); }
+    excluded = ex.set;
+  }
+
+  let uni;
+  try { uni = await chanScanUniverse(env); }
+  catch (e) { uni = { rows: null, stats: { complete: false, reason: `universe threw — ${e.message}` } }; }
+  stats.universe = uni.stats;
+  if (!uni.rows) { record.reason = `universe unavailable: ${uni.stats.reason}`; return finish(); }
+
+  const off = uni.rows.filter(r => !excluded.has(r.ticker));
+  stats.onWatchlist = uni.rows.length - off.length;
+  stats.universeSize = off.length;
+  const list = off.slice(0, cap);
+  stats.unscanned = off.length - list.length;
+  record.capped = stats.unscanned > 0;
+
+  const kept = [];
+  let consecutive = 0, stopped = null;
+  for (let i = 0; i < list.length && !stopped; i += CHANSCAN_CHUNK) {
+    const chunk = list.slice(i, i + CHANSCAN_CHUNK);
+    const res = await allSettledCounted(chunk.map(r =>
+      yahoo(`/v8/finance/chart/${encodeURIComponent(r.ticker)}`, '?range=3mo&interval=1d')), 'chanscan:charts');
+    for (let k = 0; k < chunk.length; k++) {
+      const row = chunk[k], r = res[k];
+      const result = r.status === 'fulfilled' ? r.value?.chart?.result?.[0] : null;
+      if (!result) {
+        const msg = r.status === 'rejected' ? (r.reason?.message || String(r.reason)) : 'no chart result';
+        const why = /^Yahoo (\d{3})$/.test(msg) ? `http-${msg.slice(6)}` : r.status === 'rejected' ? 'threw' : 'no-result';
+        stats.fetchFailures[why] = (stats.fetchFailures[why] || 0) + 1;
+        stats.scanned++;
+        if (++consecutive >= CHANSCAN_MAX_CONSECUTIVE_FAILS && !stopped) {
+          stopped = { index: i + k, ticker: row.ticker,
+            reason: `${consecutive} consecutive chart failures (last: ${why}), at name ${i + k + 1} of ${list.length}` };
+        }
+        continue;
+      }
+      consecutive = 0;
+      stats.scanned++;
+      const bars = channelBarsFromChart(result);
+      const price = result.meta?.regularMarketPrice ?? null;
+      const ctxBase = { today: etDate, etHour, daysToEarnings: null, quoteType: row.quoteType, rating: null };
+      const { channel, channelReason } = channelRead(bars, price, ctxBase);
+      const state = channel?.state ?? 'null';
+      stats.states[state] = (stats.states[state] || 0) + 1;
+      if (!channel) stats.nullReasons++;
+      if (state === 'turn_confirmed') kept.push({ row, bars, price, channel, ctxBase, channelReason });
+    }
+  }
+  stats.turned = kept.length;
+  if (stopped) {
+    record.stoppedAt = stopped;
+    record.reason = `scan stopped: ${stopped.reason}`;
+  }
+
+  /* ENRICHMENT, kept rows only, the fewest structural misses first (ties by ticker). */
+  kept.sort((a, b) => chanScanStructural(a.channel) - chanScanStructural(b.channel) || (a.row.ticker < b.row.ticker ? -1 : 1));
+  const toEnrich = kept.slice(0, CHANSCAN_ENRICH_MAX);
+  stats.enrichCapHit = kept.length > CHANSCAN_ENRICH_MAX;
+  const out = [];
+  for (let i = 0; i < toEnrich.length; i += CHANSCAN_CHUNK) {
+    const chunk = toEnrich.slice(i, i + CHANSCAN_CHUNK);
+    const res = await allSettledCounted(chunk.flatMap(c => [
+      yahooAuth(`/v10/finance/quoteSummary/${encodeURIComponent(c.row.ticker)}`, '?modules=price,calendarEvents,assetProfile', env),
+      radarOptionable(c.row.ticker, env),
+    ]), 'chanscan:enrich');
+    chunk.forEach((c, k) => {
+      const qs = res[2 * k], ch = res[2 * k + 1];
+      const opt = ch.status === 'fulfilled' ? ch.value
+        : { listed: null, oi: null, reason: `chain fetch rejected — ${ch.reason?.message || ch.reason}` };
+      if (opt.listed !== true || (opt.oi ?? 0) < RADAR_MIN_CHAIN_OI) {
+        stats.droppedOptions.total++;
+        stats.droppedOptions[opt.listed === null ? 'fetchFailed' : opt.listed === false ? 'noChain' : 'belowOi']++;
+        return;
+      }
+      let channel = c.channel, earn = { earningsTs: null, earningsSession: 'unknown', earningsIsEstimate: null,
+        daysToEarnings: null, earningsChecked: false, earningsReason: null };
+      let name = c.row.name, sector = c.row.sector, enriched = false;
+      if (qs.status === 'fulfilled') {
+        const r = qs.value?.quoteSummary?.result?.[0] || {};
+        const cal = r.calendarEvents?.earnings;
+        const epoch = cal?.earningsDate?.[0]?.raw;
+        const daysToEarnings = Number.isFinite(epoch) ? Math.ceil((epoch * 1000 - nowMs) / 86_400_000) : null;
+        earn = { ...earningsTimingFrom(cal), earningsIsEstimate: earningsIsEstimateFrom(cal), daysToEarnings,
+          earningsChecked: true, earningsReason: daysToEarnings == null ? 'Yahoo returned no earnings date' : null };
+        name = r.price?.longName || r.price?.shortName || name;
+        sector = r.assetProfile?.sector ?? sector;
+        // Re-grade with the earnings date: the same bars and price, so only the veto can move.
+        channel = channelRead(c.bars, c.price, { ...c.ctxBase, daysToEarnings,
+          quoteType: r.price?.quoteType ?? c.ctxBase.quoteType }).channel ?? channel;
+        enriched = true;
+        stats.enriched++;
+      } else {
+        stats.enrichFailures.quoteSummary++;
+        earn.earningsReason = `quoteSummary failed — ${qs.reason?.message || qs.reason}`;
+      }
+      out.push({ ticker: c.row.ticker, name, sector, exchange: c.row.exchange, marketCap: c.row.marketCap,
+        dollarVol: c.row.dollarVol, price: c.price, ...earn,
+        chainOi: opt.oi, chainExpiry: opt.expiry ?? null, enriched,
+        unenrichedReason: enriched ? null : earn.earningsReason, channel });
+    });
+  }
+  for (const c of kept.slice(CHANSCAN_ENRICH_MAX)) {
+    stats.unenriched++;
+    out.push({ ticker: c.row.ticker, name: c.row.name, sector: c.row.sector, exchange: c.row.exchange,
+      marketCap: c.row.marketCap, dollarVol: c.row.dollarVol, price: c.price,
+      earningsTs: null, earningsSession: 'unknown', earningsIsEstimate: null, daysToEarnings: null,
+      earningsChecked: false, earningsReason: null, chainOi: null, chainExpiry: null, enriched: false,
+      unenrichedReason: `past the enrichment cap (CHANSCAN_ENRICH_MAX ${CHANSCAN_ENRICH_MAX}): no earnings date and no option-chain check`,
+      channel: c.channel });
+  }
+
+  record.rows = out;
+  record.complete = !stopped && uni.stats.complete === true;
+  if (!record.complete && !record.reason) record.reason = `universe incomplete: ${uni.stats.reason}`;
+  return finish();
+}
+
+/** Today's record, else the newest within CHANSCAN_SERVE_WALKBACK_DAYS, served under
+ *  its OWN date. A KV throw aborts the walk; a schema mismatch reads as absent. */
+async function readChanScan(env, todayPt) {
+  for (let back = 0; back <= CHANSCAN_SERVE_WALKBACK_DAYS; back++) {
+    const day = back === 0 ? todayPt : isoShiftDays(todayPt, -back);
+    let rec = null;
+    try { rec = await env?.REC_LOG?.get(chanScanKey(day), 'json'); }
+    catch (e) { return { rec: null, error: `KV read failed for ${chanScanKey(day)} — ${e.message}` }; }
+    if (rec && rec.schema === CHANSCAN_SCHEMA) return { rec, error: null };
+  }
+  return { rec: null, error: null };
+}
+
+/** GET /api/channel/scan — origin-gated, KV read only, NO outbound fetch. */
+async function handleChannelScan(origin, env) {
+  const mark = instrMark();
+  const today = ptDate();
+  const { rec, error } = await readChanScan(env, today);
+  if (!rec) {
+    return json({ ok: false, requestedPt: today,
+      reason: error || `no chanscan record for ${today} or the ${CHANSCAN_SERVE_WALKBACK_DAYS} calendar days before it`,
+      _instr: instrSince(mark, 'channel-scan-read') }, 200, origin);
+  }
+  return json({ ok: true, requestedPt: today, ...rec,
+    _readInstr: instrSince(mark, 'channel-scan-read'),
+    _meta: srcMeta('Yahoo screener + daily charts (cron, 2:00pm PT)', {
+      ok: rec.complete === true, delayed: true, asOf: rec.ptDate, ttlSeconds: CHANSCAN_TTL,
+      note: `${rec.rows == null ? 'no rows' : `${rec.rows.length} confirmed turns`} · scanned ${rec.stats?.scanned ?? '?'}`
+        + `${rec.capped ? ` of ${rec.stats?.universeSize ?? '?'} (capped at ${rec.stats?.cap})` : ''}`
+        + `${rec.complete ? '' : ' · INCOMPLETE'}` }) }, 200, origin);
+}
+
+/* For chanscan.check.mjs. Every named export must be a function. */
+export { collectChannelScan, chanScanDueAt, readChanScan };
 
 /* ═══════════════════════════════════════════════════════════════════════════
    INCOME SLEEVE  (/api/income) — the dividend half of decision_dash
@@ -18993,6 +19379,11 @@ export default {
            on the path, so there is nothing for `aiGuard` to protect, and the
            only write is its own `radar:{PT-date}` day cache. */
         case 'radar':    return await handleRadar(origin, env, url.searchParams);
+        /* The off-watchlist channel scan. A KV read and nothing else: the cron
+           writes `chanscan:{PT-date}`, this route makes NO outbound fetch. */
+        case 'channel':
+          if (sub === 'scan') return await handleChannelScan(origin, env);
+          return err('unknown channel route — only GET /api/channel/scan exists', 404, origin);
         /* The income sleeve. No Claude call anywhere in this feature, so the
            two reads are origin-gated only; `save` writes `income:tickers` and
            therefore takes `requireSecret`, the same rule as every other KV
@@ -19244,6 +19635,20 @@ export default {
     const postOpenDue = postOpenDueAt(h, m);
     if (postOpenDue) dispatchJob(ctx, 'post-open-read', () => generatePostOpenRead(env));
 
+    /* ── CHANNEL SCAN — the settled-bar window, dispatched BESIDE the chain ───
+       It belongs to the 2:00pm PT settled-bar branch (the bell rang at 1:00pm PT,
+       so today's daily bar is final), and `chanScanDueAt` is exactly that
+       branch's `h === 14 && m < 30`: chanscan.check.mjs pins the two windows
+       equal on every quarter-hour. It sits out here, as the post-open read does,
+       so the branch's own job table (longarch.check.mjs §6c) stays the three jobs
+       it asserts. It shares this invocation's 10,000 with forward-returns,
+       move-series and market-mood. Own dedup key `chanscansweep:last`, stamped
+       only on a complete scan, so the 14:15 firing retries an incomplete one.
+       14:00 PT is 21:00 UTC under PDT and 22:00 under PST, 14:15 is 21:15 /
+       22:15: inside the 12-22 window in both regimes (rule #2). */
+    const chanScanDue = chanScanDueAt(h, m);
+    if (chanScanDue) dispatchJob(ctx, 'channel-scan', () => collectChannelScan(env, { nowMs: event.scheduledTime, todayPt: iso }));
+
     let branch = 'idle';                        // in-window wakeup with no job due
     if (h === 6 && m < 30) {
       branch = 'morning-briefing';
@@ -19338,7 +19743,8 @@ export default {
     console.log(
       `[cron] ${at} · ${via} · trading day · branch=${branch}`
       + (ptLabel ? ` + print-tape=${ptLabel}` : '')
-      + (postOpenDue ? ' + post-open-read' : '') +
+      + (postOpenDue ? ' + post-open-read' : '')
+      + (chanScanDue ? ' + channel-scan' : '') +
       (day.calendarStale ? ` · WARN holiday calendar ends ${NYSE_HOLIDAYS_THROUGH}, holidays no longer skipped` : ''),
     );
   },

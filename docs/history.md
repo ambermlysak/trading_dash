@@ -26,7 +26,8 @@ Where to look for the other halves of the record:
 
 ## Contents
 
-- [The channel detector's indicator settings match the charts — 2026-12-18](#the-channel-detectors-indicator-settings-match-the-charts-2026-12-18) *(newest, placed first)*
+- [The off-watchlist channel scan — design decisions, 2026-12-19](#the-off-watchlist-channel-scan-design-decisions-2026-12-19) *(newest, placed first)*
+- [The channel detector's indicator settings match the charts — 2026-12-18](#the-channel-detectors-indicator-settings-match-the-charts-2026-12-18)
 - [The channel detector backtest, phase 2A — 2026-12-18](#the-channel-detector-backtest-phase-2a-2026-12-18)
 - [The no-close blackout — the channel detector, 2026-12-17](#the-no-close-blackout-the-channel-detector-2026-12-17)
 - [The NVDA stop that moved down — the plan engine, 2026-12-15](#the-nvda-stop-that-moved-down-the-plan-engine-2026-12-15)
@@ -62,6 +63,72 @@ Where to look for the other halves of the record:
 - [Appendix — the pre-compaction wording of the rules that stayed](#appendix-the-pre-compaction-wording-of-the-rules-that-stayed)
 
 ---
+
+## The off-watchlist channel scan — design decisions, 2026-12-19
+
+**Built, not deployed, and the cron path has never fired.** `collectChannelScan` writes
+`chanscan:{PT-date}` once a trading day in the 2:00pm PT window; `GET /api/channel/scan` serves it
+from KV. It reads every off-watchlist universe name through the same `channelRead` the batch uses
+(default params, the clock passed in, no rating) and keeps `turn_confirmed` only. No AI call.
+
+**The universe is a size-and-liquidity screen, not an index constituent list, and that is
+deliberate.** No verified constituent source is wired into the Worker, and a hand-typed 500-name
+list is the unverifiable constant the Radar's v1 note forbids (7 wrong super-investor CIKs came
+from that kind of list). Index membership is also not what the scan is about: the question is
+whether a liquid, optionable, large name has turned off a channel rail, and size plus traded dollar
+volume plus a real chain answers that directly. So the universe is the crumb-authed custom
+screener with Radar's own gates in the query — region us, EQUITY, market cap > `RADAR_MIN_MARKET_CAP`,
+price > `RADAR_MIN_PRICE`, a major exchange — sorted by market cap and paged until exhausted, then
+`RADAR_MIN_DOLLAR_VOL` on the screener's own price × 3-month average volume. It reuses only
+`goldenCrossUniverse`'s POST and its forced 401/403 re-acquisition, now one shared helper
+(`yahooScreenerPost`), so `longarch` §9f still counts three re-acquisition sites. It does NOT
+inherit `most_actives` (a fallback universe answers a different question under this one's label)
+or the watchlist union (this scan exists to exclude the watchlist).
+
+**Step 0 was not measured.** The universe size, the screener row's fields, whether it honours an
+`exchange` term, and the per-name chart cost were to be measured before building. Yahoo returned
+429 to the local machine on every endpoint on 2026-12-18 (crumb strategy A, the screener, a plain
+chart) and again on 2026-12-19 (crumb A 429 then B 200, then the screener 429). Amber then decided:
+build with (b) unmeasured, and bound the scan instead. Two consequences in the code:
+
+- **`CHANSCAN_MAX_NAMES` (200 at build) replaced the measurement as the safety check.** The first
+  that many in market-cap order, AFTER the watchlist is removed. `capped`, `stats.cap`,
+  `stats.scanned` and `stats.unscanned` make a capped scan impossible to read as a full one.
+  Raising it is Amber's decision after the stats and `_instr` of at least two clean scheduled runs.
+- **The exchange gate runs twice.** The term goes in the query AND the returned rows are filtered on
+  `SCANNER_MAJOR_EXCHANGES`, the removal counted. A non-zero row count with the term in the query
+  means the screener ignored it; a first page refused with a 400 drops the term and records
+  `exchangeInQuery: false`. Per-gate removals inside the query come from three one-row count queries.
+
+**Dispatched beside the branch chain, not inside it.** The prompt asked for the scan on the
+settled-bar branch. `longarch.check.mjs` §6c asserts the 2:00pm branch's job table is exactly
+forward-returns / move-series / market-mood, and that check was not in this task's write list. So
+the scan is dispatched the way the post-open read is: `chanScanDueAt(h, m)` beside the chain,
+equal to the branch's `h === 14 && m < 30` on every quarter-hour (`chanscan.check` §11), with
+`+ channel-scan` on the `[cron]` line. Same window, same invocation, same budget.
+
+**The other choices, each with its reason:**
+
+- **Enrichment cap 25, fewest structural misses first** (`touches`, `tilt`, `void`; ties by ticker).
+  The earnings veto and the verdict are not structural: every row lacks a rating, and the earnings
+  date is what enrichment supplies. Rows past the cap are stored unenriched, saying so.
+- **The re-grade uses the same bars and price**, so only the earnings veto can move. A
+  `quoteSummary` failure keeps the row (its chain passed) with `enriched: false` and the reason.
+  An option-chain failure or OI under `RADAR_MIN_CHAIN_OI` drops the row, counted by reason.
+- **`CHANSCAN_MAX_CONSECUTIVE_FAILS` (8, two whole chunks)** stops the scan with
+  `complete: false`, `stoppedAt` and the reason. A partial run writes but does not stamp, so the
+  14:15 firing retries it whole.
+- **`CHANSCAN_TTL` 5 days, walk-back 3 calendar days.** Retention outlives a long weekend; serving is
+  bounded separately. Known gap, by the prompt's own bound: on a Tuesday after a Monday holiday,
+  before 2pm, Friday's record is 4 days back and the endpoint answers ok:false.
+- **A missing watchlist refuses** (`rows: null`, written, unstamped), through `radarExclusionSet`.
+
+**Cost, by derivation only** (worker-internals has the formula): ≈ 263 at 200 names and 25
+enriched; the offline check counts 256 external calls at a 528-row universe. The 2:00pm branch
+derives to ≈ 248 today and ≈ 511 with the scan, every input but market-mood's 19 unmeasured.
+
+**Checks:** `chanscan.check.mjs`, 83 comparisons, offline on a fixed clock, floor 83. Its
+`--dry-run <watchlist.json>` reads 60 live names with an in-memory KV and has **not been run**.
 
 ## The channel detector's indicator settings match the charts — 2026-12-18
 

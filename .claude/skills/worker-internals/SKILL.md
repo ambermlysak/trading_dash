@@ -74,6 +74,10 @@ GET  /api/market/golden-cross     Names set up for a golden cross, EMA + SMA gap
 GET  /api/market/econ-calendar    Next FOMC / CPI events from the official schedule
 GET  /api/earnings/:ticker        Last report: numbers, price reaction, call coverage (12h KV)
 GET  /api/radar                   Off-watchlist discovery, <=5 quality names (radar:{PT-date})
+GET  /api/channel/scan            Off-watchlist confirmed channel turns (chanscan:{PT-date}), KV read
+                                  only, NO outbound fetch: today's record, else the newest of the
+                                  CHANSCAN_SERVE_WALKBACK_DAYS before it, under ITS OWN ptDate
+                                  (`requestedPt` is today); none -> ok:false with a reason. Origin-gated
 GET  /api/income/list             The saved income sleeve (income:tickers), origin-gated
 POST /api/income/save             Persist the sleeve — requireSecret, snapshots income:prev
 GET  /api/income/batch?symbols=   One mechanical dividend row per name (incomerow:{TICKER})
@@ -729,6 +733,8 @@ differs from its retention, both are given and the reason is in the notes.
 | `radar:{PT-DATE}` | **36h** (`RADAR_TTL`) | One PT day's off-watchlist radar: the ≤5 candidates, the `sources` verdicts, the `funnel` counts and the full elimination `trail`. Keyed on the PT date, so there is no freshness question — retention outlives the day it names so a late-evening read still finds the answer instead of paying for a rebuild after the close. `RADAR_SCHEMA` 1, checked by **strict equality**; any other value reads as ABSENT and the next request rebuilds. An **incomplete** build (a source was down) is cached like any other so cost stays bounded, but is re-built rather than re-served once `RADAR_RETRY_MS` (10 min) has passed — a source that was down at 6am must not define discovery for the whole day. A **refusal is never written**, because it is a fact about our own config rather than about the day. |
 | `top3:{PT-DATE}` | **7d** (`TOP3_TTL`) | One PT day's top-3 options ranking: the ≤3 entries with full contract identity, every score input and **every component subscore**, the verdict rating and its as-of, the declared `gates`, the `pool` counts and gate funnel, the `sweep` counts and wall time, and the capped `excluded[]` with `excludedTotal` beside it. Keyed on the PT date, so there is no freshness question; retention outlives the day it names. `TOP3_SCHEMA` 1, **strict equality** — any other value reads as ABSENT. **`entries: []` and an ABSENT key are DIFFERENT STATES**: `[]` means the gates ran and nothing survived, which is a valid published result; absent means the job has not run, or refused. A partial run (an infrastructure failure on some names) still WRITES — a ranking over the readable names is a finding — but does not stamp. A run where **every** ticker failed writes nothing. Written by the 1:15pm PT `collectTop3`; read by `/api/long/batch` and nothing else. **~15 KB** measured at N=11.<br><br>**RETENTION WAS 36h UNTIL 2026-08-31 AND THAT EVICTED THE FEATURE'S MOST USEFUL RECORD.** The writer runs at 13:15 PT on TRADING days only, so a Friday record expired ~01:15 PT Sunday and **every Monday morning — and every morning after a market holiday — had no servable record at all.** `readTop3`'s walk-back cannot recover an evicted key: the walk probes for keys that exist and the TTL decides which ones do, so `back=3` — the Monday-finds-Friday hop — was the exact probe depth `top3.check.mjs` §10g was already printing as unreachable. 7d covers a three-day holiday weekend plus one missed cron with margin; the TTL is NOT removed, because bounded growth is still worth keeping and the record's own `ptDate` (not eviction) is what dates it. The precedent for serving an aged record under its own label rather than blanking it is `macro:state` on the very same envelope: 90d retention against a 26h freshness window. |
 | `top3sweep:last` | **7d** (`TOP3_SWEEP_STAMP_TTL` = `TOP3_TTL`) | PT date of the last **complete** top-3 build, for dedup. **Outside the `top3:` prefix**, the same rule as `ivsweep:last` / `movesweep:last` / `macrosweep:last` / `moodsweep:last`. Stamped LAST, and only when zero tickers hit an infrastructure failure — a name with nothing screenable (`no-options` / `no-iv` / `no-expiries`) is a complete outcome and must not block it forever.<br><br>**The TTL was a bare `172800` (2d) literal at the put site and now names `TOP3_SWEEP_STAMP_TTL`, which is `TOP3_TTL`.** Expiring over a weekend is harmless for the dedup itself — an absent stamp merely PERMITS a run — but the stamp and the record are read together as a diagnostic, and "the stamp expired while the record did not" is a third state that means nothing and has to be reasoned away every time. Tying the two keeps that reading coherent and removes the literal. |
+| `chanscan:{PT-DATE}` | **5d** (`CHANSCAN_TTL`) | One PT day's off-watchlist channel scan (2026-12-19, schema 1, written by the 2:00pm PT `channel-scan` job only). `rows[]`: every `turn_confirmed` name scanned, each with the FULL channel block, `price`, `name`, `sector`, `earningsTs`/`earningsSession`/`earningsIsEstimate`/`daysToEarnings`, `earningsChecked`, `chainOi`, `enriched` and `unenrichedReason`. `stats{}`: the universe block (per-gate counts in the query and on the rows, page sizes, `exchangeInQuery`), `universeSize`, `onWatchlist`, `cap`, `scanned`, `unscanned`, `fetchFailures` by reason, `states`, `turned`, `enriched`/`unenriched`, `enrichCapHit`, `droppedOptions` by reason, `asOf`, `ranAt`, `_instr`. Top level: `complete`, `reason`, `capped`, `stoppedAt`. **`rows: []` on a complete scan is a finding (nothing turned); `rows: null` is a refusal or an unreadable universe.** A partial run writes but does not stamp. Retention covers a long weekend; serving is bounded by the walk-back. |
+| `chanscansweep:last` | 2d | PT date of the last **complete** channel scan, for dedup. **Outside the `chanscan:` prefix**, the same rule as `top3sweep:last`. |
 | `market:goldencross` | 2h | Golden-cross setups (served fresh for 1h via `GOLDEN_TTL`) |
 | `scanner:{preset}` | 5min | Day-trading scanner results (served fresh for 90s via `SCAN_TTL`) |
 | `auction:{DATE}:{SYMBOLS}` | 20h | Closing-auction block trades, keyed by ET date |
@@ -868,6 +874,30 @@ column cannot disagree — and the verdict is handed to the model ALREADY DECIDE
 
 **IT ADDS ZERO CRON ENTRIES.** 07:15 PT is 14:15 UTC under PDT and 15:15 UTC under PST, both inside
 `12-22`, and `*/15` already fires on `:15` and `:30` (rule #2).
+
+**THE 2:00pm PT CHANNEL SCAN — `chanscan:{PT-date}`, added 2026-12-19.** `collectChannelScan`,
+dispatched **beside the chain** on `chanScanDueAt(h, m)`, which is exactly the settled-bar branch's
+`h === 14 && m < 30` (`chanscan.check.mjs` §11 pins the two equal on all 96 quarter-hours). It is
+out of the chain so the branch's job table, which `longarch.check.mjs` §6c asserts, stays
+forward-returns / move-series / market-mood; the `[cron]` line appends `+ channel-scan`. The clock
+is `event.scheduledTime`. Two firings, 14:00 and 14:15 (21:00/21:15 UTC PDT, 22:00/22:15 PST);
+`chanscansweep:last` is stamped only on a complete scan, so 14:15 retries a partial one, and the job
+logs `skipped` or `ran: …` on every firing it is dispatched on. **The universe** is the crumb-authed
+custom screener through `yahooScreenerPost` (shared with `goldenCrossUniverse`, one 401/403 site),
+Radar's gates in the query, paged at `CHANSCAN_PAGE_SIZE` until exhausted, rows filtered again on
+exchange, shape, duplicates and dollar volume, sorted by market cap, watchlist removed, then the
+first `CHANSCAN_MAX_NAMES`. Charts in chunks of `CHANSCAN_CHUNK`; `CHANSCAN_MAX_CONSECUTIVE_FAILS`
+in a row stops the scan with `complete: false` and `stoppedAt`. **COST, BY DERIVATION — never
+measured:** ext `0–2` crumb + 3 gate counts + `ceil(U/250)` pages + S charts + `2·min(T, 25)`;
+bindings 1 stamp get + 1 watchlist get + 0–2 crumb + 1 record put + 0–1 stamp put. At S = 200,
+U ≈ 900, 25 enriched: **≈ 257 ext + ≤ 6 bindings ≈ 263**. The offline check counts 256 ext at
+U = 528 (3 pages). **It shares the invocation** with the three branch jobs, so its `_instr` is an
+upper bound. **The branch with the scan, by derivation:** forward-returns
+`3 + ceil(K/1000) + K + P + D + R` (stamp get, stamp put, pooled put; K `rec:` keys, P of them with pending entries fetched, D written
+back, R `moves:` reads; none measured since ~45 charts on 2026-08-10) + move-series
+`ceil(N/20) + 2N + 3` (85 at N = 40) + market-mood 19 + the scan ≈ 263. At K ≈ P ≈ R ≈ 45 and
+D ≈ 5: ≈ 144 + 85 + 19 = **≈ 248 today, ≈ 511 with the scan**, against 10,000. Quote
+`invocationCapCost` from a real firing once one exists; every input above except the 19 is unmeasured.
 
 **`collectPrintTape` is dispatched OUTSIDE the branch chain** (added 2026-09-01), on its own clock
 test `printTapePassAt(h, m)` placed ahead of the `if/else`. **FIVE passes since 2026-09-01: a
