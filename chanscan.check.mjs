@@ -21,7 +21,8 @@
  *   8. The dedup: a stamped day skips; an incomplete run is not stamped and retries.
  *   9. A missing watchlist refuses (rows: null), unstamped.
  *  10. GET /api/channel/scan: KV only, no outbound fetch; walk-back serves an older
- *      record under its own date; nothing within the window is ok:false with a reason.
+ *      record under its own date (a Friday record read on the Tuesday after a Monday
+ *      holiday, on a fixed clock); 5 days back is ok:false with a reason.
  *  11. The dispatch window equals the 2:00pm PT branch's on every quarter-hour.
  *
  * BLIND SPOTS:
@@ -382,8 +383,25 @@ console.log('\n§10 GET /api/channel/scan: KV only, walk-back under its own date
   row('3 days back: served under its own date', `${b.ok}/${b.ptDate}/${b.requestedPt}`, `true/${shift(today, -3)}/${today}`);
   b = await get(kv({ [`chanscan:${shift(today, -1)}`]: { ...recAt(shift(today, -1)), schema: 99 }, [`chanscan:${shift(today, -2)}`]: recAt(shift(today, -2)) }));
   row('a schema mismatch reads as absent, the walk continues', b.ptDate, shift(today, -2));
-  b = await get(kv({ [`chanscan:${shift(today, -4)}`]: recAt(shift(today, -4)) }));
-  row('4 days back: ok false, with a reason', `${b.ok}/${/no chanscan record/.test(b.reason)}`, 'false/true');
+  /* THE LONG WEEKEND, on a fixed clock: Tuesday 2027-01-19 10:00 PT, the morning after
+     MLK Day (2027-01-18, in NYSE_HOLIDAY_TABLE), before that day's 2pm scan. Friday
+     2027-01-15 is 4 calendar days back. The handler reads its clock from `new Date()`,
+     so Date is swapped for the length of these two reads only. */
+  const RealDate = Date, FIXED = Date.parse('2027-01-19T10:00:00-08:00');
+  class FixedDate extends RealDate { constructor(...a) { super(...(a.length ? a : [FIXED])); } static now() { return FIXED; } }
+  globalThis.Date = FixedDate;
+  let tue, fiveBack;
+  try {
+    tue = await get(kv({ 'chanscan:2027-01-15': recAt('2027-01-15') }));
+    fiveBack = await get(kv({ 'chanscan:2027-01-14': recAt('2027-01-14') }));
+  } finally { globalThis.Date = RealDate; }
+  row('Tuesday after a Monday holiday: Friday served under its own date', `${tue.ok}/${tue.ptDate}/${tue.requestedPt}`, 'true/2027-01-15/2027-01-19');
+  row('5 days back: ok false, with a reason', `${fiveBack.ok}/${/no chanscan record for 2027-01-19 or the 4 calendar days/.test(fiveBack.reason)}`, 'false/true');
+  const src = fs.readFileSync(new URL('./worker.js', import.meta.url), 'utf8');
+  const ttlDays = Number(src.match(/const CHANSCAN_TTL\s*=\s*(\d+)\s*\*\s*86400;/)?.[1]);
+  const walkDays = Number(src.match(/const CHANSCAN_SERVE_WALKBACK_DAYS\s*=\s*(\d+);/)?.[1]);
+  row('  from source: walk-back days / TTL days', `${walkDays}/${ttlDays}`, '4/5');
+  row('  the TTL outlives the walk-back, so Friday is still stored on Tuesday', ttlDays > walkDays, true);
   b = await get(kv({ [`chanscan:${today}`]: { ...recAt(today), rows: [] } }));
   row('an empty day serves rows: []', JSON.stringify(b.rows), '[]');
   row('the endpoint made no outbound fetch', ext, 0);
@@ -407,4 +425,4 @@ console.log('\n§11 DISPATCH: the 2:00pm PT settled-bar window');
 }
 
 globalThis.fetch = realFetch;
-process.exit(reportVerdict({ label: 'channel scan', comparisons: t.comparisons, failures: t.failures, minComparisons: 83 }));
+process.exit(reportVerdict({ label: 'channel scan', comparisons: t.comparisons, failures: t.failures, minComparisons: 86 }));

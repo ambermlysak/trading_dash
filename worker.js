@@ -14834,9 +14834,12 @@ const CHANSCAN_CHUNK                 = 4;     // the batch handler's own chunk s
 const CHANSCAN_PAGE_SIZE             = 250;
 const CHANSCAN_MAX_PAGES             = 20;    // 5,000 rows: a runaway-paging bound, reported if hit
 /* Retention covers a long weekend: a Friday record is still there on a Tuesday after
-   a Monday holiday. Serving is bounded separately, by the walk-back. */
+   a Monday holiday. Serving is bounded separately, by the walk-back.
+   THE WALK-BACK IS 4 (was 3 at build, raised 2026-12-19): on a Tuesday after a Monday
+   holiday, before that day's 2pm scan, Friday's record is 4 calendar days back. The
+   5-day TTL already outlives it, so the raise needs no retention change. */
 const CHANSCAN_TTL                   = 5 * 86400;
-const CHANSCAN_SERVE_WALKBACK_DAYS   = 3;     // calendar days before today
+const CHANSCAN_SERVE_WALKBACK_DAYS   = 4;     // calendar days before today
 const CHANSCAN_STAMP_KEY             = 'chanscansweep:last';   // OUTSIDE the `chanscan:` prefix
 const chanScanKey = d => `chanscan:${d}`;
 /* The confidenceMissing kinds that describe the CHANNEL, not the calendar or a rating.
