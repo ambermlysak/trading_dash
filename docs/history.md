@@ -118,10 +118,10 @@ equal to the branch's `h === 14 && m < 30` on every quarter-hour (`chanscan.chec
 - **`CHANSCAN_MAX_CONSECUTIVE_FAILS` (8, two whole chunks)** stops the scan with
   `complete: false`, `stoppedAt` and the reason. A partial run writes but does not stamp, so the
   14:15 firing retries it whole.
-- **`CHANSCAN_TTL` 5 days, walk-back 3 calendar days at build.** Retention outlives a long weekend;
-  serving is bounded separately. The gap this left: on a Tuesday after a Monday holiday, before
-  2pm, Friday's record is 4 days back and the endpoint answered ok:false. **Closed the same day:
-  the walk-back is 4.** The 5-day TTL already covered Friday on Tuesday, so retention did not
+- **`CHANSCAN_TTL` 5 days, `CHANSCAN_SERVE_WALKBACK_DAYS` 4 calendar days.** Retention outlives a
+  long weekend; serving is bounded separately. The walk-back was 3 at build, which left a gap: on a
+  Tuesday after a Monday holiday, before 2pm, Friday's record is 4 days back and the endpoint
+  answered ok:false. Raised to 4 the same day (`2f736c0`). The 5-day TTL already covered Friday on Tuesday, so retention did not
   change. `chanscan.check` §10 reads Friday 2027-01-15 on Tuesday 2027-01-19 10:00 PT (the day
   after MLK Day) and serves it under Friday's date, and answers ok:false at 5 days back. 83 → 86.
 - **A missing watchlist refuses** (`rows: null`, written, unstamped), through `radarExclusionSet`.
