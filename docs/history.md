@@ -117,10 +117,13 @@ latest completed day, 2026-12-17, read after the close on its last 64 sessions):
   mid 12, breaking 1, not_channel 18 and null 1 (ANT, 20 bars).
 - **One signal list changed:** AVGO `[]` → `[stoch-cross]`, still `at_rail`.
 
-**A consequence for the research script.** Its `default` set is `null`, so a rerun now
-reads the new defaults: V0, V1 and V6 are no longer the tables below, and V1 equals V2.
-The script was not changed: it was not in this task's write list. Its selftest still
-passes 32/32.
+**The research script keeps the old settings by name.** `channel-backtest.mjs` now
+carries a `legacy` param set (fast stochastic 14/3, CCI 20, MACD 12/26/9), and V1 reads it
+explicitly, so V1 and V2 stay distinct and the tables below stay reproducible. V0 and V6
+read the current defaults, and the results header says so. A 64-bar rerun on the saved
+data reproduced the published V1–V6 pooled, return, exit and R:R rows exactly; V0 moved
+856 → 855 events and hitMid 32.7% → 32.6%, because it now reads the chart settings. The
+selftest went 32 → 33, its lookahead trap now covering `legacy` too.
 
 ## The channel detector backtest, phase 2A — 2026-12-18
 

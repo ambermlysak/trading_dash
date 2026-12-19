@@ -85,8 +85,13 @@ const DEF = W.channelParamDefaults();
    is the shipped default. */
 const CHART = { stochMode: 'slow', period: 14, stochSmooth: 3, stochD: 3, cciPeriod: 14,
   macdFast: 9, macdSlow: 21, macdSignal: 9, atrPeriod: 14, rsiPeriod: 14, rsiLow: 35 };
+/* LEGACY: the shipped settings before 2026-12-18 (fast stochastic 14/3, CCI 20, MACD
+   12/26/9). Named explicitly so V1 keeps reading them after the defaults became the
+   chart settings, and the 2026-12-18 tables stay reproducible. */
+const LEGACY = { stochMode: 'fast', stochD: 3, cciPeriod: 20, macdFast: 12, macdSlow: 26, macdSignal: 9 };
 const PARAM_SETS = {
-  default:  null,
+  default:  null,           // the CURRENT defaults: the chart settings since 2026-12-18
+  legacy:   LEGACY,
   chart:    CHART,
   allThree: { ...CHART, turnRule: 'all-three' },
   priorBar: { ...CHART, turnRule: 'prior-bar' },
@@ -94,8 +99,8 @@ const PARAM_SETS = {
 };
 const VARIANTS = [
   { id: 'V0', set: 'default',  entry: 'at_rail', label: 'at-rail entry, no turn required' },
-  { id: 'V1', set: 'default',  entry: 'turn',    label: 'as built: turn_confirmed, shipped settings' },
-  { id: 'V2', set: 'chart',    entry: 'turn',    label: 'V1 with the chart settings (slow stoch 14,3,3 · CCI 14 · MACD 9/21/9)' },
+  { id: 'V1', set: 'legacy',   entry: 'turn',    label: 'turn_confirmed, the pre-2026-12-18 settings (fast stoch 14/3 · CCI 20 · MACD 12/26/9)' },
+  { id: 'V2', set: 'chart',    entry: 'turn',    label: 'V1 with the chart settings (slow stoch 14,3,3 · CCI 14 · MACD 9/21/9), the defaults since 2026-12-18' },
   { id: 'V3', set: 'allThree', entry: 'turn',    label: 'V2, turn needs %K cross AND MACD turn AND back-inside' },
   { id: 'V4', set: 'priorBar', entry: 'turn',    label: 'V2, plus a close beyond the prior bar\'s high (BUY) / low (SELL)' },
   { id: 'V5', set: 'eachRail', entry: 'turn',    label: 'V2, gate needs a touch on EACH rail' },
@@ -297,7 +302,7 @@ if (flag('--selftest')) {
 
   console.log('\n§2  A RANGE THAT BREAKS DOWN THROUGH THE LOWER RAIL EVERY TIME');
   /* Built ADAPTIVELY and without lookahead: one bar at a time, EVERY bar read by the
-     detector (default and chart sets) as it is appended. Whenever either reads the
+     detector (default, legacy and chart sets) as it is appended. Whenever either reads the
      lower rail, the next 8 bars fall 4% each (restarting if a crash bar still reads the
      lower rail); then a range re-forms at the lower level. */
   const brk = [];
@@ -308,7 +313,7 @@ if (flag('--selftest')) {
     else brk.push(bar(brk.length, cubed(phase++, SINE_PERIOD, level * 0.05, level), level * 0.006));
     if (brk.length < DEF.minBars) continue;
     const ctx = { today: brk.at(-1).iso, etHour: 17 };
-    if (lowerRail(W.channelRead(brk, brk.at(-1).close, ctx).channel) || lowerRail(W.channelRead(brk, brk.at(-1).close, ctx, PARAM_SETS.chart).channel)) {
+    if ([PARAM_SETS.default, PARAM_SETS.legacy, PARAM_SETS.chart].some(p => lowerRail(W.channelRead(brk, brk.at(-1).close, ctx, p).channel))) {
       if (crashLeft === 0) crashes++;
       crashLeft = 8;
     }
@@ -324,7 +329,7 @@ if (flag('--selftest')) {
     else brkTurn.push(bar(brkTurn.length, cubed(phase++, SINE_PERIOD, level * 0.05, level), level * 0.006));
     if (brkTurn.length < DEF.minBars) continue;
     const ctx = { today: brkTurn.at(-1).iso, etHour: 17 }, px = brkTurn.at(-1).close;
-    if (lowerTurn(W.channelRead(brkTurn, px, ctx).channel) || lowerTurn(W.channelRead(brkTurn, px, ctx, PARAM_SETS.chart).channel)) {
+    if ([PARAM_SETS.default, PARAM_SETS.legacy, PARAM_SETS.chart].some(p => lowerTurn(W.channelRead(brkTurn, px, ctx, p).channel))) {
       if (crashLeft === 0) turnCrashes++;
       crashLeft = 8;
     }
@@ -349,7 +354,7 @@ if (flag('--selftest')) {
   const evDays = [...new Set([...evs.V0, ...evs.V1, ...evs.V2].map(e => e.t))].filter(t => t + 1 < sine.length).sort((a, b) => a - b);
   const A = replay(sine, PARAM_SETS).days;
   const lv = (d, set) => JSON.stringify(d?.[set]);
-  let sameDay = { default: 0, chart: 0, allThree: 0, priorBar: 0, eachRail: 0 }, live = 0;
+  let sameDay = Object.fromEntries(Object.keys(PARAM_SETS).map(k => [k, 0])), live = 0;
   for (const t of evDays) {
     const trap = sine.map((b, i) => i === t + 1 ? { ...b, open: b.close * 3, high: b.close * 3.1, low: b.close * 2.9, close: b.close * 3 } : b);
     const B = replay(trap, PARAM_SETS, { only: new Set([t, t + 1]) }).days;
@@ -442,6 +447,8 @@ for (const [name, p] of Object.entries(PARAM_SETS)) {
   say(`  ${name.padEnd(9)} ${d.length ? d.join(' · ') : '(shipped defaults)'}`);
 }
 for (const v of VARIANTS) say(`  ${v.id}  [${v.set}] ${v.label}`);
+say('  V0 and V6 read the CURRENT defaults (the chart settings since 2026-12-18); V1 reads legacy, the pre-2026-12-18 settings.');
+say('  Results before 2026-12-18 ran V0 and V6 on the legacy settings, so their V0 and V6 rows are not comparable with this run\'s.');
 say('');
 
 const files = fs.readdirSync(dir).filter(f => f.endsWith('.json') && f !== 'manifest.json' && !f.startsWith('events-'));
@@ -662,7 +669,7 @@ for (const id of ['V1', 'V2']) {
 }
 say('');
 
-say('STATE COUNTS across all ticker-days, per parameter set (V0, V1 and V6 read the default set)');
+say('STATE COUNTS across all ticker-days, per parameter set (V0 and V6 read default, the current defaults; V1 reads legacy)');
 for (const [k, c] of Object.entries(stateCounts)) {
   const tot = Object.values(c).reduce((a, b) => a + b, 0);
   say(`  ${k.padEnd(9)} ${Object.entries(c).sort((a, b) => b[1] - a[1]).map(([s, n]) => `${s} ${n} (${pct(n / tot)}%)`).join(' · ')}`);

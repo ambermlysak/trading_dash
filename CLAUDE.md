@@ -802,10 +802,11 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
   `two-of-three`|`all-three`|`prior-bar`, and `touchRule` `total`|`each-rail`. An unknown key
   or mode throws, and `regBars` cannot change, because `z` IS `swingZ`. `CHANNEL_PARAMS` on
   the envelope carries the indicator settings but not the research-only keys (`atrPeriod`,
-  `turnRule`, `touchRule`). **Since the 2026-12-18 settings change, `channel-backtest.mjs`'s
-  `default` set reads the NEW defaults, so a rerun's V0, V1 and V6 are no longer the
-  2026-12-18 tables' and V1 equals V2.** To reproduce those tables, pass the old settings
-  as a param set. **Passing params
+  `turnRule`, `touchRule`). **`channel-backtest.mjs` names the pre-2026-12-18 settings
+  `legacy` (fast stochastic 14/3, CCI 20, MACD 12/26/9) and V1 reads it explicitly**, so
+  V1 and V2 stay distinct and the published tables stay reproducible; V0 and V6 read the
+  current defaults. Rerun on the saved 64-bar data: V1–V6 identical to the published
+  rows; V0 856 → 855 events, because it now reads the chart settings. **Passing params
   from any production path is a behaviour change**, so it needs its own decision.
 - **`channel-backtest.mjs` is research and SHIPS NOTHING.** It replays saved 2y bars
   through `channelRead` (`--fetch`, `--run`, `--selftest`) with no lookahead, and scores
@@ -866,6 +867,12 @@ When a task ends with an open question or a known defect, say so and hold the co
 Never use git push --force, never rewrite published history, never commit secrets or .dev.vars.
 
 If a push fails, report the error rather than working around it.
+
+**The privacy hook.** A command it blocks is **never altered, split, encoded, wrapped in a
+script or re-sent in another form**: ask me to run it with `!`. **Editing `worker.js`
+through the Edit tool is not a workaround and sends nothing anywhere.** **Anything else
+that would reach a blocked command's result by another route is a stop and a question to
+me first, not after.**
 
 Deployment requires approval — do not run npx wrangler deploy without asking for approval.
 
