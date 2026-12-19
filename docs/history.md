@@ -138,7 +138,18 @@ and capCost. With the counts, page sizes, per-gate removals, scanned/unscanned a
 by status already there, a record answers every Step 0 question. Its `_instr` is an upper bound on
 a 2:00pm firing, which it shares with three jobs.
 
-**Checks:** `chanscan.check.mjs`, 83 comparisons at build (86 after the walk-back change, 95 after the evidence fields), offline on a fixed clock, so its floor is its count. Its
+**A manual run, `POST /api/admin/channel-scan`** (added the same day). Wired like `refresh-daily` and
+`refresh-midday`: the bearer check against `admin:token`, the job awaited in the request. Unlike them
+it deletes nothing, so `chanscansweep:last` dedups a second run the same PT day, and the response
+says so. **It refuses (409) on a trading day before 4:00pm ET**, judged on the ET date and clock, because
+a forming-session run would stamp the day and the 2:00pm PT settled-bar firing would skip it. A
+weekend or holiday run writes `chanscan:{that PT date}`, reads bars that end at the last completed
+session, and stamps its own date, so the next trading day's firing is not deduped. **Known
+consequence of the 4:00pm ET cut:** a run between 1:00 and 2:00pm PT on a trading day is allowed and
+stamps the day, so that day's 2:00pm firing skips and the manual run's record stands. The response
+carries `stats` and `rowCount`, never the rows. It is the only run whose `_instr` measures the scan alone.
+
+**Checks:** `chanscan.check.mjs`, 83 comparisons at build (86 after the walk-back change, 95 after the evidence fields, 115 after the manual run), offline on a fixed clock, so its floor is its count. Its
 `--dry-run <watchlist.json>` reads 60 live names with an in-memory KV and has **not been run**.
 
 ## The channel detector's indicator settings match the charts — 2026-12-18

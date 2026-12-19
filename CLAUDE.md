@@ -325,10 +325,10 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 of saved Yahoo chart responses it also prints each one's full block.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
-144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 603 / 307 / 95** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 603 / 307 / 115** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan / channel / chanscan — **3,916** (chanscan 83 new on 2026-12-19, → 86 the same day with the 4-day walk-back and → 95 with the first-run evidence fields, offline on a fixed clock, so its floor IS its fixed count; channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
+printtape / postopen / plan / channel / chanscan — **3,936** (chanscan 83 new on 2026-12-19, → 86 the same day with the 4-day walk-back, → 95 with the first-run evidence fields and → 115 with the manual run, offline on a fixed clock, so its floor IS its fixed count; channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
 80 → 108 → 111 → 113 → 116 the same day, its new §8 importing the default export to drive the real batch
 and analysis handlers; the last full run that day observed 3,584 with 3 failing, all
@@ -831,7 +831,10 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
   complete record is a finding; `rows: null` is a refusal or an unreadable universe.** It is
   dispatched BESIDE the branch chain on `chanScanDueAt`, which equals the 2:00pm branch's window
   (`chanscan.check` §11), so the branch's job table stays the three jobs `longarch` §6c asserts.
-  Its stamp is `chanscansweep:last`, set only on a complete scan. Cost, gates, record shape: the
+  Its stamp is `chanscansweep:last`, set only on a complete scan. **`POST /api/admin/channel-scan` runs it
+  by hand** (bearer `admin:token`, awaited, the stamp respected) and **refuses on a trading day before
+  4:00pm ET**: a forming-session run would stamp the day and the settled 2:00pm run would skip it. A
+  weekend run writes and stamps its own PT date, so Monday's firing is not deduped. Cost, gates, record shape: the
   `worker-internals` skill; the design decisions: `docs/history.md`.
 **Earnings session timing** (`earningsTs`, `earningsSession` — `bmo`|`amc`|`unknown`,
 **never null** — and `earningsIsEstimate`) **decides a DEADLINE, not a label**: a wrong

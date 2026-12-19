@@ -457,5 +457,83 @@ console.log('\n§11 DISPATCH: the 2:00pm PT settled-bar window');
   row('no AI call on the path', /workerClaude|anthropic/i.test(src.slice(src.indexOf('CHANNEL SCAN — confirmed'), src.indexOf('export { collectChannelScan'))), false);
 }
 
+console.log('\n§12 THE MANUAL RUN: POST /api/admin/channel-scan');
+{
+  /* The route reads its clock from Date.now(), so Date is swapped per request. The
+     token is a fixture string; the check never prints it. */
+  const TOKEN = 'fixture-admin-token';
+  const RealDate = Date;
+  const at = async (iso, env, auth) => {
+    const FIXED = Date.parse(iso);
+    class FixedDate extends RealDate { constructor(...a) { super(...(a.length ? a : [FIXED])); } static now() { return FIXED; } }
+    globalThis.Date = FixedDate;
+    try {
+      const headers = { Origin: 'http://localhost:8123', ...(auth === undefined ? {} : { Authorization: auth }) };
+      const r = await W.default.fetch(new Request('https://w.dev/api/admin/channel-scan', { method: 'POST', headers }), env, { waitUntil() {} });
+      return { status: r.status, body: await r.json() };
+    } finally { globalThis.Date = RealDate; }
+  };
+  const mkEnv = () => kv({ ...CRUMB, 'watchlist:tickers': WATCH, 'admin:token': TOKEN });
+  const chanPuts = env => env.ops.puts.filter(p => p.k.startsWith('chanscan')).map(p => p.k);
+  install(W1);
+
+  // Tokens: missing, wrong. Nothing fetched, nothing written.
+  let env = mkEnv(); ext = 0;
+  let r = await at('2026-12-19T10:00:00-08:00', env, undefined);
+  row('no token: 401, nothing fetched or written', `${r.status}/${ext}/${chanPuts(env).length}`, '401/0/0');
+  r = await at('2026-12-19T10:00:00-08:00', env, 'Bearer not-the-token');
+  row('wrong token: 401, nothing fetched or written', `${r.status}/${ext}/${chanPuts(env).length}`, '401/0/0');
+  r = await at('2026-12-19T10:00:00-08:00', kv({ ...CRUMB, 'watchlist:tickers': WATCH }), `Bearer ${TOKEN}`);
+  row('no admin:token in KV: 401', r.status, 401);
+
+  // A trading day before the 4:00pm ET close: Thursday 2026-12-17, 12:00 ET.
+  env = mkEnv(); ext = 0;
+  r = await at('2026-12-17T12:00:00-05:00', env, `Bearer ${TOKEN}`);
+  console.log(`     ${r.body.reason}`);
+  row('trading day 12:00 ET: 409, refused, with a reason', `${r.status}/${r.body.refused}/${/before the 4:00pm ET close/.test(r.body.reason)}`, '409/true/true');
+  row('  nothing fetched, written or stamped', `${ext}/${chanPuts(env).length}/${env.store.has('chanscansweep:last')}`, '0/0/false');
+  r = await at('2026-12-17T15:59:00-05:00', mkEnv(), `Bearer ${TOKEN}`);
+  row('  15:59 ET still refused', r.status, 409);
+  /* PT evening, already the next ET day: judged on that ET day (a trading Friday
+     at 00:30 ET is before its close). */
+  r = await at('2026-12-17T21:30:00-08:00', mkEnv(), `Bearer ${TOKEN}`);
+  row('  21:30 PT Thu = 00:30 ET Fri: judged on Friday, refused', `${r.status}/${r.body.etDate}`, '409/2026-12-18');
+  env = mkEnv();
+  r = await at('2026-12-17T16:30:00-05:00', env, `Bearer ${TOKEN}`);
+  row('trading day 16:30 ET: runs, writes that PT date', `${r.status}/${r.body.deduped}/${r.body.key}/${env.store.has('chanscan:2026-12-17')}`, '200/false/chanscan:2026-12-17/true');
+
+  // A weekend run: Saturday 2026-12-19, 10:00 PT.
+  env = mkEnv(); ext = 0;
+  r = await at('2026-12-19T10:00:00-08:00', env, `Bearer ${TOKEN}`);
+  const satRec = JSON.parse(env.store.get('chanscan:2026-12-19') || 'null');
+  console.log(`     Saturday: status ${r.status} · key ${r.body.key} · complete ${r.body.complete} · rowCount ${r.body.rowCount} · ext ${ext}`);
+  row('weekend: 200, complete, writes chanscan:{Saturday}', `${r.status}/${r.body.complete}/${satRec?.ptDate}`, '200/true/2026-12-19');
+  row('  stamps Saturday', env.store.get('chanscansweep:last'), '2026-12-19');
+  row('  response: stats and the row count, not the rows', `${'rows' in r.body}/${r.body.rowCount}/${r.body.stats?.scanned}`, `false/${satRec?.rows?.length}/200`);
+  row('  its asOf is the ET date of the run', satRec?.stats?.asOf, '2026-12-19');
+  row('  its bars end at the last completed session (the fixture\'s last bar)', [...new Set(satRec.rows.map(x => x.channel.asOf))], ['2026-12-15']);
+
+  // A second manual run the same day.
+  ext = 0;
+  r = await at('2026-12-19T11:00:00-08:00', env, `Bearer ${TOKEN}`);
+  row('second run Saturday: deduped, says so, nothing fetched', `${r.status}/${r.body.deduped}/${/already stamped for 2026-12-19/.test(r.body.reason)}/${ext}`, '200/true/true/0');
+  // Sunday is a new PT date: it runs.
+  r = await at('2026-12-20T10:00:00-08:00', env, `Bearer ${TOKEN}`);
+  row('Sunday after Saturday: runs, not deduped', `${r.body.deduped}/${r.body.key}`, 'false/chanscan:2026-12-20');
+
+  // Monday 2:00pm PT, the scheduled path, in the same KV after the weekend runs.
+  ext = 0;
+  const mon = await W.collectChannelScan(env, { nowMs: Date.parse('2026-12-21T14:00:00-08:00'), todayPt: '2026-12-21' });
+  row('Monday 14:00 PT scheduled run after weekend manual runs: NOT deduped', `${mon !== null}/${mon?.complete}/${ext > 0}`, 'true/true/true');
+  row('  and stamps Monday', env.store.get('chanscansweep:last'), '2026-12-21');
+
+  const src = fs.readFileSync(new URL('./worker.js', import.meta.url), 'utf8');
+  const route = src.slice(src.indexOf("if (sub === 'channel-scan'"), src.indexOf("return err('unknown admin route'"));
+  row('route: the same bearer check as the other admin routes',
+      route.includes("const adminToken = await env?.REC_LOG?.get('admin:token');") && route.includes('auth !== `Bearer ${adminToken}`'), true);
+  row('  awaited, and deletes nothing', /return await handleAdminChannelScan\(env\)/.test(route) && !/\.delete\(/.test(route), true);
+  row('the token is never logged or returned', /console\.[a-z]+\([^)]*adminToken/.test(route) || /JSON\.stringify\(\{[^}]*adminToken/.test(route), false);
+}
+
 globalThis.fetch = realFetch;
-process.exit(reportVerdict({ label: 'channel scan', comparisons: t.comparisons, failures: t.failures, minComparisons: 95 }));
+process.exit(reportVerdict({ label: 'channel scan', comparisons: t.comparisons, failures: t.failures, minComparisons: 115 }));

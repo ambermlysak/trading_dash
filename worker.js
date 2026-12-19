@@ -15193,8 +15193,59 @@ async function handleChannelScan(origin, env) {
         + `${rec.complete ? '' : ' · INCOMPLETE'}` }) }, 200, origin);
 }
 
+/* ── THE MANUAL RUN: POST /api/admin/channel-scan ─────────────────────────────
+   Wired like refresh-daily / refresh-midday: the same bearer check against
+   `admin:token`, the job awaited inside the request. Unlike them it deletes
+   nothing: it goes through `collectChannelScan`, so `chanscansweep:last` is
+   respected and a second run the same PT day is deduped and says so.
+
+   REFUSED ON A TRADING DAY BEFORE 4:00pm ET (decision 2026-12-19). A run on a
+   still-forming session would write the day's record and stamp it, and the 2:00pm
+   PT settled-bar firing would then skip the day. The test is on the ET date and
+   ET clock, so a late-evening PT run (already the next ET day) is judged on that
+   day. A weekend or NYSE-holiday run is allowed: it writes `chanscan:{that PT
+   date}` and stamps that date, so the next trading day's firing, on a later date,
+   is not deduped. Its bars end at the last completed session (Yahoo has no bar for
+   a closed day) and its price is that session's regularMarketPrice. */
+function chanScanManualGate(nowMs) {
+  const et = new Date(new Date(nowMs).toLocaleString('en-US', { timeZone: 'America/New_York' }));
+  const { iso: etIso, dow: etDow } = ptParts(et);   // reads the Date's own fields; ET here
+  const day = tradingDayStatus(etIso, etDow);
+  const etMin = etMinutesOfDay(nowMs);
+  const todayPt = ptDate(new Date(nowMs));
+  const etClock = etMin == null ? '?' : `${String(Math.floor(etMin / 60)).padStart(2, '0')}:${String(etMin % 60).padStart(2, '0')}`;
+  if (day.open && (etMin == null || etMin < 16 * 60)) {
+    return { ok: false, todayPt, etDate: etIso, etClock, tradingDay: true,
+      reason: `refused: ${etIso} is a trading day and it is ${etClock} ET, before the 4:00pm ET close. `
+        + 'A scan now would read a forming session and stamp the day, so the 2:00pm PT scheduled scan would skip it. '
+        + 'Nothing was fetched, written or stamped.' };
+  }
+  return { ok: true, todayPt, etDate: etIso, etClock, tradingDay: day.open, reason: null };
+}
+
+/** The route's work once the token has passed. Returns the stats block and the row
+ *  count, never the rows (GET /api/channel/scan serves those). */
+async function handleAdminChannelScan(env, nowMs = Date.now()) {
+  const gate = chanScanManualGate(nowMs);
+  const base = { ptDate: gate.todayPt, key: chanScanKey(gate.todayPt), etDate: gate.etDate, etClock: gate.etClock };
+  if (!gate.ok) {
+    return new Response(JSON.stringify({ ok: false, refused: true, deduped: false, ...base, reason: gate.reason }),
+      { status: 409, headers: { 'Content-Type': JSON_CT } });
+  }
+  const rec = await collectChannelScan(env, { nowMs, todayPt: gate.todayPt });
+  if (rec === null) {
+    return new Response(JSON.stringify({ ok: true, refused: false, deduped: true, ...base,
+      reason: `deduped: a complete scan is already stamped for ${gate.todayPt} (${CHANSCAN_STAMP_KEY}). Nothing was fetched or written.` }),
+      { headers: { 'Content-Type': JSON_CT } });
+  }
+  return new Response(JSON.stringify({ ok: rec.complete === true, refused: false, deduped: false, ...base,
+    complete: rec.complete, capped: rec.capped, reason: rec.reason, stoppedAt: rec.stoppedAt,
+    rowCount: rec.rows == null ? null : rec.rows.length, stats: rec.stats }),
+    { headers: { 'Content-Type': JSON_CT } });
+}
+
 /* For chanscan.check.mjs. Every named export must be a function. */
-export { collectChannelScan, chanScanDueAt, readChanScan };
+export { collectChannelScan, chanScanDueAt, readChanScan, chanScanManualGate };
 
 /* ═══════════════════════════════════════════════════════════════════════════
    INCOME SLEEVE  (/api/income) — the dividend half of decision_dash
@@ -19547,6 +19598,15 @@ export default {
             await generateMiddaySnapshot(env);
             const saved = await env?.REC_LOG?.get('daily:midday', 'json');
             return new Response(JSON.stringify({ ok: !!saved }), { headers: { 'Content-Type': JSON_CT } });
+          }
+          if (sub === 'channel-scan' && request.method === 'POST') {
+            const adminToken = await env?.REC_LOG?.get('admin:token');
+            const auth = request.headers.get('Authorization') || '';
+            if (!adminToken || auth !== `Bearer ${adminToken}`) {
+              return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401, headers: { 'Content-Type': JSON_CT } });
+            }
+            // Awaited, like refresh-midday: the scan outlasts the fetch-context waitUntil budget.
+            return await handleAdminChannelScan(env);
           }
           return err('unknown admin route', 404, origin);
         default:         return err('unknown route', 404, origin);
