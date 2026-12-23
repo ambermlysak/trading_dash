@@ -454,6 +454,41 @@ removed, `droppedNoClose` aside, and matches `swingZ`):
 
 ---
 
+## The null session — the plan engine, 2026-12-23
+
+**The finding.** On 2026-12-23 every watchlist channel carried `droppedNoClose
+["2026-12-22"]`. Read through the deployed Worker's `/api/chart` from the live page
+(nothing requested from Yahoo directly), 2026-12-22 is an entry at 14:30Z (09:30 ET) whose
+open, high, low, close, volume and adjclose are all null — AAPL, AMZN, AVGO at 6mo, AAPL at
+3mo (the batch's range), and SPY at 3mo. No duplicate date; it is the only null-close date in
+each series; still null at 17:41Z. The 5d hourly and 30m series hold the whole session (7 / 13
+bars, 09:30–15:30 ET, none null). `/api/quote`'s `regularMarketPreviousClose` read AAPL
+341.54 · AMZN 272.83 · AVGO 388.94, which the batch's `changePct` reconciles to.
+
+**What the plan engine did with it.** `planBarsFromChart` drops an entry without a finite
+close and records nothing; `planScan` iterates the surviving bars and advances `through`
+to each completed bar it passes. So with 12-22 dropped, the first evaluation after 12-23
+completed would have tested 12-23 and set `checkedThrough: 2026-12-23` — **12-22 never
+tested, and the cursor past it for good**, because the scan reads only bars after the
+cursor. That morning's live batch had 30 open plans, all at `checkedThrough: 2026-12-21`
+(the 12-23 bar was forming). Reproduced in `plan.check.mjs` §30 on the real AAPL 3mo
+response (`fixtures/plan-AAPL-2026-12-23-nullsession.chart.json`): without the null dates
+the engine returns `open / 2026-12-23`.
+
+**The fix.** `planNullSessionsFromChart`; the gap rule in `planScan` (ARCHITECTURE.md *"A
+null session is never skipped silently"*); `breachUntested`. Same fixture: stop 300 →
+`unknown / 2026-12-21`; stop 330 → stopped 12-18 (low 326.33), nothing untested; stop 340.5
+→ stopped 12-23 (low 340.38), `breachUntested ["2026-12-22"]`; with a 12-22 bar supplied
+→ `open / 2026-12-23`, or stopped 12-22 when its low is under the stop.
+
+**Rebuilding the session from hourly bars was measured, not yet used.** On 12-21 (an intact
+day) the 7 hourly bars reproduce the daily high exactly on AAPL/AMZN/AVGO; open, low and
+close within 0.20; **volume 26–37% short** (presumably the closing auction and other
+volume the intraday bars do not carry — not established from the payloads). The rebuilt
+12-22 close is +0.06 / −0.02 / −0.11 from `regularMarketPreviousClose`.
+
+---
+
 ## The NVDA stop that moved down — the plan engine, 2026-12-15
 
 **The incident.** `analysis:NVDA` read *"BUY … stop below 124"* on 2026-12-14 and *"BUY …

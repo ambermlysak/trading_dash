@@ -424,6 +424,26 @@ low) — its `closedThrough` is `null`, not `false`, because the session has not
 but it never advances the cursor. Bars that are missing, do not reach back to the
 cursor, or lack the needed low/high give **`unknown` with a reason, never `open`**.
 
+**A null session is never skipped silently (2026-12-23).** `planBarsFromChart` drops a chart
+entry with no finite close; `planNullSessionsFromChart` returns those entries' ET dates (off
+their own timestamps — no trading calendar), `tickerEvidence` publishes them as
+`nullSessions`, and `analysisPlanContext` passes them to `planEvaluate` in its ctx. In
+`planScan` a null date is a **gap** when it is after the cursor, on or after `issuedPt` (an
+earlier session predates the plan), has no bar, and is finished — at or before the last
+completed bar, or before the forming bar. Then:
+- sessions before the gap are tested as always; a breach there is a breach;
+- the cursor stops at the last session before the gap and the plan is **`unknown`**, reason
+  *"the <date> session has no bar in the feed, so the stop cannot be tested for it"*;
+  `planEvaluate` re-tests an unknown plan on every later pass, so it clears the day the bar
+  appears;
+- sessions **after** the gap are still scanned (completed and forming), so a stop plainly
+  through today is not hidden: that breach keeps its own `breachPt` and carries
+  **`breachUntested`** — the untested session dates before it — on the record, on the
+  `plan` wire block (only when present) and in `planSentence`; a re-entry keeps it in
+  `priorStop`, and a newly issued plan clears it to `null`.
+An unknown plan is not ratcheted (the existing rule). A null entry with nothing after it
+(the evening of the session itself) is not a gap yet; the cursor simply cannot pass it.
+
 **States** `none · open · stopped · closed · unknown`, transitions:
 
 | prior | rating | result |

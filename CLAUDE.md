@@ -508,7 +508,9 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
   that day's completed bar — a stop tightened at 11am was tested against that morning's
   low and fabricated a stop-out); issue and re-entry are exempt. The breach scan reads bars **after `checkedThrough`** only — re-testing every bar
   since issue against a tightened stop fabricates a breach. Missing bars are
-  **`unknown`, never `open`**. **Nothing purges the key** and no POST/DELETE route can
+  **`unknown`, never `open`** — and that includes a session whose chart entry has NO CLOSE
+  (`planNullSessionsFromChart`, 2026-12-23): the cursor stops before it, the reason names
+  it, later sessions are still scanned, and a breach past it carries `breachUntested`. **Nothing purges the key** and no POST/DELETE route can
   reach it; only the two analysis writers write it. Stop = `refClose` ∓
   `PLAN_STOP_ATR_MULT` (2) × ATR14 of completed sessions, a width nothing has calibrated.
   **`refClose` is the last completed close (`refKind: 'close'`), except for a plan issued or
@@ -518,7 +520,7 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
   `schema · side · state · issuedPt · issuedInSession · refPt · refClose · refKind · atr14 · stop ·
   stopBasis · stopReason · checkedThrough · ratchetPt · stopHistory[≤10] · reentry ·
   priorStop · superseded · breachPt · breachExtreme · breachClose · breachPartial ·
-  closedThrough · closedReason · closedPt · unknownReason · evaluatedPt · updatedTs ·
+  closedThrough · breachUntested · closedReason · closedPt · unknownReason · evaluatedPt · updatedTs ·
   lastCall · prevCall`. Transitions and gaps: ARCHITECTURE.md *"The plan record"*
 - **THE PRIOR CALL IS READ FROM THE PLAN RECORD, NEVER FROM `analysis:`** (2026-12-16).
   `lastCall` `{rating, recommendation, changedSince, basisAfterStop, ptDate, refClose, ts}`
@@ -901,10 +903,10 @@ http servers left running between tasks.
 
 ## Named failure modes
 
-Eighteen failure modes are named in this repo, each from a specific incident. **The
+Nineteen failure modes are named in this repo, each from a specific incident. **The
 assertion is here; the narrative and post-mortem are in
 [`docs/failure-modes.md`](docs/failure-modes.md)** under the same heading, except the
-last nine, whose evidence is in [`docs/history.md`](docs/history.md).
+last ten, whose evidence is in [`docs/history.md`](docs/history.md).
 
 - **No hit rate goes on screen without its base rate**
 - **A single negative probe right after a deploy is UNCONFIRMED, not a failure**
@@ -981,6 +983,17 @@ last nine, whose evidence is in [`docs/history.md`](docs/history.md).
   so the channel reads the Swing pairs' sessions and `channel.z === swingZ`; the dropped
   dates are reported in `droppedNoClose`; a close with a missing high or low stays a gap
   and is never filled from the close.** Not reproduced; the shape is inferred from the reason.
+- **DROPPING A NO-CLOSE ENTRY IS RIGHT FOR A SERIES AND WRONG FOR A STOP TEST: a session
+  the scan cannot see is a session the stop was never tested on.** On 2026-12-23 Yahoo's
+  daily response carried 2026-12-22 as an entry with **every field null** (AAPL, AMZN, AVGO,
+  SPY, at 3mo and 6mo, through the deployed `/api/chart`), while the hourly series held all
+  seven bars of the session. `planBarsFromChart` drops it, `planScan` walked the surviving
+  bars, and `checkedThrough` would have moved from 2026-12-21 straight to 2026-12-23 the
+  first time 12-23 completed — 30 of 30 live open plans sat at `checkedThrough: 2026-12-21`
+  that morning. **A drop that is invisible to the reader that needs it is a skip**:
+  `planNullSessionsFromChart` returns the dropped dates off the entries' own timestamps,
+  and the scan holds its cursor before such a session and reads `unknown` until it has a
+  bar. Evidence: [`docs/history.md`](docs/history.md) *"The null session"*.
 
 ## Verification standard
 

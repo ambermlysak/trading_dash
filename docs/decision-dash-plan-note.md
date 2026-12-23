@@ -29,6 +29,13 @@ rating changed; not a stop-out).
 `issuedPt` · `breachPt` · `breachExtreme` · `closedThrough` (`null` = that session has not
 closed, not "no") · `reentry` with `priorStop` · `stopHistory` · `checkedThrough` · `asOf`.
 
+**An unknown plan's reason is `reason` on every payload** (the batch row's compact block and
+the two single-ticker payloads; the stored record names it `unknownReason`, and the two
+full payloads carry both, same text). Since 2026-12-23 one reason is *"the <date> session has
+no bar in the feed, so the stop cannot be tested for it"*, with `checkedThrough` held at the
+session before it. **`breachUntested`** (string array of ET dates) appears on a `stopped`
+plan only when the breach was found after such an untested session; absent otherwise.
+
 **`refKind`** says what the plan was issued from: `'close'` (the last completed close),
 `'live'` (issued while the market was open, from the price at that moment) or `null` (no
 reference, or no BUY/SELL plan). It describes the issue and does not change when the stop

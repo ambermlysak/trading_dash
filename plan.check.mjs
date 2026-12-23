@@ -52,7 +52,11 @@
  *      stopped; counterTrend, confidenceScaleSuspect, and windows that are not levels.
  *  28. The HOLD basis, the dated volume line, levelMislabelled.
  *  29. A mid-session issue references the live price; counterTrend reads the printed
- *      figures; the direction of each average.
+ *      figures; the direction of each average. * Section (2026-12-23), on the real AAPL 3mo response with an all-null 2026-12-22 entry:
+ *  30. A null session is never skipped silently: unknown with the cursor held before the
+ *      gap; a breach before it; a breach after it (breachUntested); the bar returning;
+ *      gaps that predate the plan or the cursor; no ratchet while unknown; the wiring
+ *      through tickerEvidence; and the field names on the wire.
  */
 import fs from 'fs';
 import { tally, record, reportVerdict, populated } from './check-harness.mjs';
@@ -1383,6 +1387,107 @@ console.log('\n== 29. Live reference at issue, counterTrend as printed, SMA dire
   row('50D exists but not 5 sessions ago: says so', `${thin.smaDir.s50.dir}/${/50D SMA \$100\.00, direction not available \(too few completed sessions\)\./.test(thin.technicals)}`, 'null/true');
 }
 
+console.log('\n== 30. A null session is never skipped silently ============================\n');
+/* REAL SHAPE: /api/chart/AAPL?range=3mo&interval=1d as the deployed Worker served it at
+   2026-12-23T17:28:59Z. 2026-12-22 is an entry with open/high/low/close/volume ALL null;
+   2026-12-23 was forming at fetch (low 340.38 so far). Under preOpen('2026-12-24') that
+   last bar is read as completed — the shape the 06:00 PT pass on 12-24 sees if Yahoo
+   has not filled 12-22. Lows: 12-17 324.96 · 12-18 326.33 · 12-21 336.00. */
+{
+  const R    = JSON.parse(fs.readFileSync('fixtures/plan-AAPL-2026-12-23-nullsession.chart.json', 'utf8')).chart.result[0];
+  const bars = W.planBarsFromChart(R);
+  const nul  = W.planNullSessionsFromChart(R);
+  const NEXT = { ...preOpen('2026-12-24'), nullSessions: nul };
+  const MIDD = { ...midSession('2026-12-23'), nullSessions: nul };
+  const aapl = o => seed({ issuedPt: '2026-12-16', refPt: '2026-12-15', refClose: 330, checkedThrough: '2026-12-17', ...o });
+  const GAPMSG = 'the 2026-12-22 session has no bar in the feed, so the stop cannot be tested for it';
+
+  row('real chart: the null entry is detected', j(nul), j(['2026-12-22']));
+  row('  ... and planBarsFromChart still drops it', bars.some(b => b.d === '2026-12-22'), false);
+  for (const s of ['NVDA', 'AAPL', 'MSFT']) row(`${s} 2026-12-15 fixture: no null sessions`, j(W.planNullSessionsFromChart(load(s))), '[]');
+  const dup = { timestamp: [1797863400, 1797949800, 1797949800 + 3600],
+    indicators: { quote: [{ close: [1, null, 2], open: [1, null, 2], high: [1, null, 2], low: [1, null, 2], volume: [1, null, 2] }] } };
+  row('a date that also has a finite close is not missing', j(W.planNullSessionsFromChart(dup)), '[]');
+
+  // 1. No breach either side of the gap.
+  const old = W.planEvaluate(aapl({ stop: 300 }), bars, preOpen('2026-12-24'));
+  console.log(`     before this change (no nullSessions): ${old.state}, checkedThrough ${old.checkedThrough} — 12-22 passed untested`);
+  row('old behaviour reproduced: open, cursor past the gap', `${old.state}/${old.checkedThrough}`, 'open/2026-12-23');
+  const u1 = W.planEvaluate(aapl({ stop: 300 }), bars, NEXT);
+  row('no breach either side: unknown', u1.state, 'unknown');
+  row('  ... cursor held at the last session before the gap', u1.checkedThrough, '2026-12-21');
+  row('  ... reason names the date', u1.unknownReason, GAPMSG);
+  const u1m = W.planEvaluate(aapl({ stop: 300 }), bars, MIDD);
+  row('mid-session 12-23 (gap before the forming bar): unknown', `${u1m.state}/${u1m.checkedThrough}`, 'unknown/2026-12-21');
+  const u1b = W.planEvaluate(u1, bars, NEXT);
+  row('re-tested next pass, gap still there: unknown, cursor unchanged', `${u1b.state}/${u1b.checkedThrough}`, 'unknown/2026-12-21');
+  console.log(`     ${W.planSentence(u1)}`);
+
+  // 2. Breach before the gap — still a breach, and nothing about the gap on it.
+  const b2 = W.planEvaluate(aapl({ stop: 330 }), bars, NEXT);
+  row('breach before the gap: stopped on 12-18 (low 326.33 < 330)', `${b2.state}/${b2.breachPt}/${b2.breachExtreme}`, 'stopped/2026-12-18/326.33');
+  row('  ... carries no breachUntested', 'breachUntested' in b2, false);
+
+  // 3. Breach after the gap: own date, names the untested session.
+  const b3 = W.planEvaluate(aapl({ stop: 340.5, checkedThrough: '2026-12-21' }), bars, NEXT);
+  row('breach after the gap: stopped on 12-23 (low 340.38 < 340.5)', `${b3.state}/${b3.breachPt}/${b3.breachExtreme}`, 'stopped/2026-12-23/340.38');
+  row('  ... closedThrough from 12-23 close 341.70', b3.closedThrough, false);
+  row('  ... breachUntested names 12-22', j(b3.breachUntested), j(['2026-12-22']));
+  row('  ... the sentence says so', /2026-12-22 session before it had no bar in the feed and was never tested/.test(W.planSentence(b3)), true);
+  row('  ... and the wire carries it', j(W.planWire(b3).breachUntested), j(['2026-12-22']));
+  console.log(`     ${W.planSentence(b3)}`);
+  const b3m = W.planEvaluate(aapl({ stop: 340.5, checkedThrough: '2026-12-21' }), bars, MIDD);
+  row('mid-session: breach on the forming bar past the gap, partial', `${b3m.state}/${b3m.breachPt}/${b3m.breachPartial}/${j(b3m.breachUntested)}`, 'stopped/2026-12-23/true/["2026-12-22"]');
+  row('stays hit once hit (re-evaluated, same bars)', W.planEvaluate(b3, bars, NEXT).state, 'stopped');
+
+  // SELL mirror. Highs: 12-21 342.59 · 12-23 342.96.
+  const sell = o => aapl({ side: 'SELL', checkedThrough: '2026-12-21', ...o });
+  row('SELL, no breach (12-23 high 342.96 < 343.5): unknown', `${W.planEvaluate(sell({ stop: 343.5 }), bars, NEXT).state}`, 'unknown');
+  const s3 = W.planEvaluate(sell({ stop: 342.9 }), bars, NEXT);
+  row('SELL, breach after the gap (342.96 > 342.9)', `${s3.state}/${s3.breachPt}/${j(s3.breachUntested)}`, 'stopped/2026-12-23/["2026-12-22"]');
+
+  // 4. The bar returns: re-tested, decided on the real 12-22 bar. The OHLC below is the
+  //    hourly rebuild measured 2026-12-23 through the Worker (09:30–15:30 ET, 7 bars) —
+  //    used here only as a plausible filled bar, not as the Task-1 rebuild.
+  const fill = { d: '2026-12-22', o: 345.025, h: 345.60, l: 340.72, c: 341.60, v: 21730949 };
+  const filled = [...bars.filter(b => b.d < '2026-12-22'), fill, ...bars.filter(b => b.d > '2026-12-22')];
+  const back = W.planEvaluate(u1, filled, { ...preOpen('2026-12-24'), nullSessions: [] });
+  row('bar returns, no breach: open, cursor advances to 12-23', `${back.state}/${back.checkedThrough}/${back.unknownReason}`, 'open/2026-12-23/null');
+  const backHit = W.planEvaluate({ ...u1, stop: 341 }, filled, { ...preOpen('2026-12-24'), nullSessions: [] });
+  row('bar returns, low 340.72 < 341: stopped on 12-22, nothing untested', `${backHit.state}/${backHit.breachPt}/${'breachUntested' in backHit}`, 'stopped/2026-12-22/false');
+
+  // 5. Gaps that are not this plan's.
+  const issued = W.planApplyRating(null, 'BUY', bars, preOpen('2026-12-23'));
+  row('issued pre-open 12-23: cursor at the last completed bar, 12-21', issued.checkedThrough, '2026-12-21');
+  const iss = W.planEvaluate(issued, bars, NEXT);
+  row('  ... next pass: 12-22 predates the plan, not a gap → open', `${iss.state}/${iss.checkedThrough}`, `open/2026-12-23`);
+  const past = W.planEvaluate(aapl({ stop: 300, checkedThrough: '2026-12-22' }), bars, NEXT);
+  row('gap at or before the cursor is ignored', `${past.state}/${past.checkedThrough}`, 'open/2026-12-23');
+  const evening = W.planEvaluate(aapl({ stop: 300 }), bars.filter(b => b.d <= '2026-12-21'), { ...afterBell('2026-12-22'), nullSessions: nul });
+  row('12-22 evening, its entry null and nothing after it: cursor held at 12-21', `${evening.state}/${evening.checkedThrough}`, 'open/2026-12-21');
+
+  // 6. The stop only tightens: an unknown plan is not ratcheted.
+  const rat = W.planApplyRating(u1, 'BUY', bars, NEXT);
+  row('unknown + same-side rating: stop unchanged, still unknown', `${rat.state}/${rat.stop}`, 'unknown/300');
+  const reissue = W.planApplyRating(b3, 'BUY', bars, NEXT);
+  row('re-entry after the post-gap stop-out: priorStop keeps breachUntested', j(reissue.priorStop?.breachUntested), j(['2026-12-22']));
+  row('  ... the new plan clears it', reissue.breachUntested, null);
+
+  // 7. Wiring: tickerEvidence → analysisPlanContext reaches the scan.
+  const ev = W.tickerEvidence(R, preOpen('2026-12-24'));
+  row('tickerEvidence publishes nullSessions', j(ev.nullSessions), j(['2026-12-22']));
+  const pc = W.analysisPlanContext('AAPL', { planRaw: aapl({ stop: 300 }), evidence: ev, clock: preOpen('2026-12-24') });
+  row('analysisPlanContext: evaluated plan unknown', `${pc.evaluated.state}/${pc.evaluated.checkedThrough}`, 'unknown/2026-12-21');
+  row('  ... the prompt block carries the reason', pc.block.includes(GAPMSG), true);
+
+  // 8. (g) The field names on the wire. The batch row calls planWire(raw) — compact.
+  const wire = W.planWire(u1), full = W.planWire(u1, { full: true });
+  console.log('     batch-row plan block for this unknown plan:\n' + JSON.stringify(wire, null, 1).split('\n').map(l => '       ' + l).join('\n'));
+  row('batch row: reason in `reason`', wire.reason, GAPMSG);
+  row('batch row: no `unknownReason` key', 'unknownReason' in wire, false);
+  row('full wire (analysis GET, synthesis POST): both keys, same text', `${full.unknownReason === GAPMSG}/${full.reason === GAPMSG}`, 'true/true');
+}
+
 process.exit(reportVerdict({
-  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 603,
+  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 641,
 }));

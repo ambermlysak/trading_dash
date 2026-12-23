@@ -1555,6 +1555,29 @@ function planBarsFromChart(result) {
   return out;
 }
 
+/** The ET session dates of the chart entries `planBarsFromChart` drops: an entry
+ *  with a timestamp and NO finite close. Measured 2026-12-23: Yahoo's daily series
+ *  carried 2026-12-22 as an entry whose open/high/low/close/volume were all null,
+ *  on every name checked (AAPL, AMZN, AVGO, SPY, at 3mo and 6mo), while the hourly
+ *  series held the whole session. Dropped silently, the scan walked past it and
+ *  `checkedThrough` moved beyond a session no stop was ever tested on. The entry's
+ *  OWN timestamp marks the session — no trading calendar is consulted. A date that
+ *  also has a finite-close entry is not missing and is not returned. Sorted, unique. */
+function planNullSessionsFromChart(result) {
+  const ts = result?.timestamp;
+  const q  = result?.indicators?.quote?.[0] || {};
+  if (!Array.isArray(ts)) return [];
+  const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' });
+  const fin = v => typeof v === 'number' && Number.isFinite(v);
+  const nul = new Set(), have = new Set();
+  for (let i = 0; i < ts.length; i++) {
+    if (!Number.isFinite(ts[i])) continue;
+    const d = fmt.format(new Date(ts[i] * 1000));
+    (fin(q.close?.[i]) ? have : nul).add(d);
+  }
+  return [...nul].filter(d => !have.has(d)).sort();
+}
+
 /** Completed sessions vs today's forming bar. The last bar is FORMING when it is
  *  dated today (ET) and the 4:00pm ET bell has not rung — the same settle hour
  *  `swingChannel` uses. An unknown hour reads as forming: the safe direction,
@@ -1652,6 +1675,8 @@ function planWire(raw, { error = null, full = false } = {}) {
     issuedPt: p.issuedPt ?? null, reentry: p.reentry ?? false, priorStop: p.priorStop ?? null,
     breachPt: p.breachPt ?? null, breachExtreme: p.breachExtreme ?? null, closedThrough: p.closedThrough ?? null,
     stopHistory: p.stopHistory ?? [], checkedThrough: p.checkedThrough ?? null, asOf: p.updatedTs ?? null,
+    // Only on a breach found past an untested null session (planScan); absent otherwise.
+    ...(p.breachUntested?.length ? { breachUntested: p.breachUntested } : {}),
     ...(p.state === 'unknown' ? { reason: p.unknownReason ?? 'no reason recorded' } : {}),
   };
 }
@@ -1686,7 +1711,18 @@ function planMayRatchet(completed, ctx = {}) {
 }
 
 /** Scan the bars after `checkedThrough` for a trade through the stop. `ctx`
- *  carries `todayPt` and `livePrice`, used only by the issue-day rule above. */
+ *  carries `todayPt` and `livePrice`, used only by the issue-day rule above, and
+ *  `nullSessions` (`planNullSessionsFromChart`).
+ *
+ *  A NULL SESSION IS NEVER SKIPPED SILENTLY (2026-12-23). A session whose chart
+ *  entry has no close is a GAP when it lies after the cursor, on or after the issue
+ *  date (an earlier session predates the plan), has no bar, and is finished — at or
+ *  before the last completed bar, or before the forming one. Sessions before the gap
+ *  are tested as always and a breach there is a breach. The cursor stops at the last
+ *  session before the gap and the result is `unknown`, so `planEvaluate` re-tests it
+ *  on every later pass. Sessions AFTER the gap are still scanned, so a stop plainly
+ *  through today is not hidden behind an older gap: such a breach keeps its own date
+ *  and names the untested sessions before it in `breachUntested`. */
 function planScan(plan, completed, partial, ctx = {}) {
   const bars = partial ? [...completed, partial] : completed;
   if (plan.stop == null) return { tested: false, reason: plan.stopReason || 'no stop to test' };
@@ -1697,6 +1733,14 @@ function planScan(plan, completed, partial, ctx = {}) {
     return { unknown: true, reason: `bars begin ${bars[0].d}, after the last session checked (${from})` };
   }
   let through = from;
+  const lastDone = completed.length ? completed[completed.length - 1].d : null;
+  const barDays  = new Set(bars.map(b => b.d));
+  const gaps = (Array.isArray(ctx.nullSessions) ? ctx.nullSessions : [])
+    .filter(d => typeof d === 'string' && d > from && d >= (plan.issuedPt ?? '') && !barDays.has(d)
+      && ((lastDone != null && d <= lastDone) || (partial != null && d < partial.d)))
+    .sort();
+  const gap = gaps.length ? gaps[0] : null;
+  const alsoUntested = [];     // after the gap: sessions missing the extreme the test needs
   const liveOnlyDay = plan.issuedInSession ? plan.issuedPt : null;
   const issueBar = liveOnlyDay && from < liveOnlyDay ? completed.find(b => b.d === liveOnlyDay) : null;
   if (liveOnlyDay && ctx.todayPt === liveOnlyDay && !issueBar) {
@@ -1715,21 +1759,27 @@ function planScan(plan, completed, partial, ctx = {}) {
   if (liveOnlyDay && from < liveOnlyDay && ctx.todayPt > liveOnlyDay && !issueBar) {
     return { unknown: true, reason: `the ${liveOnlyDay} session, the day the plan was issued mid-session, has no completed bar, so its close cannot be tested` };
   }
+  // A breach found past the gap names the sessions before it that were never tested.
+  const untestedBefore = d => [...gaps, ...alsoUntested].filter(g => g < d).sort();
+  const untested = d => (gap != null && d > gap) ? { breachUntested: untestedBefore(d) } : {};
   for (const b of bars) {
     if (b.d <= from) continue;
     const isPartial = b === partial;
+    const pastGap = gap != null && b.d > gap;
     if (b.d === liveOnlyDay) {
       // The issue day: its CLOSE is tested, once. The low/high is not attributable.
       if (isPartial) continue;
       if (plan.side === 'BUY' ? b.c < plan.stop : b.c > plan.stop) {
         return { breach: true, breachPt: b.d, breachExtreme: planR(b.c), breachClose: planR(b.c),
-          breachPartial: false, closedThrough: true };
+          breachPartial: false, closedThrough: true, ...untested(b.d) };
       }
-      through = b.d;
+      if (!pastGap) through = b.d;
       continue;
     }
     const ext = plan.side === 'BUY' ? b.l : b.h;
     if (ext == null) {
+      // Past a gap the result is already unknown; keep scanning for a later breach.
+      if (pastGap) { alsoUntested.push(b.d); continue; }
       return { unknown: true, reason: `the ${b.d} session has no ${plan.side === 'BUY' ? 'low' : 'high'} in the bars` };
     }
     const hit = plan.side === 'BUY' ? ext < plan.stop : ext > plan.stop;
@@ -1739,9 +1789,16 @@ function planScan(plan, completed, partial, ctx = {}) {
         breachPartial: isPartial,
         // A forming bar's close is not a close — through or not is unknowable yet.
         closedThrough: isPartial ? null : (plan.side === 'BUY' ? b.c < plan.stop : b.c > plan.stop),
+        ...untested(b.d),
       };
     }
-    if (!isPartial) through = b.d;
+    if (!isPartial && !pastGap) through = b.d;
+  }
+  if (gap != null) {
+    const more = [...gaps.slice(1), ...alsoUntested].sort();
+    return { unknown: true, checkedThrough: through,
+      reason: `the ${gap} session has no bar in the feed, so the stop cannot be tested for it`
+        + (more.length ? ` (also untested: ${more.join(', ')})` : '') };
   }
   return { tested: true, checkedThrough: through };
 }
@@ -1759,10 +1816,14 @@ function planEvaluate(prior, bars, ctx = {}) {
   const base = { ...p, evaluatedPt: ctx.todayPt ?? null, updatedTs: ctx.nowMs ?? null };
   const { completed, partial } = planSplitBars(bars, ctx);
   const s = planScan(p, completed, partial, ctx);
-  if (s.unknown) return { ...base, state: 'unknown', unknownReason: s.reason };
+  // A gap result carries the cursor up to the last session before the gap; it only
+  // ever moves forward over sessions that were tested.
+  if (s.unknown) return { ...base, state: 'unknown', unknownReason: s.reason,
+    ...(s.checkedThrough ? { checkedThrough: s.checkedThrough } : {}) };
   if (s.breach) {
     return { ...base, state: 'stopped', unknownReason: null, breachPt: s.breachPt, breachExtreme: s.breachExtreme,
-      breachClose: s.breachClose, breachPartial: s.breachPartial, closedThrough: s.closedThrough };
+      breachClose: s.breachClose, breachPartial: s.breachPartial, closedThrough: s.closedThrough,
+      ...(s.breachUntested ? { breachUntested: s.breachUntested } : {}) };
   }
   return { ...base, state: 'open', unknownReason: null,
     ...(s.tested ? { checkedThrough: s.checkedThrough } : {}) };
@@ -1787,7 +1848,7 @@ function planSettleBreach(p, bars, ctx) {
 function planPriorStopBlock(p) {
   return { side: p.side, stop: p.stop, issuedPt: p.issuedPt, breachPt: p.breachPt ?? null,
     breachExtreme: p.breachExtreme ?? null, breachClose: p.breachClose ?? null,
-    closedThrough: p.closedThrough ?? null };
+    closedThrough: p.closedThrough ?? null, ...(p.breachUntested?.length ? { breachUntested: p.breachUntested } : {}) };
 }
 
 /** POST-MODEL: apply the returned rating to the evaluated plan. The rating is
@@ -1819,7 +1880,7 @@ function planApplyRating(evaluated, rating, bars, ctx = {}) {
       stopHistory: s.stop != null ? [{ pt: today, stop: s.stop, basis: s.stopBasis, kind: 'issue' }] : [],
       reentry: false, priorStop: null, superseded: null,
       breachPt: null, breachExtreme: null, breachClose: null, breachPartial: null, closedThrough: null,
-      closedReason: null, closedPt: null, unknownReason: null,
+      breachUntested: null, closedReason: null, closedPt: null, unknownReason: null,
       ...extra,
     });
   };
@@ -1913,7 +1974,10 @@ function planSentence(plan) {
         : plan.closedThrough
           ? `The ${plan.breachPt} session ${ext} and closed at ${planFmt(plan.breachClose)}, ${dir} it.`
           : `The ${plan.breachPt} session ${ext}, ${dir} it, and closed back at ${planFmt(plan.breachClose)}.`;
-      return `${issued} ${stopTxt}. ${how} That entry is stopped out.`;
+      const gap = plan.breachUntested?.length
+        ? ` The ${plan.breachUntested.join(', ')} session${plan.breachUntested.length > 1 ? 's' : ''} before it had no bar in the feed and ${plan.breachUntested.length > 1 ? 'were' : 'was'} never tested against the stop.`
+        : '';
+      return `${issued} ${stopTxt}. ${how}${gap} That entry is stopped out.`;
     }
     case 'closed':
       return `${issued} ${stopTxt}. It was closed on ${plan.closedPt}: ${plan.closedReason}.`;
@@ -1937,8 +2001,8 @@ function planClock(now = new Date()) {
 
 /* Named FUNCTION exports for plan.check.mjs — every named export must be a
    function or workerd refuses to boot. */
-export { planBarsFromChart, planSplitBars, planAtr, planStopFor, readPlanRecord, planEvaluate,
-         planApplyRating, planSentence, planClock, planSessionInProgress, planPriorCall, planWithCall };
+export { planBarsFromChart, planNullSessionsFromChart, planSplitBars, planAtr, planStopFor, readPlanRecord, planEvaluate,
+         planApplyRating, planSentence, planClock, planSessionInProgress, planPriorCall, planWithCall, planWire };
 /* …and the prompt half (2026-12-15), declared further down; hoisted bindings. */
 export { tickerEvidence, analysisEvidenceBlock, analysisHeadlines, analysisHeadlinesBlock, analysisPlanContext, analysisLevelsCited,
          analysisFlags, analysisFinalize, buildNightlyAnalysisPrompt, buildSynthesisPrompt,
@@ -7792,6 +7856,7 @@ const SMA_DIR_FLAT_PCT          = 0.1;    // a change smaller than this is "flat
 function tickerEvidence(chartResult, clock = {}) {
   const meta   = chartResult?.meta || {};
   const bars   = planBarsFromChart(chartResult);
+  const nullSessions = planNullSessionsFromChart(chartResult);   // for the plan scan only
   const { completed, partial } = planSplitBars(bars, clock);
   const closes = bars.map(b => b.c);
   const hl     = completed.filter(b => b.h != null && b.l != null);
@@ -7879,7 +7944,7 @@ function tickerEvidence(chartResult, clock = {}) {
   ].filter(([, v]) => fin(v) != null).map(([label, value]) => ({ label, value }));
 
   return {
-    bars, price, livePrice: fin(meta.regularMarketPrice), w52h, w52l, bandPos, rsi, sr, sr5, s50, s200, smaDir, trend, momentum: m, rvol, levels,
+    bars, nullSessions, price, livePrice: fin(meta.regularMarketPrice), w52h, w52l, bandPos, rsi, sr, sr5, s50, s200, smaDir, trend, momentum: m, rvol, levels,
     technicals: ['TECHNICALS AND PRICE ACTION', priceCtx ? priceCtx + '.' : 'Unavailable.', rangeCtx].filter(Boolean).join('\n'),
     momentumBlock: [`MOMENTUM\n${momentumCtx || 'Unavailable.'}`, volNote].filter(Boolean).join('\n'),
   };
@@ -7921,7 +7986,8 @@ function analysisHeadlinesBlock(sym, titles) {
  *  KV blip cannot replace a live stop with a freshly issued one. */
 function analysisPlanContext(sym, { planRaw, planError = null, evidence, clock }) {
   const priorPlan = planError ? null : readPlanRecord(planRaw);
-  const evaluated = planEvaluate(priorPlan, evidence?.bars || [], { ...clock, livePrice: evidence?.livePrice ?? null });
+  const evaluated = planEvaluate(priorPlan, evidence?.bars || [],
+    { ...clock, livePrice: evidence?.livePrice ?? null, nullSessions: evidence?.nullSessions ?? [] });
   const prior     = planPriorCall(priorPlan, clock?.todayPt);
   const price     = evidence?.price ?? null;
 
