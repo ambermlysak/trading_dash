@@ -36,6 +36,20 @@ no bar in the feed, so the stop cannot be tested for it"*, with `checkedThrough`
 session before it. **`breachUntested`** (string array of ET dates) appears on a `stopped`
 plan only when the breach was found after such an untested session; absent otherwise.
 
+**Since 2026-12-24 the Worker rebuilds such a session from Yahoo's hourly bars (BARFIX)
+before it tests the stop**, so that reason now appears only when the rebuild failed (the
+hourly fetch failed, a session bar was missing, or the self-check against intact days was
+off by more than 0.25%). A second reason is new: *"the rebuilt <date> low|high|close is
+within 2% of the stop; hourly bars are not precise enough to call it"* — also `unknown`,
+same rendering. Two new fields, each ABSENT when it does not apply (never `null` on the
+wire): **`breachRebuilt`** (an object, on a `stopped` plan whose breach session was a
+rebuilt bar: `{date, source: 'hourly', closeSource: 'previousClose'|'hourly', closeNote,
+bars, expectedBars, sessionRule, checkedAgainst[], checked, highDiffPct, lowDiffPct,
+closeDiffPct}`) and **`rebuiltTested`** (an array of those objects, the rebuilt sessions
+the stop was tested CLEAR on). Either means the call rested on hourly data rather than a
+daily bar, and a page should say so beside the state. The stored record also carries
+`rebuildFailed` (`[{date, reason}]` or null) on the two single-ticker payloads only.
+
 **`refKind`** says what the plan was issued from: `'close'` (the last completed close),
 `'live'` (issued while the market was open, from the price at that moment) or `null` (no
 reference, or no BUY/SELL plan). It describes the issue and does not change when the stop

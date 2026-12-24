@@ -1475,6 +1475,10 @@ const BARFIX_MIN_HOURLY_BARS = 6;      // fallback only: a date tradingPeriods d
 const BARFIX_TOL_PCT         = 0.25;   // self-check and previous-close tolerance, % of price
 const BARFIX_SELFCHECK_DATES = 3;      // nearest intact daily dates rebuilt and compared
 const BARFIX_RANGES          = ['5d', '1mo', '3mo'];   // shortest first; 3mo is the cap
+/* The plan engine's own band, SEPARATE from BARFIX_TOL_PCT: a rebuilt extreme within this
+   % of the stop, either side, is not called. The self-check bounds the typical error, not
+   the worst: SHOP 2026-12-18's rebuilt low sat 1.5% above its daily low. */
+const BARFIX_STOP_BAND_PCT   = 2.0;
 const BARFIX_ET = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' });
 const barfixEt  = s => BARFIX_ET.format(new Date(s * 1000));
 const barfixFin = v => typeof v === 'number' && Number.isFinite(v);
@@ -1765,6 +1769,24 @@ function planNullSessionsFromChart(result) {
   return [...nul].filter(d => !have.has(d)).sort();
 }
 
+/** The plan's bars with BARFIX's rebuilt sessions put in place, each carrying its
+ *  provenance as `rebuilt` (volume stays null). A date the bars already hold is never
+ *  replaced: a real bar beats a rebuilt one. */
+function planMergeRebuilt(bars, rebuilt) {
+  if (!Array.isArray(rebuilt) || !rebuilt.length) return bars;
+  const have = new Set(bars.map(b => b.d));
+  const add = rebuilt.filter(r => r && !have.has(r.d))
+    .map(r => ({ d: r.d, o: r.o, h: r.h, l: r.l, c: r.c, v: null, rebuilt: r.provenance }));
+  return add.length ? [...bars, ...add].sort((a, b) => (a.d < b.d ? -1 : a.d > b.d ? 1 : 0)) : bars;
+}
+
+/** Union of rebuilt sessions a plan's cursor has passed, by date, newest PLAN_HISTORY_MAX. */
+function planRebuiltLog(prev, add) {
+  const m = new Map((Array.isArray(prev) ? prev : []).map(x => [x.date, x]));
+  for (const x of add || []) m.set(x.date, x);
+  return [...m.values()].sort((a, b) => (a.date < b.date ? -1 : 1)).slice(-PLAN_HISTORY_MAX);
+}
+
 /** Completed sessions vs today's forming bar. The last bar is FORMING when it is
  *  dated today (ET) and the 4:00pm ET bell has not rung — the same settle hour
  *  `swingChannel` uses. An unknown hour reads as forming: the safe direction,
@@ -1780,8 +1802,12 @@ function planSplitBars(bars, { todayEt, etHour } = {}) {
 
 /** Wilder ATR over COMPLETED bars. Seed = mean of the first `period` true ranges,
  *  then ATR_t = (ATR_{t-1}·(period−1) + TR_t) / period through the last bar.
- *  Runs over the contiguous tail after the LAST bar missing a high or low, so a
- *  gap is never bridged with an invented range. Fewer than period + 1 usable
+ *  Runs over the contiguous tail after the LAST bar missing a high or low, so a bar
+ *  with a close but no range is never bridged. A session with NO CLOSE is a different
+ *  case: `planBarsFromChart` drops it, so it is not in `completed` at all and the
+ *  next session's true range IS measured from the close two sessions back — bridged
+ *  silently. A bar rebuilt from hourly bars (BARFIX, merged by planEvaluate) is in the
+ *  list, so with one present the next true range uses the rebuilt close. Fewer than period + 1 usable
  *  bars → null WITH a reason, never a short-window stand-in. */
 function planAtr(completed, period = PLAN_ATR_PERIOD) {
   const all = Array.isArray(completed) ? completed : [];
@@ -1829,7 +1855,7 @@ function planStopFor(side, completed, live = null) {
   const stop = planR(ref.c + sign * PLAN_STOP_ATR_MULT * a.atr);
   return {
     stop, refClose: planR(ref.c), refKind: ref.kind, refPt: ref.d, atr14: planR(a.atr, 4),
-    stopBasis: `${ref.kind === 'live' ? `live price ${planFmt(ref.c)} at issue` : `refClose ${planFmt(ref.c)} (${ref.d})`}`
+    stopBasis: `${ref.kind === 'live' ? `live price ${planFmt(ref.c)} at issue` : `refClose ${planFmt(ref.c)} (${ref.d}${last?.rebuilt ? ', a bar rebuilt from hourly bars' : ''})`}`
       + ` ${sign < 0 ? '−' : '+'} ${PLAN_STOP_ATR_MULT} × ATR14 ${planFmt(a.atr)}`,
     stopReason: null,
   };
@@ -1864,6 +1890,9 @@ function planWire(raw, { error = null, full = false } = {}) {
     stopHistory: p.stopHistory ?? [], checkedThrough: p.checkedThrough ?? null, asOf: p.updatedTs ?? null,
     // Only on a breach found past an untested null session (planScan); absent otherwise.
     ...(p.breachUntested?.length ? { breachUntested: p.breachUntested } : {}),
+    // BARFIX: a call that rested on a bar rebuilt from hourly data says so; absent otherwise.
+    ...(p.breachRebuilt ? { breachRebuilt: p.breachRebuilt } : {}),
+    ...(p.rebuiltTested?.length ? { rebuiltTested: p.rebuiltTested } : {}),
     ...(p.state === 'unknown' ? { reason: p.unknownReason ?? 'no reason recorded' } : {}),
   };
 }
@@ -1922,13 +1951,30 @@ function planScan(plan, completed, partial, ctx = {}) {
   let through = from;
   const lastDone = completed.length ? completed[completed.length - 1].d : null;
   const barDays  = new Set(bars.map(b => b.d));
-  const gaps = (Array.isArray(ctx.nullSessions) ? ctx.nullSessions : [])
-    .filter(d => typeof d === 'string' && d > from && d >= (plan.issuedPt ?? '') && !barDays.has(d)
-      && ((lastDone != null && d <= lastDone) || (partial != null && d < partial.d)))
-    .sort();
+  const liveOnlyDay = plan.issuedInSession ? plan.issuedPt : null;
+  // A HOLE is a session the stop cannot be called on: a null entry with no bar, or (BARFIX)
+  // a rebuilt bar whose tested figure sits within BARFIX_STOP_BAND_PCT of the stop.
+  const holes = new Map();
+  for (const d of (Array.isArray(ctx.nullSessions) ? ctx.nullSessions : [])) {
+    if (typeof d === 'string' && d > from && d >= (plan.issuedPt ?? '') && !barDays.has(d)
+      && ((lastDone != null && d <= lastDone) || (partial != null && d < partial.d))) {
+      holes.set(d, `the ${d} session has no bar in the feed, so the stop cannot be tested for it`);
+    }
+  }
+  for (const b of completed) {
+    if (!b.rebuilt || b.d <= from || b.d < (plan.issuedPt ?? '')) continue;
+    const what = b.d === liveOnlyDay ? 'close' : plan.side === 'BUY' ? 'low' : 'high';
+    const v = what === 'close' ? b.c : what === 'low' ? b.l : b.h;
+    if (Number.isFinite(v) && Math.abs(v - plan.stop) / plan.stop * 100 <= BARFIX_STOP_BAND_PCT) {
+      holes.set(b.d, `the rebuilt ${b.d} ${what} is within ${BARFIX_STOP_BAND_PCT}% of the stop; hourly bars are not precise enough to call it`);
+    }
+  }
+  const gaps = [...holes.keys()].sort();
   const gap = gaps.length ? gaps[0] : null;
   const alsoUntested = [];     // after the gap: sessions missing the extreme the test needs
-  const liveOnlyDay = plan.issuedInSession ? plan.issuedPt : null;
+  const rebuiltTested = [];    // rebuilt sessions tested clear and passed by the cursor
+  const rb = b => (b.rebuilt ? { breachRebuilt: b.rebuilt } : {});
+  const withLog = o => (rebuiltTested.length ? { ...o, rebuiltTested } : o);
   const issueBar = liveOnlyDay && from < liveOnlyDay ? completed.find(b => b.d === liveOnlyDay) : null;
   if (liveOnlyDay && ctx.todayPt === liveOnlyDay && !issueBar) {
     // Still the issue day and its bar has not completed (or the cursor is already
@@ -1950,17 +1996,17 @@ function planScan(plan, completed, partial, ctx = {}) {
   const untestedBefore = d => [...gaps, ...alsoUntested].filter(g => g < d).sort();
   const untested = d => (gap != null && d > gap) ? { breachUntested: untestedBefore(d) } : {};
   for (const b of bars) {
-    if (b.d <= from) continue;
+    if (b.d <= from || holes.has(b.d)) continue;
     const isPartial = b === partial;
     const pastGap = gap != null && b.d > gap;
     if (b.d === liveOnlyDay) {
       // The issue day: its CLOSE is tested, once. The low/high is not attributable.
       if (isPartial) continue;
       if (plan.side === 'BUY' ? b.c < plan.stop : b.c > plan.stop) {
-        return { breach: true, breachPt: b.d, breachExtreme: planR(b.c), breachClose: planR(b.c),
-          breachPartial: false, closedThrough: true, ...untested(b.d) };
+        return withLog({ breach: true, breachPt: b.d, breachExtreme: planR(b.c), breachClose: planR(b.c),
+          breachPartial: false, closedThrough: true, ...untested(b.d), ...rb(b) });
       }
-      if (!pastGap) through = b.d;
+      if (!pastGap) { through = b.d; if (b.rebuilt) rebuiltTested.push(b.rebuilt); }
       continue;
     }
     const ext = plan.side === 'BUY' ? b.l : b.h;
@@ -1971,23 +2017,22 @@ function planScan(plan, completed, partial, ctx = {}) {
     }
     const hit = plan.side === 'BUY' ? ext < plan.stop : ext > plan.stop;
     if (hit) {
-      return {
+      return withLog({
         breach: true, breachPt: b.d, breachExtreme: planR(ext), breachClose: planR(b.c),
         breachPartial: isPartial,
         // A forming bar's close is not a close — through or not is unknowable yet.
         closedThrough: isPartial ? null : (plan.side === 'BUY' ? b.c < plan.stop : b.c > plan.stop),
-        ...untested(b.d),
-      };
+        ...untested(b.d), ...rb(b),
+      });
     }
-    if (!isPartial && !pastGap) through = b.d;
+    if (!isPartial && !pastGap) { through = b.d; if (b.rebuilt) rebuiltTested.push(b.rebuilt); }
   }
   if (gap != null) {
     const more = [...gaps.slice(1), ...alsoUntested].sort();
-    return { unknown: true, checkedThrough: through,
-      reason: `the ${gap} session has no bar in the feed, so the stop cannot be tested for it`
-        + (more.length ? ` (also untested: ${more.join(', ')})` : '') };
+    return withLog({ unknown: true, checkedThrough: through,
+      reason: holes.get(gap) + (more.length ? ` (also untested: ${more.join(', ')})` : '') });
   }
-  return { tested: true, checkedThrough: through };
+  return withLog({ tested: true, checkedThrough: through });
 }
 
 /** PRE-MODEL: evaluate the prior plan against today's bars. This runs BEFORE the
@@ -2000,19 +2045,25 @@ function planEvaluate(prior, bars, ctx = {}) {
   if (!p) return null;
   if (p.state === 'stopped' && p.breachPartial) return planSettleBreach(p, bars, ctx);
   if (p.state !== 'open' && p.state !== 'unknown') return { ...p };
+  // BARFIX: `ctx.rebuilt` (barfixForChart's rebuilt bars) fill the empty sessions;
+  // `ctx.rebuildFailed` names the ones it could not, which stay gaps exactly as before.
+  const merged = planMergeRebuilt(bars, ctx.rebuilt);
+  const log = s => (s.rebuiltTested?.length ? { rebuiltTested: planRebuiltLog(p.rebuiltTested, s.rebuiltTested) } : {});
   const base = { ...p, evaluatedPt: ctx.todayPt ?? null, updatedTs: ctx.nowMs ?? null };
-  const { completed, partial } = planSplitBars(bars, ctx);
+  const { completed, partial } = planSplitBars(merged, ctx);
   const s = planScan(p, completed, partial, ctx);
   // A gap result carries the cursor up to the last session before the gap; it only
   // ever moves forward over sessions that were tested.
-  if (s.unknown) return { ...base, state: 'unknown', unknownReason: s.reason,
+  if (s.unknown) return { ...base, state: 'unknown', unknownReason: s.reason, ...log(s),
+    rebuildFailed: Array.isArray(ctx.rebuildFailed) && ctx.rebuildFailed.length ? ctx.rebuildFailed : null,
     ...(s.checkedThrough ? { checkedThrough: s.checkedThrough } : {}) };
   if (s.breach) {
-    return { ...base, state: 'stopped', unknownReason: null, breachPt: s.breachPt, breachExtreme: s.breachExtreme,
-      breachClose: s.breachClose, breachPartial: s.breachPartial, closedThrough: s.closedThrough,
-      ...(s.breachUntested ? { breachUntested: s.breachUntested } : {}) };
+    return { ...base, state: 'stopped', unknownReason: null, rebuildFailed: null, breachPt: s.breachPt, breachExtreme: s.breachExtreme,
+      breachClose: s.breachClose, breachPartial: s.breachPartial, closedThrough: s.closedThrough, ...log(s),
+      ...(s.breachUntested ? { breachUntested: s.breachUntested } : {}),
+      ...(s.breachRebuilt ? { breachRebuilt: s.breachRebuilt } : {}) };
   }
-  return { ...base, state: 'open', unknownReason: null,
+  return { ...base, state: 'open', unknownReason: null, rebuildFailed: null, ...log(s),
     ...(s.tested ? { checkedThrough: s.checkedThrough } : {}) };
 }
 
@@ -2035,7 +2086,8 @@ function planSettleBreach(p, bars, ctx) {
 function planPriorStopBlock(p) {
   return { side: p.side, stop: p.stop, issuedPt: p.issuedPt, breachPt: p.breachPt ?? null,
     breachExtreme: p.breachExtreme ?? null, breachClose: p.breachClose ?? null,
-    closedThrough: p.closedThrough ?? null, ...(p.breachUntested?.length ? { breachUntested: p.breachUntested } : {}) };
+    closedThrough: p.closedThrough ?? null, ...(p.breachUntested?.length ? { breachUntested: p.breachUntested } : {}),
+    ...(p.breachRebuilt ? { breachRebuilt: p.breachRebuilt } : {}) };
 }
 
 /** POST-MODEL: apply the returned rating to the evaluated plan. The rating is
@@ -2067,7 +2119,8 @@ function planApplyRating(evaluated, rating, bars, ctx = {}) {
       stopHistory: s.stop != null ? [{ pt: today, stop: s.stop, basis: s.stopBasis, kind: 'issue' }] : [],
       reentry: false, priorStop: null, superseded: null,
       breachPt: null, breachExtreme: null, breachClose: null, breachPartial: null, closedThrough: null,
-      breachUntested: null, closedReason: null, closedPt: null, unknownReason: null,
+      breachUntested: null, breachRebuilt: null, rebuiltTested: [], rebuildFailed: null,
+      closedReason: null, closedPt: null, unknownReason: null,
       ...extra,
     });
   };
@@ -2145,6 +2198,12 @@ function planWithCall(applied, priorPlan, result, bars, ctx = {}) {
   };
 }
 
+/** BARFIX: sessions the stop was tested on with a bar rebuilt from hourly data. */
+function planRebuiltSentence(plan) {
+  const ds = (plan?.rebuiltTested || []).map(x => x.date);
+  return ds.length ? ` The ${ds.join(', ')} session${ds.length > 1 ? 's' : ''} had no daily bar in the feed; the stop was tested against ${ds.length > 1 ? 'bars' : 'a bar'} rebuilt from hourly data.` : '';
+}
+
 /** One plain sentence describing the plan, for both prompts. Built by code. */
 function planSentence(plan) {
   if (!plan || plan.state === 'none') return 'No BUY or SELL plan is on record for this ticker.';
@@ -2153,7 +2212,8 @@ function planSentence(plan) {
   const dir = plan.side === 'BUY' ? 'below' : 'above';
   switch (plan.state) {
     case 'open':
-      return plan.stop != null ? `${issued} ${stopTxt}. It is still open.` : `${issued} ${stopTxt}, so whether it was traded through cannot be tested. It is open.`;
+      return (plan.stop != null ? `${issued} ${stopTxt}. It is still open.` : `${issued} ${stopTxt}, so whether it was traded through cannot be tested. It is open.`)
+        + planRebuiltSentence(plan);
     case 'stopped': {
       const ext = `traded to ${planFmt(plan.breachExtreme)}`;
       const how = plan.breachPartial
@@ -2164,7 +2224,10 @@ function planSentence(plan) {
       const gap = plan.breachUntested?.length
         ? ` The ${plan.breachUntested.join(', ')} session${plan.breachUntested.length > 1 ? 's' : ''} before it had no bar in the feed and ${plan.breachUntested.length > 1 ? 'were' : 'was'} never tested against the stop.`
         : '';
-      return `${issued} ${stopTxt}. ${how}${gap} That entry is stopped out.`;
+      const reb = plan.breachRebuilt
+        ? ` Yahoo published no daily bar for ${plan.breachPt}; that bar was rebuilt from hourly bars, so its ${plan.side === 'BUY' ? 'low' : 'high'} and close came from hourly data, not a daily bar.`
+        : '';
+      return `${issued} ${stopTxt}. ${how}${gap}${reb} That entry is stopped out.`;
     }
     case 'closed':
       return `${issued} ${stopTxt}. It was closed on ${plan.closedPt}: ${plan.closedReason}.`;
@@ -2188,7 +2251,7 @@ function planClock(now = new Date()) {
 
 /* Named FUNCTION exports for plan.check.mjs — every named export must be a
    function or workerd refuses to boot. */
-export { barfixWantedDates, barfixRangeFor, barfixSessions, barfixDay, barfixPrevClose, barfixRebuild, barfixForChart };
+export { analysisBarfix, planMergeRebuilt, barfixWantedDates, barfixRangeFor, barfixSessions, barfixDay, barfixPrevClose, barfixRebuild, barfixForChart };
 export { planBarsFromChart, planNullSessionsFromChart, planSplitBars, planAtr, planStopFor, readPlanRecord, planEvaluate,
          planApplyRating, planSentence, planClock, planSessionInProgress, planPriorCall, planWithCall, planWire };
 /* …and the prompt half (2026-12-15), declared further down; hoisted bindings. */
@@ -8172,10 +8235,14 @@ function analysisHeadlinesBlock(sym, titles) {
  *  `planError` is set when the `plan:` READ FAILED, which is not "no plan": the
  *  block says the state is unknown, and the finalizers write NO plan record, so a
  *  KV blip cannot replace a live stop with a freshly issued one. */
-function analysisPlanContext(sym, { planRaw, planError = null, evidence, clock }) {
+function analysisPlanContext(sym, { planRaw, planError = null, evidence, clock, barfix = null }) {
   const priorPlan = planError ? null : readPlanRecord(planRaw);
+  // BARFIX: the rebuilt bars join the plan's bars only — the evidence block the model
+  // reads (RSI, averages, volume) is built from the daily series exactly as before.
+  const planBars  = planMergeRebuilt(evidence?.bars || [], barfix?.rebuilt);
   const evaluated = planEvaluate(priorPlan, evidence?.bars || [],
-    { ...clock, livePrice: evidence?.livePrice ?? null, nullSessions: evidence?.nullSessions ?? [] });
+    { ...clock, livePrice: evidence?.livePrice ?? null, nullSessions: evidence?.nullSessions ?? [],
+      rebuilt: barfix?.rebuilt ?? [], rebuildFailed: barfix?.failed ?? [] });
   const prior     = planPriorCall(priorPlan, clock?.todayPt);
   const price     = evidence?.price ?? null;
 
@@ -8217,7 +8284,24 @@ function analysisPlanContext(sym, { planRaw, planError = null, evidence, clock }
   const planLine = planError ? 'Plan: unknown. Do not assume a plan is intact or that none exists.'
     : `Plan: ${planSentence(pl)}${planExtra}`;
   const block = ['PRIOR CALL AND PLAN STATE', callLine, planLine, moveLine, stopMoveLine].filter(Boolean).join('\n');
-  return { priorPlan, evaluated, prior, planError, block, levels, stopped: pl?.state === 'stopped' };
+  return { priorPlan, evaluated, prior, planError, block, levels, stopped: pl?.state === 'stopped', planBars, barfix };
+}
+
+/** BARFIX for the two plan writers: the empty daily sessions after the stored plan's
+ *  cursor (and on or after its issue date, as planScan counts gaps), rebuilt from one
+ *  hourly fetch. A SECOND round trip, after the plan record is in hand: no plan, a plan
+ *  that is not open or unknown, no stop, or nothing empty → null and no fetch. Never throws. */
+async function analysisBarfix(sym, { chartResult, planRaw, planError = null, price = null, clock, cache = null }) {
+  const p = planError ? null : readPlanRecord(planRaw);
+  if (!chartResult || !p || !['open', 'unknown'].includes(p.state) || p.stop == null) return null;
+  const from = p.checkedThrough ?? p.refPt ?? null;
+  if (!from) return null;
+  const dates = barfixWantedDates(chartResult, { todayEt: clock?.todayEt ?? null, after: from })
+    .filter(d => d >= (p.issuedPt ?? ''));
+  if (!dates.length) return null;
+  return barfixForChart(sym, chartResult, dates, {
+    clock: { todayEt: clock?.todayEt ?? null, etHour: clock?.etHour ?? null },
+    prevClose: barfixPrevClose(price, chartResult), cache });
 }
 
 /** What a writer persists when the model did not answer: the breach evaluation,
@@ -8345,7 +8429,8 @@ function analysisFlags(result, { plan, levels, trend = null }) {
 
 /** POST-MODEL, PURE: apply the rating to the plan and build both records. */
 function analysisFinalize(result, pc, evidence, clock) {
-  const bars = evidence?.bars || [];
+  // The plan's bars, rebuilt sessions included (planAtr then measures through them).
+  const bars = pc?.planBars || evidence?.bars || [];
   // An unreadable plan record is left alone, never overwritten by a fresh issue.
   const plan = pc.planError ? null
     : planWithCall(planApplyRating(pc.evaluated, result?.rating, bars, { ...clock, livePrice: evidence?.livePrice ?? null }),
@@ -8382,11 +8467,13 @@ async function gatherSynthesisFacts(sym, env, clock = planClock()) {
   const facts = { symbol: sym };
   const chartResult = chartRes.status === 'fulfilled' ? chartRes.value?.chart?.result?.[0] : null;
   facts.evidence = tickerEvidence(chartResult, clock);
-  facts.planCtx  = analysisPlanContext(sym, {
+  const planArgs = {
     planRaw:   planRes.status === 'fulfilled' ? planRes.value : null,
     planError: planRes.status === 'rejected' ? (planRes.reason?.message || 'KV read failed') : null,
-    evidence: facts.evidence, clock,
-  });
+  };
+  const barfix = await analysisBarfix(sym, { chartResult, ...planArgs, clock,
+    price: quoteRes.status === 'fulfilled' ? quoteRes.value?.quoteSummary?.result?.[0]?.price : null });
+  facts.planCtx  = analysisPlanContext(sym, { ...planArgs, evidence: facts.evidence, clock, barfix });
   facts.chartOk = !!chartResult;
 
   if (chartRes.status === 'fulfilled') {
@@ -17049,11 +17136,13 @@ async function refreshTickerAnalysis(ticker, env) {
 
     const chartResult = chartRes.status === 'fulfilled' ? chartRes.value?.chart?.result?.[0] : null;
     const evidence = tickerEvidence(chartResult, clock);
-    pc = analysisPlanContext(ticker, {
+    const planArgs = {
       planRaw:   planRes.status === 'fulfilled' ? planRes.value : null,
       planError: planRes.status === 'rejected' ? (planRes.reason?.message || 'KV read failed') : null,
-      evidence, clock,
-    });
+    };
+    const barfix = await analysisBarfix(ticker, { chartResult, ...planArgs, clock,
+      price: fundRes.status === 'fulfilled' ? fundRes.value?.quoteSummary?.result?.[0]?.price : null });
+    pc = analysisPlanContext(ticker, { ...planArgs, evidence, clock, barfix });
     const headlines = newsRes.status === 'fulfilled' ? analysisHeadlines(newsRes.value) : [];
 
     let fundCtx = '', sentimentCtx = '', sector = null, targetMean = null;

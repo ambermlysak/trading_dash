@@ -325,10 +325,10 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 of saved Yahoo chart responses it also prints each one's full block.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
-144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 712 / 307 / 122** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 763 / 307 / 122** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan / channel / chanscan — **4,052** (plan → 641 on 2026-12-23 with the null-session gap rule (b8da174, which left this list at 603) and → 712 on 2026-12-24 with the BARFIX helper, §31; chanscan 83 new on 2026-12-19, → 86 the same day with the 4-day walk-back, → 95 with the first-run evidence fields, → 115 with the manual run and → 122 when its cutoff moved to 2:00pm PT, offline on a fixed clock, so its floor IS its fixed count; channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
+printtape / postopen / plan / channel / chanscan — **4,103** (plan → 641 on 2026-12-23 with the null-session gap rule (b8da174, which left this list at 603) → 712 on 2026-12-24 with the BARFIX helper, §31, and → 763 the same day with the plan engine on a rebuilt bar, §32; chanscan 83 new on 2026-12-19, → 86 the same day with the 4-day walk-back, → 95 with the first-run evidence fields, → 115 with the manual run and → 122 when its cutoff moved to 2:00pm PT, offline on a fixed clock, so its floor IS its fixed count; channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
 80 → 108 → 111 → 113 → 116 the same day, its new §8 importing the default export to drive the real batch
 and analysis handlers; the last full run that day observed 3,584 with 3 failing, all
@@ -511,7 +511,12 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
   since issue against a tightened stop fabricates a breach. Missing bars are
   **`unknown`, never `open`** — and that includes a session whose chart entry has NO CLOSE
   (`planNullSessionsFromChart`, 2026-12-23): the cursor stops before it, the reason names
-  it, later sessions are still scanned, and a breach past it carries `breachUntested`. **Nothing purges the key** and no POST/DELETE route can
+  it, later sessions are still scanned, and a breach past it carries `breachUntested`. **Since
+  2026-12-24 the two writers first try to REBUILD that session (`analysisBarfix`, one hourly
+  fetch after the plan record is read)**: a rebuilt bar decides the stop unless its tested
+  figure is within `BARFIX_STOP_BAND_PCT` (2%) of the stop, either side — then `unknown`,
+  never called — and a call decided on one carries `breachRebuilt` / `rebuiltTested`. The
+  rebuilt bars join the PLAN's bars only; the evidence the model reads is unchanged. **Nothing purges the key** and no POST/DELETE route can
   reach it; only the two analysis writers write it. Stop = `refClose` ∓
   `PLAN_STOP_ATR_MULT` (2) × ATR14 of completed sessions, a width nothing has calibrated.
   **`refClose` is the last completed close (`refKind: 'close'`), except for a plan issued or
@@ -521,7 +526,7 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
   `schema · side · state · issuedPt · issuedInSession · refPt · refClose · refKind · atr14 · stop ·
   stopBasis · stopReason · checkedThrough · ratchetPt · stopHistory[≤10] · reentry ·
   priorStop · superseded · breachPt · breachExtreme · breachClose · breachPartial ·
-  closedThrough · breachUntested · closedReason · closedPt · unknownReason · evaluatedPt · updatedTs ·
+  closedThrough · breachUntested · breachRebuilt · rebuiltTested · rebuildFailed · closedReason · closedPt · unknownReason · evaluatedPt · updatedTs ·
   lastCall · prevCall`. Transitions and gaps: ARCHITECTURE.md *"The plan record"*
 - **THE PRIOR CALL IS READ FROM THE PLAN RECORD, NEVER FROM `analysis:`** (2026-12-16).
   `lastCall` `{rating, recommendation, changedSince, basisAfterStop, ptDate, refClose, ts}`
@@ -994,7 +999,19 @@ last ten, whose evidence is in [`docs/history.md`](docs/history.md).
   that morning. **A drop that is invisible to the reader that needs it is a skip**:
   `planNullSessionsFromChart` returns the dropped dates off the entries' own timestamps,
   and the scan holds its cursor before such a session and reads `unknown` until it has a
-  bar. Evidence: [`docs/history.md`](docs/history.md) *"The null session"*.
+  bar. Evidence: [`docs/history.md`](docs/history.md) *"The null session"*. **Since 2026-12-24
+  the rebuild resolves such an unknown plan, unless the rebuilt extreme is within the 2% band
+  or the self-check fails** (then it stays unknown exactly as before).
+- **A BAR REBUILT FROM HOURLY DATA IS GOOD ENOUGH FOR A STOP THAT IS FAR AWAY AND NOT FOR ONE
+  THAT IS CLOSE: a 0.25% self-check bounds the typical error, not the worst.** On days that
+  have both series, the hourly high and low usually equal the daily bar's exactly — and SHOP
+  2026-12-18's rebuilt low sat **1.5% above** its daily low (APP 12-18 +0.57, CRWV 12-21 −0.84
+  below: both directions). A stop 1% under a rebuilt low could have been traded through on
+  the real tape. So the plan engine has its own band, `BARFIX_STOP_BAND_PCT` (2.0%), **never
+  to be replaced by `BARFIX_TOL_PCT`**: inside it the session stays `unknown` with the reason
+  *"the rebuilt <date> low is within 2% of the stop; hourly bars are not precise enough to
+  call it"*. Outside it the rebuilt bar decides, and the decision carries its provenance.
+  Evidence: [`docs/history.md`](docs/history.md) *"The empty daily bar"*.
 
 ## Verification standard
 

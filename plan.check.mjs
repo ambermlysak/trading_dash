@@ -62,6 +62,10 @@
  *      SYNTHETIC self-check rejects (low +1.5% — the size of the SHOP 12-18 error — close, high),
  *      the previous close used / absent / outside tolerance, session length from tradingPeriods
  *      (full, half day, fallback), fewer intact dates, and the fetch (none, once, 429, throw).
+ *  32. The plan engine uses a rebuilt bar: clearly clear (open, cursor past it, provenance), clearly
+ *      through (stopped, breachRebuilt), the 2% band at 1.9% / 2.1% on both sides for BUY and SELL,
+ *      a breach after a band hole, a failed self-check and a 429 (unknown as before), the writers'
+ *      helper's fetches, ATR14 through the rebuilt session, and a rebuilt reference close.
  */
 import fs from 'fs';
 import { tally, record, reportVerdict, populated } from './check-harness.mjs';
@@ -91,6 +95,7 @@ const src = fs.readFileSync('worker.js', 'utf8');
 const t = tally();
 const pad = (s, n) => String(s).padEnd(n);
 const j = v => JSON.stringify(v);
+const planR2 = v => (Math.round(v * 100) / 100).toFixed(2);
 function row(label, got, want, ok = Object.is(got, want)) {
   record(t, ok);
   console.log(`  ${pad(label, 58)} got ${pad(j(got), 24)} want ${pad(j(want), 24)} ${ok ? 'ok' : '<<< MISMATCH'}`);
@@ -1628,6 +1633,140 @@ console.log('\n== 31. BARFIX: an empty daily bar rebuilt from Yahoo\'s own hourl
   FETCH = async () => new Response('{}', { status: 404 });
 }
 
+console.log('\n== 32. The plan engine uses a rebuilt bar (BARFIX, Task 0(d)) =============\n');
+/* The real AAPL 2026-12-23 daily response with its all-null 12-22 entry, and 12-22 rebuilt
+   by barfixRebuild from the real hourly response (h 345.60, l 340.72). The 06:00 PT pass on
+   12-23 is the clock (preOpen('2026-12-23')): bars through 12-21 completed, 12-22 the empty
+   session, cursor at 12-21 — exactly the morning the gap first mattered. Stops are placed
+   so the rebuilt extreme sits a stated % from them; each % is printed beside its row. */
+{
+  const F = n => JSON.parse(fs.readFileSync(`fixtures/${n}`, 'utf8'));
+  const A  = F('barfix-AAPL-2026-12-23.1d.json').chart.result[0];
+  const H  = F('barfix-AAPL-2026-12-23.1h.json').chart.result[0];
+  const PX = F('barfix-AAPL-2026-12-23.price.json').quoteSummary.result[0].price;
+  const GAPMSG = 'the 2026-12-22 session has no bar in the feed, so the stop cannot be tested for it';
+  const CLK = preOpen('2026-12-23');
+  const bars21 = W.planBarsFromChart(A).filter(b => b.d <= '2026-12-21');
+  const fix = W.barfixRebuild(H, A, ['2026-12-22'], { todayEt: '2026-12-23', etHour: 9, prevClose: null });
+  const R22 = fix.rebuilt[0];
+  row('the rebuilt 12-22 bar (hourly close; 12-22 is the latest completed at 06:00 PT 12-23)', `${planR2(R22.l)}/${planR2(R22.h)}/${planR2(R22.c)}/${R22.provenance.closeSource}`, '340.72/345.60/341.60/hourly');
+  const ctx = { ...CLK, nullSessions: ['2026-12-22'], rebuilt: [R22] };
+  const P = o => seed({ issuedPt: '2026-12-16', refPt: '2026-12-15', refClose: 330, checkedThrough: '2026-12-21', ...o });
+  const dist = (v, s) => (Math.abs(v - s) / s * 100).toFixed(3) + '%';
+
+  // 1. Without the rebuild: b8da174's answer, unchanged.
+  // On this clock 12-22 has nothing after it, so under b8da174 it is not a gap yet: open,
+  // the cursor unable to pass it. On 12-24 (12-23 completed) it is a gap: unknown.
+  const u = W.planEvaluate(P({ stop: 300 }), bars21, { ...CLK, nullSessions: ['2026-12-22'] });
+  row('no rebuild, 06:00 PT 12-23: open, cursor held at 12-21 (b8da174)', `${u.state}/${u.checkedThrough}`, 'open/2026-12-21');
+  const N24 = { ...preOpen('2026-12-24'), nullSessions: ['2026-12-22'] }, barsAll0 = W.planBarsFromChart(A);
+  const u24 = W.planEvaluate(P({ stop: 300 }), barsAll0, N24);
+  row('no rebuild, 06:00 PT 12-24: unknown, cursor 12-21, the b8da174 reason', `${u24.state}/${u24.checkedThrough}/${u24.unknownReason === GAPMSG}`, 'unknown/2026-12-21/true');
+
+  // 2. Clearly clear (BUY stop 300, low 340.72 is 13.6% above): open, cursor advances past it.
+  const o = W.planEvaluate(P({ stop: 300 }), bars21, ctx);
+  row('BUY clearly clear: open, cursor advances to 12-22', `${o.state}/${o.checkedThrough}`, 'open/2026-12-22');
+  row('  ... rebuiltTested carries the provenance', j(o.rebuiltTested?.map(x => `${x.date}/${x.source}/${x.closeSource}`)), j(['2026-12-22/hourly/hourly']));
+  row('  ... on the compact wire too', j(W.planWire(o).rebuiltTested?.map(x => x.date)), j(['2026-12-22']));
+  console.log(`     ${W.planSentence(o)}`);
+  row('  ... the prompt sentence says the stop was tested on a rebuilt bar', W.planSentence(o).includes('tested against a bar rebuilt from hourly data'), true);
+  const o2 = W.planEvaluate(o, bars21, ctx);
+  row('  ... re-evaluated: still open, the log not duplicated', `${o2.state}/${o2.rebuiltTested.length}`, 'open/1');
+
+  // 3. Clearly through (BUY stop 348, low 340.72 is 2.09% under — choose 350: 2.65%).
+  const b = W.planEvaluate(P({ stop: 350 }), bars21, ctx);
+  console.log(`     BUY stop 350: rebuilt low ${dist(R22.l, 350)} from it`);
+  row('BUY clearly through: stopped, breachPt 12-22, extreme the rebuilt low', `${b.state}/${b.breachPt}/${b.breachExtreme}`, 'stopped/2026-12-22/340.72');
+  row('  ... closedThrough from the rebuilt close 341.60 < 350', b.closedThrough, true);
+  row('  ... flagged rebuilt: breachRebuilt names the date and the hourly source', `${b.breachRebuilt?.date}/${b.breachRebuilt?.source}`, '2026-12-22/hourly');
+  row('  ... on the compact wire', W.planWire(b).breachRebuilt?.date, '2026-12-22');
+  console.log(`     ${W.planSentence(b)}`);
+  row('  ... the prompt sentence says the low came from hourly data', W.planSentence(b).includes('rebuilt from hourly bars, so its low and close came from hourly data'), true);
+  row('  ... stays stopped when evaluated again', W.planEvaluate(b, bars21, ctx).state, 'stopped');
+  row('  ... a re-entry keeps breachRebuilt in priorStop', W.planApplyRating(b, 'BUY', W.planMergeRebuilt(bars21, [R22]), CLK).priorStop?.breachRebuilt?.date, '2026-12-22');
+
+  // 4. The 2% band, both sides of the stop, BUY (low 340.72) and SELL (high 345.60).
+  const band = (side, v, pct, above) => planR2(above ? v / (1 - pct / 100) : v / (1 + pct / 100));
+  const cases = [
+    ['BUY',  R22.l, 1.9, false, 'unknown'], ['BUY',  R22.l, 2.1, false, 'open'],      // stop under the low
+    ['BUY',  R22.l, 1.9, true,  'unknown'], ['BUY',  R22.l, 2.1, true,  'stopped'],   // stop over the low
+    ['SELL', R22.h, 1.9, true,  'unknown'], ['SELL', R22.h, 2.1, true,  'open'],      // stop over the high
+    ['SELL', R22.h, 1.9, false, 'unknown'], ['SELL', R22.h, 2.1, false, 'stopped'],   // stop under the high
+  ];
+  for (const [side, v, pct, above, want] of cases) {
+    const stop = band(side, v, pct, above);
+    const e = W.planEvaluate(P({ side, stop }), bars21, ctx);
+    const what = side === 'BUY' ? 'low' : 'high';
+    row(`${side} stop ${stop} ${above ? 'above' : 'below'} the rebuilt ${what} (${dist(v, stop)}): ${want}`, e.state, want);
+    if (want === 'unknown') {
+      row(`  ... cursor held at 12-21, too-close reason`, `${e.checkedThrough}/${e.unknownReason}`,
+        `2026-12-21/the rebuilt 2026-12-22 ${what} is within 2% of the stop; hourly bars are not precise enough to call it`);
+    } else if (want === 'open') {
+      row(`  ... decided on the rebuilt bar: cursor 12-22, provenance logged`, `${e.checkedThrough}/${e.rebuiltTested?.[0]?.date}`, '2026-12-22/2026-12-22');
+    } else {
+      row(`  ... breachPt 12-22, breachRebuilt`, `${e.breachPt}/${e.breachRebuilt?.date}`, '2026-12-22/2026-12-22');
+    }
+  }
+  // The band is not the self-check tolerance: 0.25% would have decided all four 1.9% rows.
+  row('BARFIX_STOP_BAND_PCT is 2.0 and BARFIX_TOL_PCT 0.25, separate constants', /const BARFIX_STOP_BAND_PCT\s*=\s*2\.0;/.test(src) && /const BARFIX_TOL_PCT\s*=\s*0\.25;/.test(src), true);
+
+  // 5. A sessions-after-the-band-hole breach still lands, naming the hole as untested.
+  const MID = { ...midSession('2026-12-23'), nullSessions: ['2026-12-22'], rebuilt: [R22] };
+  const barsAll = W.planBarsFromChart(A);
+  const sb = band('BUY', R22.l, 1.9, true);   // 12-22 too close; 12-23's forming low 340.38 is under it
+  const e5 = W.planEvaluate(P({ stop: sb }), barsAll, MID);
+  row(`BUY stop ${sb}: 12-22 held, 12-23 forming low 340.38 through it → stopped 12-23`, `${e5.state}/${e5.breachPt}/${j(e5.breachUntested)}`, `stopped/2026-12-23/${j(['2026-12-22'])}`);
+
+  // 6. A failed rebuild leaves the plan unknown exactly as b8da174 does.
+  const rej = W.barfixRebuild(F('barfix-SYNTHETIC-AAPL-low-reject.1h.json').chart.result[0], A, ['2026-12-22'], { todayEt: '2026-12-23', etHour: 9 });
+  const f6 = W.planEvaluate(P({ stop: 300 }), barsAll0, { ...N24, rebuilt: rej.rebuilt, rebuildFailed: rej.failed });
+  const f6a = W.planEvaluate(P({ stop: 300 }), bars21, { ...CLK, nullSessions: ['2026-12-22'], rebuilt: rej.rebuilt, rebuildFailed: rej.failed });
+  row('SYNTHETIC reject at 06:00 PT 12-23: open/12-21, identical to no rebuild', `${f6a.state}/${f6a.checkedThrough}`, `${u.state}/${u.checkedThrough}`);
+  row('SYNTHETIC self-check reject: unknown, cursor 12-21, the b8da174 reason', `${f6.state}/${f6.checkedThrough}/${f6.unknownReason === GAPMSG}`, 'unknown/2026-12-21/true');
+  row('  ... the rebuild failure is recorded beside it', f6.rebuildFailed?.[0]?.reason.startsWith('the hourly bars do not reproduce'), true);
+  row('  ... and never ratcheted', W.planApplyRating(f6, 'BUY', barsAll0, preOpen('2026-12-24')).stop, 300);
+
+  // 7. Through the writers' helper: the fetch, the previous close, the 429.
+  const plan = P({ stop: 300 }), MCLK = midSession('2026-12-23');
+  let n = fetchLog.length;
+  row('analysisBarfix: no plan → no fetch', `${await W.analysisBarfix('AAPL', { chartResult: A, planRaw: null, clock: MCLK })}/${fetchLog.length - n}`, 'null/0');
+  row('analysisBarfix: cursor already at 12-22 → no fetch', `${await W.analysisBarfix('AAPL', { chartResult: A, planRaw: P({ stop: 300, checkedThrough: '2026-12-22' }), clock: MCLK })}/${fetchLog.length - n}`, 'null/0');
+  row('analysisBarfix: a stopped plan → no fetch', `${await W.analysisBarfix('AAPL', { chartResult: A, planRaw: b, clock: MCLK })}/${fetchLog.length - n}`, 'null/0');
+  row('analysisBarfix: the NVDA 12-15 fixture (no empty entry) → no fetch', `${await W.analysisBarfix('NVDA', { chartResult: load('NVDA'), planRaw: seed({ issuedPt: '2026-12-10', refPt: '2026-12-09', checkedThrough: '2026-12-10', stop: 100 }), clock: preOpen('2026-12-15') })}/${fetchLog.length - n}`, 'null/0');
+  FETCH = async () => new Response(JSON.stringify({ chart: { result: [H] } }), { status: 200 });
+  n = fetchLog.length;
+  const bf = await W.analysisBarfix('AAPL', { chartResult: A, planRaw: plan, price: PX, clock: MCLK });
+  row('analysisBarfix: one hourly fetch, 12-22 rebuilt with the previous close', `${fetchLog.length - n}/${bf.rebuilt[0]?.c}/${bf.rebuilt[0]?.provenance.closeSource}`, '1/341.54/previousClose');
+  const ev = W.tickerEvidence(A, MCLK);
+  const pc = W.analysisPlanContext('AAPL', { planRaw: plan, evidence: ev, clock: MCLK, barfix: bf });
+  row('analysisPlanContext: open, cursor past 12-22', `${pc.evaluated.state}/${pc.evaluated.checkedThrough}`, 'open/2026-12-22');
+  row('  ... the evidence block the model reads is unchanged (no rebuilt bar in it)', ev.bars.some(x => x.d === '2026-12-22'), false);
+  row('  ... the prompt block names the rebuilt session', pc.block.includes('2026-12-22 session had no daily bar in the feed'), true);
+  FETCH = async () => new Response('{}', { status: 429 });
+  const bf429 = await W.analysisBarfix('AAPL', { chartResult: A, planRaw: plan, price: PX, clock: MCLK });
+  const pc429 = W.analysisPlanContext('AAPL', { planRaw: plan, evidence: ev, clock: MCLK, barfix: bf429 });
+  row('hourly fetch 429: unknown, the b8da174 reason, the failure recorded', `${pc429.evaluated.state}/${pc429.evaluated.unknownReason === GAPMSG}/${pc429.evaluated.rebuildFailed?.[0]?.reason.includes('Yahoo 429')}`, 'unknown/true/true');
+  FETCH = async () => new Response('{}', { status: 404 });
+
+  // 8. planAtr through the rebuilt session: the 12-23 true range uses 12-22's rebuilt close.
+  const CL = preOpen('2026-12-24');
+  const merged = W.planMergeRebuilt(W.planSplitBars(barsAll, CL).completed, [R22]);
+  const plain  = W.planSplitBars(barsAll, CL).completed;
+  const indep = s => { // Wilder, written out again: seed mean of TR 1..14, then the recursion.
+    const tr = s.map((x, i) => i ? Math.max(x.h - x.l, Math.abs(x.h - s[i - 1].c), Math.abs(x.l - s[i - 1].c)) : null);
+    let a = tr.slice(1, 15).reduce((p, q) => p + q, 0) / 14;
+    for (let i = 15; i < s.length; i++) a = (a * 13 + tr[i]) / 14;
+    return a;
+  };
+  near('ATR14 with the rebuilt bar = an independent Wilder over the merged bars', W.planAtr(merged).atr, indep(merged), 1e-9);
+  near('ATR14 without it = the same over the bars with 12-22 dropped (bridged)', W.planAtr(plain).atr, indep(plain), 1e-9);
+  console.log(`     ATR14 through 12-23: ${W.planAtr(plain).atr.toFixed(4)} bridged · ${W.planAtr(merged).atr.toFixed(4)} with 12-22 rebuilt`);
+  row('  ... they differ (the rebuilt session is in the series)', W.planAtr(merged).atr !== W.planAtr(plain).atr, true);
+  const rat = W.planApplyRating(o, 'BUY', W.planMergeRebuilt(bars21, [R22]), CLK);
+  row('ratchet off a rebuilt reference close says so in stopBasis', /refClose 341\.60 \(2026-12-22, a bar rebuilt from hourly bars\)/.test(rat.stopBasis || ''), true);
+  row('  ... and only tightens', rat.stop > o.stop, true);
+}
+
 process.exit(reportVerdict({
-  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 712,
+  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 763,
 }));

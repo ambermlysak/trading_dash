@@ -443,6 +443,31 @@ completed bar, or before the forming bar. Then:
   `priorStop`, and a newly issued plan clears it to `null`.
 An unknown plan is not ratcheted (the existing rule). A null entry with nothing after it
 (the evening of the session itself) is not a gap yet; the cursor simply cannot pass it.
+**Since 2026-12-24 the gap is first REBUILT (BARFIX, below)**, which resolves the unknown
+plan unless the rebuilt extreme is within the 2% band or the self-check fails.
+
+**The plan engine on a rebuilt bar (2026-12-24).** `refreshTickerAnalysis` and
+`gatherSynthesisFacts` call `analysisBarfix` after the chart, quoteSummary and `plan:` reads
+land: only for an `open` or `unknown` plan with a stop, only for empty dates after its cursor
+and on or after `issuedPt`; otherwise no fetch. `planEvaluate` stays pure — the rebuilt bars
+arrive in `ctx.rebuilt` (failures in `ctx.rebuildFailed`) and `planMergeRebuilt` puts them in
+the plan's bars, each carrying its provenance as `rebuilt`. In `planScan` a rebuilt session
+supplies its high and low for the stop test and its close for `closedThrough`, and the cursor
+may pass it — except when the tested figure (BUY low, SELL high, the close on a mid-session
+issue day) is within **`BARFIX_STOP_BAND_PCT` (2.0%)** of the stop on either side: then that
+session is a HOLE exactly like a null one (cursor before it, `unknown`, later sessions still
+scanned, `breachUntested` on a later breach), with the reason *"the rebuilt <date> low is
+within 2% of the stop; hourly bars are not precise enough to call it"*. A breach decided on a
+rebuilt bar carries **`breachRebuilt`** (its provenance; kept in `priorStop` on re-entry); a
+rebuilt session tested clear and passed by the cursor joins **`rebuiltTested`** (union by
+date, newest `PLAN_HISTORY_MAX`; reset on issue). Both ride the compact wire when present and
+both reach `planSentence`. An unknown result records `rebuildFailed`. The merged bars also go
+to `planApplyRating` (`pc.planBars`), so **ATR14 measures through a rebuilt session** — the
+next true range uses the rebuilt close, where without one it is bridged from two sessions back
+(AAPL through 12-23: 6.8598 rebuilt, 7.0247 bridged) — and a stop issued or ratcheted off a
+rebuilt reference close says *"a bar rebuilt from hourly bars"* in `stopBasis`. The evidence
+block the model reads is built from the daily series exactly as before. **Cost**: +1 external
+fetch per writer call that has an empty session after an open plan's cursor; 0 otherwise.
 
 **Rebuilding an empty daily bar — BARFIX (2026-12-24).** A pure helper with one fetch
 (`worker.js`, just before the plan engine); Task 1 builds it, later commits wire it in.

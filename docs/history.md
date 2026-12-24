@@ -546,6 +546,16 @@ file name and in a `_SYNTHETIC` note inside it: the 12-18 09:30 bar's low 326.33
 15:30 bar's close → 336.07 (−0.5%); the 12-17 12:30 bar's high → 331.55 (+0.5%). Each
 rejects, nothing is rebuilt, and the reason names the field and its percentage.
 
+**The plan engine (Task 0(d)).** `plan.check.mjs` §32 (712 → 763): on the 06:00 PT 12-23
+clock with 12-22 rebuilt (l 340.72, h 345.60, hourly close 341.60), BUY stop 300 → open,
+cursor 12-22, `rebuiltTested`; BUY stop 350 (low 2.65% under) → stopped 12-22,
+`breachRebuilt`; the 2% band at 1.9% → unknown and at 2.1% → decided, both sides of the stop,
+BUY and SELL (8 rows); a band hole followed by a forming-bar breach → stopped 12-23 with
+`breachUntested ["2026-12-22"]`; the SYNTHETIC low reject and a 429 → unknown exactly as
+b8da174. A clock detail the checks pinned: at 06:00 PT 12-23 an un-rebuilt 12-22 with nothing
+after it reads `open` with the cursor held (b8da174's "not a gap yet"), and only on 12-24 does
+it read `unknown`; the rebuild decides it on the first pass instead.
+
 **Known effects of an empty daily bar that BARFIX does not touch** (recorded, not fixed;
 line numbers as of this commit):
 - **Forward returns** (`fillForwardReturns`, `worker.js` ~9075, `const idx = anchor + h.days`)
