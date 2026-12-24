@@ -24,6 +24,8 @@
  *      record under its own date (a Friday record read on the Tuesday after a Monday
  *      holiday, on a fixed clock); 5 days back is ok:false with a reason.
  *  11. The dispatch window equals the 2:00pm PT branch's on every quarter-hour.
+ *  13. BARFIX per scanned name: stats.repaired / repairFailed, one hourly fetch per name
+ *      with an empty entry and none otherwise, and the cost derivation (+R).
  *
  * BLIND SPOTS:
  *   - Yahoo is stubbed. Whether the live screener honours the exchange term, what its
@@ -218,6 +220,7 @@ const env1 = kv({ ...CRUMB, 'watchlist:tickers': WATCH });
 ext = 0; fetched.length = 0;
 const R1 = await scan(env1);
 const EXT1 = ext;
+const fetchedMain = [...fetched];
 const charts = fetched.filter(u => u.includes('/v8/finance/chart/')).map(u => u.match(/chart\/([A-Za-z.]+)/)[1]);
 const S1 = R1.stats;
 
@@ -559,6 +562,52 @@ console.log('\n§12 THE MANUAL RUN: POST /api/admin/channel-scan');
   row('  awaited, and deletes nothing', /return await handleAdminChannelScan\(env\)/.test(route) && !/\.delete\(/.test(route), true);
   row('the token is never logged or returned', /console\.[a-z]+\([^)]*adminToken/.test(route) || /JSON\.stringify\(\{[^}]*adminToken/.test(route), false);
 }
+console.log('\n§13 BARFIX IN THE SCAN: 3 of 11 names carry the 2026-12-22 empty entry, a 4th whose hourly fetch is refused');
+{
+  /* Real files for the four: fixtures/barfix-{AAPL,AMZN,AVGO}-2026-12-23.1d.json served for
+     generated names (the chart is keyed by the symbol in the URL, so the content is the real
+     response under another name), and their real 1h responses. The rest are this file's
+     synthetic 'range' charts with no empty entry. Clock 2026-12-23 14:00 PT. */
+  const FX = n => JSON.parse(fs.readFileSync(new URL(`./fixtures/${n}`, import.meta.url), 'utf8'));
+  const G = 12, { rows } = universe(G), watch = [nm(0)];
+  const off = Array.from({ length: G }, (_, i) => nm(i)).filter(s => !watch.includes(s));
+  const map = { [off[2]]: 'AAPL', [off[5]]: 'AMZN', [off[8]]: 'AVGO', [off[9]]: 'AAPL' };
+  const refused = off[9];
+  const W13 = { rows, types: {} };
+  install(W13);
+  const base = respond, hourlyAsked = [];
+  respond = (url, init) => {
+    const s = url.match(/\/chart\/([A-Za-z.]+)/)?.[1];
+    if (url.includes('/v8/finance/chart/') && url.includes('interval=1h')) {
+      hourlyAsked.push(s);
+      if (s === refused) return new Response('{}', { status: 429 });
+      return map[s] ? Response.json(FX(`barfix-${map[s]}-2026-12-23.1h.json`)) : new Response('{}', { status: 404 });
+    }
+    if (url.includes('/v8/finance/chart/') && map[s]) return Response.json(FX(`barfix-${map[s]}-2026-12-23.1d.json`));
+    return base(url, init);
+  };
+  const env = kv({ ...CRUMB, 'watchlist:tickers': watch });
+  ext = 0; fetched.length = 0;
+  const R = await W.collectChannelScan(env, { nowMs: Date.parse('2026-12-23T14:00:00-08:00'), todayPt: '2026-12-23' });
+  const st = R.stats, E = Math.min(st.turned, 25), pages = W13.screenerCalls.length - 3;
+  const want = 3 + pages + st.scanned + 2 * E + 4;
+  console.log(`     scanned ${st.scanned} · turned ${st.turned} · repaired ${st.repaired} · repairFailed ${st.repairFailed} · hourly asked ${hourlyAsked.join(',')}`);
+  console.log(`     ext ${ext} = 3 counts + ${pages} pages + ${st.scanned} charts + 2×${E} enrichment + 4 hourly = ${want} · _instr.extFetches ${st._instr?.extFetches}`);
+  row('11 names scanned', st.scanned, 11);
+  row('stats.repaired: the three real 12-23 series', st.repaired, 3);
+  row('stats.repairFailed: the 429', st.repairFailed, 1);
+  row('one hourly fetch per name with an empty entry, none for the other 7', JSON.stringify([...hourlyAsked].sort()), JSON.stringify([off[2], off[5], off[8], off[9]].sort()));
+  row('external calls = the derivation, 3 + pages + S + 2E + R', ext, want);
+  row('  _instr.extFetches agrees', st._instr?.extFetches, ext);
+  row('  the scan completes', R.complete, true);
+  /* No row is kept here (turned 0), so no shipped repairedBars can be read: the hourly close
+     on the scan path rests on the source line below and plan.check §31 (no previous close →
+     the hourly close). */
+  const src = fs.readFileSync(new URL('./worker.js', import.meta.url), 'utf8');
+  const blk = src.slice(src.indexOf("'chanscan:charts');"), src.indexOf("'chanscan:barfix');"));
+  row('source: the scan\'s barfixForChart call passes no prevClose', /barfixForChart\(r\.ticker, result, want, \{ clock: \{ todayEt: etDate, etHour \} \}\)/.test(blk) && !/prevClose/.test(blk), true);
+  row('§1–§6 world (no empty entry): zero hourly fetches', fetchedMain.filter(u => u.includes('interval=1h')).length, 0);
+}
 
 globalThis.fetch = realFetch;
-process.exit(reportVerdict({ label: 'channel scan', comparisons: t.comparisons, failures: t.failures, minComparisons: 122 }));
+process.exit(reportVerdict({ label: 'channel scan', comparisons: t.comparisons, failures: t.failures, minComparisons: 131 }));

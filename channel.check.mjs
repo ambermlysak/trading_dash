@@ -22,6 +22,10 @@
  *      agree about which bar it is.
  *   8. The REAL batch handler on stubbed I/O: the wiring, the envelope, and the
  *      calls it makes.
+ *   9. BARFIX through the real batch handler on the real 2026-12-23 AAPL/AMZN/AVGO
+ *      fixtures, on a frozen clock: the rebuilt 12-22, its close source, z === swingZ,
+ *      every refusal dropped with its reason, the volume average, zero extra fetches and
+ *      byte-identical output with no empty entry, and the cost at 15 symbols.
  *
  * BLIND SPOTS:
  *   - §8 stubs Yahoo and KV. It proves the handler's wiring, not a deployed one.
@@ -581,6 +585,187 @@ console.log('\n§8  THE REAL BATCH HANDLER, stubbed I/O');
   row('  no price module: quoteType is null, and the key is present', `${gone.quoteType}/${'quoteType' in gone}`, 'null/true');
   row('chart fetch failed: null, and the reason says so', `${gone.channel}/${/chart/.test(gone.channelReason)}`, 'null/true');
 }
+console.log('\n§9  BARFIX ON THE REAL BATCH HANDLER: the 2026-12-22 all-null entry, real fixtures');
+{
+  /* The measured shape: fixtures/barfix-{AAPL,AMZN,AVGO}-2026-12-23.* (captured 17:41Z
+     2026-12-23) — a 3mo/1d response whose 12-22 entry is all null, today's forming 12-23
+     bar, the 5d/1h response and the price module. A FROZEN clock (Date replaced for this
+     section only) so the result does not depend on the day the check runs. Variants marked
+     SYNTHETIC alter a real file in memory, and say how. */
+  const FX = n => JSON.parse(fs.readFileSync(new URL(`./fixtures/${n}`, import.meta.url), 'utf8'));
+  const D1 = s => FX(`barfix-${s}-2026-12-23.1d.json`), H1 = s => FX(`barfix-${s}-2026-12-23.1h.json`);
+  const PX = s => FX(`barfix-${s}-2026-12-23.price.json`).quoteSummary.result[0].price;
+  const ET = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }), etOf = t => ET.format(new Date(t * 1000));
+  const RealDate = Date;
+  const freeze = ms => { globalThis.Date = class extends RealDate { constructor(...a) { super(...(a.length ? a : [ms])); } static now() { return ms; } }; };
+  const MID = RealDate.parse('2026-12-23T17:41:00Z'), EVE = RealDate.parse('2026-12-23T22:30:00Z');   // 12:41 ET · 17:30 ET
+  /* Entries kept where keep(etDate) — a REMOVAL of whole entries, nothing written. */
+  const keepOnly = (j, keep) => { const r = structuredClone(j), res = r.chart.result[0], k = res.timestamp.map(t => keep(etOf(t)));
+    res.timestamp = res.timestamp.filter((_, i) => k[i]);
+    for (const f of Object.keys(res.indicators.quote[0])) res.indicators.quote[0][f] = res.indicators.quote[0][f].filter((_, i) => k[i]);
+    if (res.indicators.adjclose) res.indicators.adjclose[0].adjclose = res.indicators.adjclose[0].adjclose.filter((_, i) => k[i]);
+    return r; };
+  /* SYNTHETIC: one session's entry set all-null, the 12-22 shape on another date. */
+  const blank = (j, d) => { const r = structuredClone(j), res = r.chart.result[0], q = res.indicators.quote[0];
+    res.timestamp.forEach((t, i) => { if (etOf(t) === d) for (const f of Object.keys(q)) q[f][i] = null; }); return r; };
+  let world = {}, hourlyUrls = [];
+  respond = u => {
+    const s = u.match(/(?:chart|quoteSummary)\/([A-Z0-9]+)/)?.[1];
+    if (u.includes('/chart/') && u.includes('interval=1h')) {
+      hourlyUrls.push(u);
+      const h = world.hourly?.[s];
+      return typeof h === 'number' ? new Response('{}', { status: h }) : h ? Response.json(h) : new Response('{}', { status: 404 });
+    }
+    if (u.includes('/chart/')) return world.daily?.[s] ? Response.json(world.daily[s]) : new Response('{}', { status: 404 });
+    if (u.includes('quoteSummary')) return Response.json({ quoteSummary: { result: [{ price: world.price?.[s] ?? { quoteType: 'EQUITY' } }] } });
+    return new Response('{}', { status: 404 });
+  };
+  const run = async (w, clock) => {
+    world = w; hourlyUrls = []; freeze(clock);
+    try {
+      const store = { 'yahoo:crumb': { crumb: 'c', cookie: '', ts: Date.now() } }, ops = [];
+      for (const s of Object.keys(w.daily)) store[`analysis:${s}`] = { rating: 'BUY', confidence: 60, recommendation: 'x', drivers: ['a'], summary: 's', ts: Date.now() - 3600e3 };
+      const env = { AI_GATE_SECRET: 's', REC_LOG: { async get(k) { ops.push(k); return store[k] ?? null; }, async put(k) { ops.push(`put ${k}`); },
+        async delete(k) { ops.push(`delete ${k}`); }, async list() { return { keys: [], list_complete: true }; } } };
+      ext = 0;
+      const body = await (await W.default.fetch(new Request(`https://w.dev/api/watchlist/batch?symbols=${Object.keys(w.daily).join(',')}`,
+        { headers: { Origin: 'http://localhost:8123' } }), env, { waitUntil() {} })).json();
+      return { S: body.stocks, ext, kv: ops.length, hourly: [...hourlyUrls] };
+    } finally { globalThis.Date = RealDate; }
+  };
+  /* The channel bars and swing pairs built HERE from the raw file, with the expected
+     rebuilt values written by this code (not barfixApply), then read by the same pure
+     functions: the batch row must equal them byte for byte. */
+  const direct = (j, put, ctx, px) => {
+    const res = structuredClone(j.chart.result[0]);
+    const bars = W.channelBarsFromChart(res).map(b => put[b.iso] ? { ...b, ...put[b.iso], volume: null } : b);
+    const pairs = bars.filter(b => Number.isFinite(b.close)).map(({ iso: i, close }) => ({ iso: i, close }));
+    return { ch: W.channelRead(bars, px, ctx), sw: W.swingChannel(pairs, px, ctx.today, ctx.etHour) };
+  };
+  const midCtx = (r, rebuilt, failed = []) => ({ today: '2026-12-23', etHour: 12, daysToEarnings: r.daysToEarnings, quoteType: r.quoteType, rating: 'BUY',
+    barfix: { rebuilt, failed } });
+  const show = (lbl, r) => console.log(`     ${lbl}: ${r.channel ? `${r.channel.state} · z ${r.channel.z} · swingZ ${r.swingZ} · asOf ${r.channel.asOf} · bars ${r.channel.bars}` : `null · ${r.channelReason}`}`
+    + `\n       repairedBars ${JSON.stringify((r.channel?.repairedBars || []).map(p => `${p.date}/${p.closeSource}/${p.bars}of${p.expectedBars}/${p.sessionRule}/checked ${p.checked}`))}`
+    + ` · droppedNoClose ${JSON.stringify(r.channel?.droppedNoClose)} · dropReasons ${JSON.stringify(r.channel?.dropReasons)}`);
+  const REB = { o: 345.025, h: 345.6, l: 340.72 };   // §31 of plan.check.mjs, worked by hand from the 1h file
+
+  // A. The measured shape.
+  {
+    const raw = D1('AAPL'), { S, ext: e, hourly } = await run({ daily: { AAPL: raw }, hourly: { AAPL: H1('AAPL') }, price: { AAPL: PX('AAPL') } }, MID);
+    const r = S.AAPL, p = r.channel?.repairedBars?.[0];
+    show('A  AAPL, 12:41 ET 2026-12-23', r);
+    row('A: rebuilt, one provenance block for 2026-12-22', `${r.channel?.repairedBars?.length}/${p?.date}/${p?.source}`, '1/2026-12-22/hourly');
+    row('  closeSource previousClose (12-22 is the latest completed session)', p?.closeSource, 'previousClose');
+    row('  droppedNoClose and dropReasons empty', `${JSON.stringify(r.channel?.droppedNoClose)}/${JSON.stringify(r.channel?.dropReasons)}`, '[]/[]');
+    row('  asOf = the rebuilt date, swingAsOf the same', `${r.channel?.asOf}/${r.swingAsOf}`, '2026-12-22/2026-12-22');
+    row('  channel.z === swingZ', r.channel?.z === r.swingZ && r.swingZ != null, true);
+    const want = direct(raw, { '2026-12-22': { high: REB.h, low: REB.l, close: 341.54 } }, midCtx(r, [{ d: '2026-12-22', provenance: p }]), r.price);
+    row('  channel block byte-identical to channelRead on bars written by this check', JSON.stringify(r.channel) === JSON.stringify(want.ch.channel), true);
+    row('  swingZ / swingAsOf equal swingChannel on pairs carrying close 341.54', `${r.swingZ}/${r.swingAsOf}`, `${want.sw.swingZ}/${want.sw.swingAsOf}`);
+    row('  the rebuilt bar is the last completed: no volume test, reason names it', `${r.channel?.breaking?.volumeRatio}/${r.channel?.breaking?.volumeReason}`,
+      'null/the 2026-12-22 bar was rebuilt from hourly bars and carries no volume, so the one-close-on-volume test did not run');
+    row('  one hourly fetch, range=5d&interval=1h&includePrePost=false', `${hourly.length}/${/range=5d&interval=1h&includePrePost=false/.test(hourly[0])}`, '1/true');
+    row('  external calls 2N + ceil(N/20) + R = 2 + 1 + 1', e, 4);
+  }
+  // B. Previous close absent → the hourly close.
+  {
+    const raw = D1('AAPL'), px = { ...PX('AAPL') }; delete px.regularMarketPreviousClose;
+    const { S } = await run({ daily: { AAPL: raw }, hourly: { AAPL: H1('AAPL') }, price: { AAPL: px } }, MID);
+    const r = S.AAPL, p = r.channel?.repairedBars?.[0];
+    show('B  previous close absent', r);
+    row('B: closeSource hourly', p?.closeSource, 'hourly');
+    const want = direct(raw, { '2026-12-22': { high: REB.h, low: REB.l, close: 341.6 } }, midCtx(r, [{ d: '2026-12-22', provenance: p }]), r.price);
+    row('  the close is the last hourly bar\'s 341.60: swingZ and block match', `${r.swingZ}/${JSON.stringify(r.channel) === JSON.stringify(want.ch.channel)}`, `${want.sw.swingZ}/true`);
+    row('  channel.z === swingZ', r.channel?.z === r.swingZ, true);
+  }
+  // C. Previous close outside tolerance (SYNTHETIC: 345.00 for the real 341.54).
+  {
+    const px = { ...PX('AAPL'), regularMarketPreviousClose: { raw: 345, fmt: '345.00' } };
+    const { S } = await run({ daily: { AAPL: D1('AAPL') }, hourly: { AAPL: H1('AAPL') }, price: { AAPL: px } }, MID);
+    const p = S.AAPL.channel?.repairedBars?.[0];
+    console.log(`     C  closeNote: ${p?.closeNote}`);
+    row('C (SYNTHETIC prev 345.00): hourly close, and the note says why', `${p?.closeSource}/${/outside 0\.25%/.test(p?.closeNote || '')}`, 'hourly/true');
+    row('  channel.z === swingZ', S.AAPL.channel?.z === S.AAPL.swingZ, true);
+  }
+  // D. Two empty entries, one the fifth from the end (SYNTHETIC: 12-17 blanked as well).
+  {
+    const raw0 = D1('AAPL'), raw = blank(raw0, '2026-12-17');
+    const real17 = W.channelBarsFromChart(raw0.chart.result[0]).find(b => b.iso === '2026-12-17');
+    const { S, hourly } = await run({ daily: { AAPL: raw }, hourly: { AAPL: H1('AAPL') }, price: { AAPL: PX('AAPL') } }, MID);
+    const r = S.AAPL, rb = r.channel?.repairedBars || [];
+    show('D  12-17 (SYNTHETIC) and 12-22 empty', r);
+    row('D: both rebuilt, oldest first; nothing dropped', `${rb.map(p => p.date).join(',')}/${JSON.stringify(r.channel?.droppedNoClose)}`, '2026-12-17,2026-12-22/[]');
+    row('  one fetch, range 1mo (oldest + one session = 6 entries; the 5d file is served)', `${hourly.length}/${/range=1mo&interval=1h/.test(hourly[0])}`, '1/true');
+    const p17 = rb[0];
+    const rows17 = W.barfixRebuild(H1('AAPL').chart.result[0], raw.chart.result[0], ['2026-12-17', '2026-12-22'], { todayEt: '2026-12-23', etHour: 12, prevClose: W.barfixPrevClose(PX('AAPL'), raw.chart.result[0]) }).rebuilt.find(x => x.d === '2026-12-17');
+    const pct = (a, b) => Math.abs(a / b - 1) * 100;
+    console.log(`       rebuilt 12-17 h ${rows17?.h} l ${rows17?.l} c ${rows17?.c} · deleted daily h ${real17.high} l ${real17.low} c ${real17.close} · diffs ${[pct(rows17?.h, real17.high), pct(rows17?.l, real17.low), pct(rows17?.c, real17.close)].map(x => x.toFixed(3)).join(' / ')}%`);
+    row('  the rebuilt 12-17 reproduces the deleted real daily bar within 0.25% (h, l, c)', [pct(rows17?.h, real17.high), pct(rows17?.l, real17.low), pct(rows17?.c, real17.close)].every(x => x <= 0.25), true);
+    row('  self-checked against the intact 12-18 and 12-21 only', JSON.stringify(p17?.checkedAgainst), JSON.stringify(['2026-12-18', '2026-12-21']));
+    row('  channel.z === swingZ', r.channel?.z === r.swingZ && r.swingZ != null, true);
+  }
+  // E. The self-check fails (SYNTHETIC low reject): dropped with a reason, the row renders.
+  {
+    const raw = D1('AAPL');
+    const { S } = await run({ daily: { AAPL: raw }, hourly: { AAPL: FX('barfix-SYNTHETIC-AAPL-low-reject.1h.json') }, price: { AAPL: PX('AAPL') } }, MID);
+    const r = S.AAPL;
+    show('E  SYNTHETIC low reject', r);
+    row('E: not rebuilt; 12-22 dropped; reason is the self-check\'s', `${r.channel?.repairedBars?.length}/${JSON.stringify(r.channel?.droppedNoClose)}/${/^the hourly bars do not reproduce the intact daily bars within 0\.25% \(low 1\.5%/.test(r.channel?.dropReasons?.[0] || '')}`, '0/["2026-12-22"]/true');
+    const old = direct(raw, {}, { ...midCtx(r, []), barfix: null }, r.price);
+    const bare = c => JSON.stringify({ ...c, dropReasons: undefined });
+    row('  the row still renders: the block is the unrepaired reading, dropReasons aside', bare(r.channel) === bare(old.ch.channel), true);
+    row('  channel.z === swingZ', r.channel?.z === r.swingZ, true);
+  }
+  // F. The hourly fetch fails, is refused, or is short.
+  {
+    const short = structuredClone(H1('AAPL')), res = short.chart.result[0], q = res.indicators.quote[0];
+    const drop = res.timestamp.findIndex(t => etOf(t) === '2026-12-22' && new Date(t * 1000).toISOString().endsWith('20:30:00.000Z'));
+    res.timestamp.splice(drop, 1); for (const f of Object.keys(q)) q[f].splice(drop, 1);   // SYNTHETIC: the 15:30 ET bar removed, 6 of 7 left
+    for (const [lbl, h, re] of [['500', 500, /^the hourly chart fetch failed \(Yahoo 500\); one attempt, not retried$/],
+      ['429', 429, /^the hourly chart fetch failed \(Yahoo 429\); one attempt, not retried$/], ['6 of 7 bars (SYNTHETIC)', short, /^6 of the 7 hourly bars of the 2026-12-22 regular session Yahoo published are present and non-null; all 7 are required$/]]) {
+      const { S, hourly } = await run({ daily: { AAPL: D1('AAPL') }, hourly: { AAPL: h }, price: { AAPL: PX('AAPL') } }, MID);
+      const r = S.AAPL;
+      console.log(`     F  ${lbl}: ${r.channel?.dropReasons?.[0]}`);
+      row(`F ${lbl}: dropped with the reason; one attempt; the row renders`, `${JSON.stringify(r.channel?.droppedNoClose)}/${re.test(r.channel?.dropReasons?.[0] || '')}/${hourly.length}/${r.channel != null && r.channel.z === r.swingZ}`, '["2026-12-22"]/true/1/true');
+    }
+  }
+  // G. After the close: the rebuilt 12-22 sits inside the volume average and is skipped.
+  {
+    const raw = D1('AAPL'), { S } = await run({ daily: { AAPL: raw }, hourly: { AAPL: H1('AAPL') }, price: { AAPL: PX('AAPL') } }, EVE);
+    const r = S.AAPL, p = r.channel?.repairedBars?.[0];
+    const res = raw.chart.result[0], vol = res.indicators.quote[0].volume, dates = res.timestamp.map(etOf);
+    const i23 = dates.indexOf('2026-12-23'), base = dates.slice(i23 - 20, i23).map((d, k) => ({ d, v: vol[i23 - 20 + k] })).filter(x => x.d !== '2026-12-22');
+    const avg = base.reduce((a, x) => a + x.v, 0) / base.length, want = Math.round(vol[i23] / avg * 100) / 100;
+    show('G  AAPL, 17:30 ET 2026-12-23', r);
+    console.log(`       volume: 12-23 ${vol[i23]} / mean of ${base.length} real bars ${avg.toFixed(1)} = ${want} (12-22 left out) · shipped ${r.channel?.breaking?.volumeRatio}`);
+    row('G: the average skips the rebuilt bar (19 real bars)', `${base.length}/${r.channel?.breaking?.volumeRatio}`, `19/${want}`);
+    row('  12-23 is the last completed; 12-22 keeps the hourly close (its previous close belongs to the 12-23 quote, not the latest completed)', `${r.channel?.asOf}/${p?.closeSource}`, '2026-12-23/hourly');
+    row('  channel.z === swingZ', r.channel?.z === r.swingZ, true);
+  }
+  // H. No empty entry: zero extra fetches and the very reading the pure functions give.
+  {
+    const daily = Object.fromEntries(['AAPL', 'AMZN', 'AVGO'].map(s => [s, keepOnly(D1(s), d => d <= '2026-12-21')]));
+    const { S, ext: e, kv, hourly } = await run({ daily, hourly: {}, price: { AAPL: PX('AAPL'), AMZN: PX('AMZN'), AVGO: PX('AVGO') } }, MID);
+    console.log(`     H  AAPL, AMZN, AVGO, entries after 12-21 removed: ${e} external calls, ${hourly.length} hourly, ${kv} KV calls`);
+    row('H: external calls 2N + ceil(N/20) = 7, hourly 0; KV 2N (analysis: + plan:) = 6', `${e}/${hourly.length}/${kv}`, '7/0/6');
+    for (const s of ['AAPL', 'AMZN', 'AVGO']) {
+      const r = S[s], want = direct(daily[s], {}, { ...midCtx(r, []), barfix: null }, r.price);
+      row(`  ${s}: block and swing fields byte-identical to the pure functions; new keys []`,
+        `${JSON.stringify(r.channel) === JSON.stringify(want.ch.channel)}/${Object.keys(want.sw).every(k => JSON.stringify(r[k]) === JSON.stringify(want.sw[k]))}/${JSON.stringify(r.channel?.repairedBars)}${JSON.stringify(r.channel?.dropReasons)}`, 'true/true/[][]');
+    }
+  }
+  // I. Cost: 15 symbols, none and all rebuilt.
+  {
+    const names = Array.from({ length: 15 }, (_, i) => `R${String(i + 1).padStart(2, '0')}`);
+    const all = (d, h) => ({ daily: Object.fromEntries(names.map(s => [s, d])), hourly: Object.fromEntries(names.map(s => [s, h])), price: Object.fromEntries(names.map(s => [s, PX('AAPL')])) });
+    const none = await run(all(keepOnly(D1('AAPL'), d => d <= '2026-12-21'), H1('AAPL')), MID);
+    const each = await run(all(D1('AAPL'), H1('AAPL')), MID);
+    console.log(`     I  15 symbols: no empty entry ${none.ext} ext / ${none.kv} KV · all 15 rebuilt ${each.ext} ext / ${each.kv} KV, ${each.hourly.length} hourly`);
+    row('I: 15, normal day: 2N + ceil(N/20) = 31 ext, KV 2N = 30', `${none.ext}/${none.kv}`, '31/30');
+    row('  15, all rebuilt: 31 + 15 = 46 ext; the rebuild adds no KV call', `${each.ext}/${each.kv}`, '46/30');
+    row('  every row rebuilt, channel.z === swingZ', names.every(s => each.S[s].channel?.repairedBars?.length === 1 && each.S[s].channel.z === each.S[s].swingZ), true);
+  }
+}
 globalThis.fetch = realFetch;
 
 if (process.argv[2] && process.argv[3] === '--old-vs-new') {
@@ -623,4 +808,4 @@ if (process.argv[2] && process.argv[3] === '--old-vs-new') {
 }
 
 /* Offline on fixed inputs, so the floor IS the fixed count. §9 prints and adds none. */
-process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 312 }));
+process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 348 }));

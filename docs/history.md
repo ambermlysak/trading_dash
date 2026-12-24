@@ -572,6 +572,25 @@ every other key is unchanged. `computeRSI` / `computeSR` read the repaired serie
 normal day it is the identical object (checked above), so nothing moves there unless a bar
 was rebuilt.
 
+**The checks (Task 3).** `channel.check` §9 drives the real batch handler on the real 12-23
+files on a FROZEN clock (12:41 ET and 17:30 ET 2026-12-23): AAPL rebuilds 12-22 with
+`closeSource previousClose` (341.54), `repairedBars` one block (7 of 7 bars, tradingPeriods,
+3 dates checked), `droppedNoClose` and `dropReasons` `[]`, `asOf` 2026-12-22, z 0.99 ===
+swingZ, and the block byte-identical to `channelRead` on bars the check wrote itself. Previous
+close absent → hourly 341.60; SYNTHETIC 345.00 → hourly, *"0.995% … outside 0.25%"*. SYNTHETIC
+12-17 blanked beside the real 12-22 → both rebuilt from one 1mo request, 12-17 reproducing the
+deleted daily bar to 0.000 / 0.000 / 0.009% (h / l / c). The SYNTHETIC low reject, a 500, a 429
+and a SYNTHETIC 6-of-7 hourly day each drop 12-22 with the reason verbatim and the row still
+renders (the reject's block equals the unrepaired reading). At 17:30 ET the volume ratio is
+6,892,412 / the mean of the 19 real bars (12-22 left out) = 0.15, shipped 0.15. With no empty
+entry (AAPL/AMZN/AVGO truncated at 12-21): 7 external calls, 0 hourly, block and swing fields
+byte-identical to the pure functions. 15 symbols: 31 ext normal, 46 all rebuilt, KV 30 both.
+`chanscan.check` §13: 11 scanned, 3 on the real 12-23 files and a 4th refused (429) →
+`repaired` 3, `repairFailed` 1, hourly fetches for exactly those 4, ext 19 = 3 + 1 page + 11 +
+2×0 + 4, `_instr.extFetches` 19; the main world fetches no hourly at all. No scan row was
+kept, so the scan's hourly close source is verified by the source line and `plan.check` §31
+only, not on a shipped row.
+
 **Known effects of an empty daily bar that BARFIX does not touch** (recorded, not fixed;
 line numbers as of this commit):
 - **Forward returns** (`fillForwardReturns`, `worker.js` ~9075, `const idx = anchor + h.days`)
