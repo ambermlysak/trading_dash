@@ -556,6 +556,22 @@ b8da174. A clock detail the checks pinned: at 06:00 PT 12-23 an un-rebuilt 12-22
 after it reads `open` with the cursor held (b8da174's "not a gap yet"), and only on 12-24 does
 it read `unknown`; the rebuild decides it on the first pass instead.
 
+**The batch and the scan (Task 2).** Before/after on the real handler, `worker.js` at
+b56dc53 against the Task 2 tree, the same stubbed fetch and KV, run on 2026-12-24 (so the
+12-23 capture's 12-23 bar reads as completed and the previous close, which belongs to 12-22,
+is NOT used: `closeSource 'hourly'`):
+
+| series | ext old → new | swing / channel | z old → new | asOf | bars |
+|---|---|---|---|---|---|
+| AAPL, MSFT, NVDA 12-15 · AAPL, AMZN, AVGO truncated at 12-21 (no empty entry) | 13 → 13, 0 hourly | byte-identical; `dropReasons` `[]`, `repairedBars` `[]` | — | — | — |
+| AAPL 12-23 (12-22 empty) | +1 | changed | 0.98 → 1.09 (mid) | 12-23 | 64 → 65 |
+| AMZN 12-23 (12-22 empty) | +1 | changed; RSI 62.2 → 61.7 | 2.06 → 1.64 (at_rail) | 12-23 | 64 → 65 |
+
+`channel.z === swingZ` on every row, old and new. `channelParams` gains the five BARFIX keys;
+every other key is unchanged. `computeRSI` / `computeSR` read the repaired series because on a
+normal day it is the identical object (checked above), so nothing moves there unless a bar
+was rebuilt.
+
 **Known effects of an empty daily bar that BARFIX does not touch** (recorded, not fixed;
 line numbers as of this commit):
 - **Forward returns** (`fillForwardReturns`, `worker.js` ~9075, `const idx = anchor + h.days`)
@@ -569,6 +585,18 @@ line numbers as of this commit):
   span the gap.
 - **Move series** (`collectMoveSeries` ~9168, spark closes filtered at ~2890) and the
   **golden cross** (`smaCrossState` ~2295, the same spark closes) bridge the gap.
+- **The 07:15 post-open read's swing state** (`swingChannel(q.pairs, …)` ~18961, pairs from
+  `yahooSparkQuotes` ~3074) reads the unrepaired spark series, so on a rebuilt day it can
+  disagree with the batch's `swingZ` for the same name. Whether spark even carries the empty
+  entry has not been measured.
+
+**What the two left out would need.** *Forward returns*: index the horizon by ET trading
+date, not by bar position, and either rebuild the empty entry (one hourly fetch per ticker
+in the 2:00pm branch, and only within the 3mo hourly reach — older anchors cannot be rebuilt
+at all) or refuse a horizon that spans one, naming the date. *Move series*: spark is one
+multi-symbol request with no per-session repair, so a rebuild is one extra per-symbol hourly
+fetch per affected name; the cheaper honest change is to report the spanned date on the
+series rather than bridge it silently.
 
 ---
 

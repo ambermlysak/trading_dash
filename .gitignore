@@ -24,3 +24,7 @@ iv-capture-out/
 # demand and ~1.6MB; it is a STALE COPY of worker.js the moment the source moves, so
 # committing it invites reading a deployment status off the wrong bytes.
 dist-check/
+
+# Output of the offline check commands, written in the repo folder by hand runs.
+plan.out.txt
+check-*.txt

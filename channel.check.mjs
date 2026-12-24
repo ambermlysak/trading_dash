@@ -14,6 +14,7 @@
  *   4. The plan levels and reward:risk, recomputed from a second regression.
  *   5. Grades: high, moderate with each single missing condition, and conflict.
  *   6. Missing measurements: null with a reason, never a zero. A bar with no close
+ *      (and not rebuilt: `dropReasons` says why, one per date)
  *      is not a session and is dropped, as the swing pairs drop it (the 2026-12-17
  *      blackout); a bar with a close but no high or low stays null with a reason.
  *   7. The rail-close bar: the turn zone, the lookback at 2, 3 and 4 bars, AMD on
@@ -347,13 +348,16 @@ console.log('\n§6  MISSING MEASUREMENTS');
   const same = (label, b, px, ctx) => {
     const got = W.channelRead(b, px, ctx), want = W.channelRead(b.filter(x => Number.isFinite(x.close)), px, ctx);
     // droppedNoClose is the one field that SHOULD differ: it reports what was removed.
-    const bare = r => JSON.stringify({ ...r, channel: r.channel && { ...r.channel, droppedNoClose: undefined } });
+    // dropReasons (2026-12-24) is its parallel array, so it differs with it — and is
+    // asserted on its own just below: one reason per dropped date, here "not attempted".
+    const bare = r => JSON.stringify({ ...r, channel: r.channel && { ...r.channel, droppedNoClose: undefined, dropReasons: undefined } });
     const sw = W.swingChannel(pairsOf(b), px, ctx.today, ctx.etHour), c = got.channel;
     console.log(`     ${label}: ${c ? `${c.state} · z ${c.z} · asOf ${c.asOf} · ${c.bars} bars · swingEvalX ${sw.swingEvalX}` : `null · ${got.channelReason}`}`);
     row(`${label}: resolves`, c != null, true);
     row('  state is the reading without the entry', c?.state, want.channel?.state);
     row('  whole block, droppedNoClose aside, identical to the reading without it', bare(got), bare(want));
-    console.log(`       droppedNoClose ${JSON.stringify(c?.droppedNoClose)}`);
+    console.log(`       droppedNoClose ${JSON.stringify(c?.droppedNoClose)} · dropReasons ${JSON.stringify(c?.dropReasons)}`);
+    row('  dropReasons: one per dropped date, none rebuilt (no ctx.barfix)', `${c?.dropReasons?.length === c?.droppedNoClose?.length}/${(c?.dropReasons || []).every(r => /^(no rebuild was attempted for this date|today's session: a forming or same-day bar is never rebuilt)$/.test(r))}/${JSON.stringify(c?.repairedBars)}`, 'true/true/[]');
     row('  channel.z === swingZ', c?.z, sw.swingZ);
     return { c, sw };
   };
@@ -556,7 +560,9 @@ console.log('\n§8  THE REAL BATCH HANDLER, stubbed I/O');
   const P = { regBars: 30, railZ: 1.5, bandZ: 2, voidZ: 2.5, adxMax: 25, minWidthAtr: 3, trendDrift: 1.5, flatDrift: 0.5,
     minTouches: 2, highMinTouches: 3, turnZoneZ: 1, turnLookback: 3, earningsVetoDays: 14, breakVolMult: 1.5, period: 14, bandBars: 20,
     rsiLow: 35, stochLow: 20, cciAbs: 100, minVotes: 2, minBars: 36,
-    stochMode: 'slow', stochSmooth: 3, stochD: 3, cciPeriod: 14, macdFast: 9, macdSlow: 21, macdSignal: 9, rsiPeriod: 14 };
+    stochMode: 'slow', stochSmooth: 3, stochD: 3, cciPeriod: 14, macdFast: 9, macdSlow: 21, macdSignal: 9, rsiPeriod: 14,
+    // BARFIX (2026-12-24), on the same envelope object after the detector's own params.
+    barfixMinHourlyBars: 6, barfixTolPct: 0.25, barfixSelfCheckDates: 3, barfixStopBandPct: 2, barfixMaxRange: '3mo' };
   row('envelope channelParams', JSON.stringify(body.channelParams), JSON.stringify(P));
   row('envelope swing fields unchanged', `${body.swingThreshold}/${body.swingBars}`, '1.5/30');
   const pair = (await batch('FUND,STOCK')).stocks;
@@ -617,4 +623,4 @@ if (process.argv[2] && process.argv[3] === '--old-vs-new') {
 }
 
 /* Offline on fixed inputs, so the floor IS the fixed count. §9 prints and adds none. */
-process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 307 }));
+process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 312 }));

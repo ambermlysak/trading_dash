@@ -1643,6 +1643,31 @@ async function barfixForChart(ticker, daily, dates, { clock = {}, prevClose = nu
   return { ...barfixRebuild(res.result, daily, want, { ...clock, prevClose }), fetched: true, range: entry.range };
 }
 
+/** A daily chart result with each rebuilt session written into its own empty entry
+ *  (the first one carrying that ET date): open/high/low/close set, volume left null,
+ *  adjclose untouched. Nothing rebuilt → the SAME object back, so a normal day's
+ *  readers see exactly the response they always saw. */
+function barfixApply(result, rebuilt) {
+  if (!result || !Array.isArray(rebuilt) || !rebuilt.length) return result;
+  const by = new Map(rebuilt.map(r => [r.d, r]));
+  const ts = result.timestamp || [], qs = result.indicators?.quote || [], q = qs[0] || {};
+  const copy = k => Array.from({ length: ts.length }, (_, i) => q[k]?.[i] ?? null);
+  const nq = { ...q, open: copy('open'), high: copy('high'), low: copy('low'), close: copy('close'), volume: copy('volume') };
+  let n = 0;
+  for (let i = 0; i < ts.length; i++) {
+    if (!barfixFin(ts[i]) || barfixFin(nq.close[i])) continue;
+    const r = by.get(barfixEt(ts[i]));
+    if (!r) continue;
+    nq.open[i] = r.o; nq.high[i] = r.h; nq.low[i] = r.l; nq.close[i] = r.c; nq.volume[i] = null;
+    by.delete(r.d); n++;
+  }
+  return n ? { ...result, indicators: { ...result.indicators, quote: [nq, ...qs.slice(1)] } } : result;
+}
+
+/* On the /api/watchlist/batch envelope beside the channel's own params, so a page can name them. */
+const BARFIX_PARAMS = { barfixMinHourlyBars: BARFIX_MIN_HOURLY_BARS, barfixTolPct: BARFIX_TOL_PCT,
+  barfixSelfCheckDates: BARFIX_SELFCHECK_DATES, barfixStopBandPct: BARFIX_STOP_BAND_PCT, barfixMaxRange: '3mo' };
+
 /* ── THE PLAN ENGINE — `plan:{TICKER}` (2026-12-15) ───────────────────────────
  * WHY IT EXISTS. Measured on NVDA: the verdict read "BUY … stop below 124" on
  * 2026-12-14 and "BUY … stop below 118" on 2026-12-15. The Dec 14 session traded
@@ -2251,7 +2276,7 @@ function planClock(now = new Date()) {
 
 /* Named FUNCTION exports for plan.check.mjs — every named export must be a
    function or workerd refuses to boot. */
-export { analysisBarfix, planMergeRebuilt, barfixWantedDates, barfixRangeFor, barfixSessions, barfixDay, barfixPrevClose, barfixRebuild, barfixForChart };
+export { barfixApply, analysisBarfix, planMergeRebuilt, barfixWantedDates, barfixRangeFor, barfixSessions, barfixDay, barfixPrevClose, barfixRebuild, barfixForChart };
 export { planBarsFromChart, planNullSessionsFromChart, planSplitBars, planAtr, planStopFor, readPlanRecord, planEvaluate,
          planApplyRating, planSentence, planClock, planSessionInProgress, planPriorCall, planWithCall, planWire };
 /* …and the prompt half (2026-12-15), declared further down; hoisted bindings. */
@@ -2712,10 +2737,15 @@ function channelStretch(bars, dir, P = CHANNEL_PARAM_DEFAULTS) {
 function channelBreaking(zs, bars, P = CHANNEL_PARAM_DEFAULTS) {
   const last = zs[zs.length - 1], prev = zs[zs.length - 2];
   const beyond = z => z <= -P.voidZ ? 'lower' : z >= P.voidZ ? 'upper' : null;
-  const base = bars.slice(-(P.bandBars + 1), -1), bar = bars[bars.length - 1];
-  const gap = [...base, bar].find(b => b.volume == null);
-  const avg = gap ? null : base.reduce((a, b) => a + b.volume, 0) / base.length;
-  const volumeReason = gap ? `no volume for ${gap.iso}, so the one-close-on-volume test did not run`
+  // A bar rebuilt from hourly bars (BARFIX) carries no volume: it is left out of the
+  // average (the window stays the 20 bars before the break, less those), and a break
+  // decided on one cannot fire on volume.
+  const base = bars.slice(-(P.bandBars + 1), -1).filter(b => !b.rebuilt), bar = bars[bars.length - 1];
+  const gap = bar.rebuilt ? null : [...base, bar].find(b => b.volume == null);
+  const avg = gap || bar.rebuilt || !base.length ? null : base.reduce((a, b) => a + b.volume, 0) / base.length;
+  const volumeReason = bar.rebuilt
+    ? `the ${bar.iso} bar was rebuilt from hourly bars and carries no volume, so the one-close-on-volume test did not run`
+    : gap ? `no volume for ${gap.iso}, so the one-close-on-volume test did not run`
     : !(avg > 0) ? `the ${P.bandBars}-bar average volume is zero, so the one-close-on-volume test did not run` : null;
   const volumeRatio = volumeReason ? null : Math.round(bar.volume / avg * 100) / 100;
   const side = beyond(last);
@@ -2740,7 +2770,7 @@ function channelBreaking(zs, bars, P = CHANNEL_PARAM_DEFAULTS) {
 function channelRead(bars, livePrice, ctx = {}, params = null) {
   const P = channelParamsFrom(params);
   const none = channelReason => ({ channel: null, channelReason });
-  const { today, etHour, daysToEarnings = null, quoteType = null, rating = null } = ctx;
+  const { today, etHour, daysToEarnings = null, quoteType = null, rating = null, barfix = null } = ctx;
   if (!today || !Number.isFinite(etHour)) return none('no session clock supplied');
   if (!Array.isArray(bars) || !bars.length) return none('no daily bars available');
   if (livePrice == null || !Number.isFinite(livePrice)) return none('no live price');
@@ -2753,13 +2783,22 @@ function channelRead(bars, livePrice, ctx = {}, params = null) {
      `channel: null` ("no close for 2026-12-17, inside the 36-bar window") while
      swingZ kept publishing from the same response. A bar WITH a close but no high or
      low is a real session with incomplete data and stays fatal below. */
-  const sessions = bars.filter(b => Number.isFinite(b.close));
+  /* BARFIX (2026-12-24): the caller may have written rebuilt sessions into the bars
+     (`barfixApply`); `ctx.barfix` is barfixForChart's answer, so those sessions are
+     marked `rebuilt` (no volume) and the reading says which bars it rests on. */
+  const rebuiltSet = new Set((barfix?.rebuilt || []).map(r => r.d));
+  const sessions = bars.filter(b => Number.isFinite(b.close)).map(b => rebuiltSet.has(b.iso) ? { ...b, rebuilt: true } : b);
   if (!sessions.length) return none('no daily bar carries a close');
   /* REPORTED, NOT GATED: the dropped entries dated within the last CHANNEL_MIN_BARS
      sessions, oldest first. Non-empty means the reading stands on a shortened series;
      a dropped entry dated after `asOf` means the reading is behind the feed. */
   const cutoff = sessions[Math.max(0, sessions.length - P.minBars)].iso;
   const droppedNoClose = bars.filter(b => !Number.isFinite(b.close) && b.iso >= cutoff).map(b => b.iso);
+  // Parallel to droppedNoClose: why each was NOT rebuilt.
+  const failedBy = new Map((barfix?.failed || []).map(f => [f.date, f.reason]));
+  const dropReasons = droppedNoClose.map(d => failedBy.get(d)
+    ?? (d >= today ? "today's session: a forming or same-day bar is never rebuilt" : 'no rebuild was attempted for this date'));
+  const repairedBars = (barfix?.rebuilt || []).filter(r => r.d >= cutoff).map(r => r.provenance);
 
   // The same forming-bar rule as swingChannel, applied to the same series.
   const lastIso = sessions[sessions.length - 1].iso;
@@ -2919,7 +2958,7 @@ function channelRead(bars, livePrice, ctx = {}, params = null) {
     stretch,
     // The default rule ships `{ confirmed, signals }` only; a research rule names itself.
     turn: P.turnRule === 'two-of-three' ? { confirmed, signals } : { confirmed, signals, rule: P.turnRule, priorBarBreak },
-    breaking, vetoes, plan, asOf: sw.swingAsOf, bars: done.length, droppedNoClose,
+    breaking, vetoes, plan, asOf: sw.swingAsOf, bars: done.length, droppedNoClose, dropReasons, repairedBars,
   } };
 }
 
@@ -15160,9 +15199,11 @@ async function handleRadar(origin, env, params) {
 
    COST (rule #1), by derivation, since no run has been measured. U = screener
    rows, S = names scanned (≤ CHANSCAN_MAX_NAMES), T = turned, E = min(T, 25):
-     ext       0–2 crumb (warm 0) + 3 gate counts + ceil(U/250) pages + S charts + 2E
+     ext       0–2 crumb (warm 0) + 3 gate counts + ceil(U/250) pages + S charts + 2E + R hourly
      bindings  1 stamp get + 1 watchlist get + 0–2 crumb + 1 record put + 0–1 stamp put
-   At S = 200, U ≈ 900, E = 25: 3 + 4 + 200 + 50 = 257 ext + ≤ 6 bindings ≈ 263.
+   R = scanned names with an empty daily session in the channel window (BARFIX, 0 on a
+   normal day, at most S). At S = 200, U ≈ 900, E = 25: 3 + 4 + 200 + 50 = 257 ext + ≤ 6
+   bindings ≈ 263 on a normal day, ≈ 463 at the worst case R = S = 200.
    It SHARES the 2:00pm invocation with forward-returns, move-series and
    market-mood, so its `_instr` is an upper bound on the job and a lower bound on
    the invocation, never a measurement. The universe size has never been measured.
@@ -15350,7 +15391,7 @@ async function collectChannelScan(env, { nowMs = Date.now(), todayPt = ptDate(ne
 
   const stats = {
     universe: null, universeSize: null, onWatchlist: null, cap, scanned: 0, unscanned: null,
-    fetchFailures: {}, states: {}, nullReasons: 0, turned: 0, enriched: 0, unenriched: 0,
+    fetchFailures: {}, states: {}, nullReasons: 0, turned: 0, enriched: 0, unenriched: 0, repaired: 0, repairFailed: 0,
     enrichCapHit: false, droppedOptions: { total: 0, belowOi: 0, noChain: 0, fetchFailed: 0 },
     enrichFailures: { quoteSummary: 0 }, asOf: etDate, ranAt: new Date(startMs).toISOString(),
     finishedAt: null, wallMs: null, rowFields: null, rowFieldsMissing: null, _instr: null,
@@ -15417,6 +15458,14 @@ async function collectChannelScan(env, { nowMs = Date.now(), todayPt = ptDate(ne
     const chunk = list.slice(i, i + CHANSCAN_CHUNK);
     const res = await allSettledCounted(chunk.map(r =>
       yahoo(`/v8/finance/chart/${encodeURIComponent(r.ticker)}`, '?range=3mo&interval=1d')), 'chanscan:charts');
+    /* BARFIX, per scanned name with an empty session in the channel window: one hourly fetch.
+       No previous close is in hand at this point (quoteSummary comes later, for kept rows
+       only), so a rebuilt bar keeps the hourly close: closeSource 'hourly'. */
+    const fixes = await allSettledCounted(chunk.map((r, k) => {
+      const result = res[k].status === 'fulfilled' ? res[k].value?.chart?.result?.[0] : null;
+      const want = result ? barfixWantedDates(result, { todayEt: etDate, withinSessions: CHANNEL_MIN_BARS }) : [];
+      return want.length ? barfixForChart(r.ticker, result, want, { clock: { todayEt: etDate, etHour } }) : Promise.resolve(null);
+    }), 'chanscan:barfix');
     for (let k = 0; k < chunk.length; k++) {
       const row = chunk[k], r = res[k];
       const result = r.status === 'fulfilled' ? r.value?.chart?.result?.[0] : null;
@@ -15433,9 +15482,12 @@ async function collectChannelScan(env, { nowMs = Date.now(), todayPt = ptDate(ne
       }
       consecutive = 0;
       stats.scanned++;
-      const bars = channelBarsFromChart(result);
+      const fx = fixes[k].status === 'fulfilled' ? fixes[k].value : null;
+      if (fx?.rebuilt.length) stats.repaired++;
+      if (fx?.failed.length) stats.repairFailed++;
+      const bars = channelBarsFromChart(barfixApply(result, fx?.rebuilt));
       const price = result.meta?.regularMarketPrice ?? null;
-      const ctxBase = { today: etDate, etHour, daysToEarnings: null, quoteType: row.quoteType, rating: null };
+      const ctxBase = { today: etDate, etHour, daysToEarnings: null, quoteType: row.quoteType, rating: null, barfix: fx };
       const { channel, channelReason } = channelRead(bars, price, ctxBase);
       const state = channel?.state ?? 'null';
       stats.states[state] = (stats.states[state] || 0) + 1;
@@ -16610,6 +16662,9 @@ async function handleWatchlistBatch(symbols, origin, env, ctx, request) {
   const crossClosesPromise = yahooSparkCloses(tickers, '3y').catch(() => new Map());
 
   const stocks = {};
+  // BARFIX: one hourly fetch per ticker per request, at most, and only for a ticker whose
+  // daily series has an empty session inside the channel window.
+  const barfixCache = new Map();
 
   // Process in chunks of 4 to avoid rate-limiting Yahoo with 40+ concurrent requests
   const CHUNK = 4;
@@ -16633,9 +16688,25 @@ async function handleWatchlistBatch(symbols, origin, env, ctx, request) {
         let w52High = null, w52Low = null;
         let rsi = null, support = null, resist = null;
         let swingPairs = [], channelBars = [];
+        const today = etToday(), etHour = etHourNow();   // one clock for every reading on the row
+
+        /* BARFIX (2026-12-24): an empty session inside the last CHANNEL_MIN_BARS is
+           rebuilt from Yahoo's hourly bars when the rebuild passes its self-check, and
+           written into the response BEFORE any reader below sees it — so the swing pairs,
+           the channel bars, RSI and the 20-session levels all read ONE repaired series and
+           channel.z === swingZ still holds. Nothing empty → no fetch and the very same
+           response object. A second round trip, after the quoteSummary, for its previous close. */
+        let barfix = null;
+        let chartResult = chartRes.status === 'fulfilled' ? chartRes.value?.chart?.result?.[0] : null;
+        const barfixWant = chartResult ? barfixWantedDates(chartResult, { todayEt: today, withinSessions: CHANNEL_MIN_BARS }) : [];
+        if (barfixWant.length) {
+          barfix = await barfixForChart(ticker, chartResult, barfixWant, { clock: { todayEt: today, etHour }, cache: barfixCache,
+            prevClose: barfixPrevClose(fundRes.status === 'fulfilled' ? fundRes.value?.quoteSummary?.result?.[0]?.price : null, chartResult) });
+          chartResult = barfixApply(chartResult, barfix.rebuilt);
+        }
 
         if (chartRes.status === 'fulfilled') {
-          const result = chartRes.value?.chart?.result?.[0];
+          const result = chartResult;
           channelBars  = channelBarsFromChart(result);   // the same response, read a third way
           const meta   = result?.meta || {};
           const q      = result?.indicators?.quote?.[0] || {};
@@ -16751,13 +16822,12 @@ async function handleWatchlistBatch(symbols, origin, env, ctx, request) {
            distance measured against a price the column does not show would be an
            inconsistency nobody could see. Same reason `levelPct` below is
            computed at this point. */
-        const today = etToday(), etHour = etHourNow();   // one clock for both readings
         const swing = swingChannel(swingPairs, price, today, etHour);
         /* Here rather than lower down because it needs the row's price, its
            `daysToEarnings` and its rating — `rating` is already null when the
            stored call is past the 48h limit above. No fetch and no KV read. */
         const { channel, channelReason } = chartRes.status === 'fulfilled'
-          ? channelRead(channelBars, price, { today, etHour, daysToEarnings, quoteType, rating })
+          ? channelRead(channelBars, price, { today, etHour, daysToEarnings, quoteType, rating, barfix })
           : { channel: null, channelReason: `the daily chart could not be fetched: ${chartRes.reason?.message || 'unknown error'}` };
 
         // Nearest decision level: whichever of support/resistance the price sits
@@ -16902,7 +16972,7 @@ async function handleWatchlistBatch(symbols, origin, env, ctx, request) {
     swingThreshold: SWING_Z_THRESHOLD,
     swingBars:      SWING_REG_BARS,
     // Every figure the channel detector was decided against, for tooltips only.
-    channelParams:  CHANNEL_PARAMS,
+    channelParams:  { ...CHANNEL_PARAMS, ...BARFIX_PARAMS },
     _meta: srcMeta('Yahoo Finance + Claude', {
       delayed: true, ttlSeconds: TTL.quote,
       note: `price ${YAHOO_DELAY_NOTE} · fundamentals cached 6h · recommendation refreshed daily`,

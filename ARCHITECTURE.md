@@ -469,6 +469,20 @@ rebuilt reference close says *"a bar rebuilt from hourly bars"* in `stopBasis`. 
 block the model reads is built from the daily series exactly as before. **Cost**: +1 external
 fetch per writer call that has an empty session after an open plan's cursor; 0 otherwise.
 
+**The batch and the scan on a rebuilt bar (2026-12-24).** `handleWatchlistBatch` asks
+`barfixWantedDates` for the empty sessions inside the last `CHANNEL_MIN_BARS` (36), never
+today's; with any, it makes one hourly fetch AFTER the chart and quoteSummary land (the
+quoteSummary's `regularMarketPreviousClose` is the close candidate) and `barfixApply` writes
+each accepted rebuild into the response's own empty entry (o/h/l/c, volume null). Every reader
+on the row — swing pairs, channel bars, `computeRSI`, `computeSR` — then reads the one
+repaired series; with nothing rebuilt it is the same object, so a normal day is unchanged.
+`channelRead(…, {barfix})` marks those sessions `rebuilt`, ships `repairedBars` and
+`dropReasons`, and `droppedNoClose` lists only what was not rebuilt. `collectChannelScan`
+does the same per scanned name, inside each chunk after its charts, with no previous close in
+hand (`closeSource 'hourly'`), counted in `stats.repaired` / `stats.repairFailed`; its chart
+fetch order is unchanged. **Cost:** batch `2N + ceil(N/20) + R` ext (KV `2N + 1`
+unchanged), scan `… + S + 2E + R`; R = 0 on a normal day.
+
 **Rebuilding an empty daily bar — BARFIX (2026-12-24).** A pure helper with one fetch
 (`worker.js`, just before the plan engine); Task 1 builds it, later commits wire it in.
 `barfixWantedDates(daily, {todayEt, after | withinSessions})` lists the no-close dates a

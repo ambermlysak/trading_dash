@@ -325,10 +325,10 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 of saved Yahoo chart responses it also prints each one's full block.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
-144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 763 / 307 / 122** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 763 / 312 / 122** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan / channel / chanscan — **4,103** (plan → 641 on 2026-12-23 with the null-session gap rule (b8da174, which left this list at 603) → 712 on 2026-12-24 with the BARFIX helper, §31, and → 763 the same day with the plan engine on a rebuilt bar, §32; chanscan 83 new on 2026-12-19, → 86 the same day with the 4-day walk-back, → 95 with the first-run evidence fields, → 115 with the manual run and → 122 when its cutoff moved to 2:00pm PT, offline on a fixed clock, so its floor IS its fixed count; channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
+printtape / postopen / plan / channel / chanscan — **4,108** (channel 307 → 312 on 2026-12-24 with BARFIX `dropReasons` on the no-close cases; plan → 641 on 2026-12-23 with the null-session gap rule (b8da174, which left this list at 603) → 712 on 2026-12-24 with the BARFIX helper, §31, and → 763 the same day with the plan engine on a rebuilt bar, §32; chanscan 83 new on 2026-12-19, → 86 the same day with the 4-day walk-back, → 95 with the first-run evidence fields, → 115 with the manual run and → 122 when its cutoff moved to 2:00pm PT, offline on a fixed clock, so its floor IS its fixed count; channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
 80 → 108 → 111 → 113 → 116 the same day, its new §8 importing the default export to drive the real batch
 and analysis handlers; the last full run that day observed 3,584 with 3 failing, all
@@ -498,7 +498,7 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
   prompt also says today's volume is not supplied. **Yahoo's `debtToEquity` is a PERCENT**: label it so in every prompt. The `flags{}` sit beside the rating
   and **never alter it**. A check that lifts `readAnalysisRecord` by source must also lift
   `ANALYSIS_BASIS_AFTER_STOP`
-- **A REBUILT DAILY BAR COMES FROM YAHOO'S OWN HOURLY BARS OR IT DOES NOT EXIST (BARFIX, 2026-12-24).** `barfixForChart` / `barfixRebuild` fill an empty daily entry only when every bar of that day's PUBLISHED regular session (`meta.tradingPeriods`; fallback `BARFIX_MIN_HOURLY_BARS` 6, recorded) is present, and only when the same response rebuilds the nearest intact daily dates (`BARFIX_SELFCHECK_DATES` 3) within `BARFIX_TOL_PCT` (0.25%) on high, low and close; otherwise nothing is rebuilt for the ticker and the reason is recorded. **Volume on a rebuilt bar is null — never the hourly sum** (26–37% short). **No fetch when nothing is wanted**: a normal day costs what it cost before. One hourly fetch per ticker per request or job (a caller-owned cache), one attempt. Every rebuilt bar carries `provenance` (`closeSource` `previousClose`|`hourly`, the dates checked, the worst diffs). Design: ARCHITECTURE.md *"Rebuilding an empty daily bar"*; evidence: `docs/history.md` *"The empty daily bar"*.
+- **A REBUILT DAILY BAR COMES FROM YAHOO'S OWN HOURLY BARS OR IT DOES NOT EXIST (BARFIX, 2026-12-24).** `barfixForChart` / `barfixRebuild` fill an empty daily entry only when every bar of that day's PUBLISHED regular session (`meta.tradingPeriods`; fallback `BARFIX_MIN_HOURLY_BARS` 6, recorded) is present, and only when the same response rebuilds the nearest intact daily dates (`BARFIX_SELFCHECK_DATES` 3) within `BARFIX_TOL_PCT` (0.25%) on high, low and close; otherwise nothing is rebuilt for the ticker and the reason is recorded. **Volume on a rebuilt bar is null — never the hourly sum** (26–37% short). **No fetch when nothing is wanted**: a normal day costs what it cost before. One hourly fetch per ticker per request or job (a caller-owned cache), one attempt. **Cost:** +R external fetches, R = names with an empty session in the window — the batch (`2N + ceil(N/20)` → `+ R`; 15 names: 31 normal, 46 with all 15 rebuilt), the scan (`+ R` ≤ S; ≈ 263 → ≈ 463 at R = S = 200) and each writer call with an open plan (`+1`). `channelParams` on the batch envelope carries `barfixMinHourlyBars · barfixTolPct · barfixSelfCheckDates · barfixStopBandPct · barfixMaxRange`. Every rebuilt bar carries `provenance` (`closeSource` `previousClose`|`hourly`, the dates checked, the worst diffs). Design: ARCHITECTURE.md *"Rebuilding an empty daily bar"*; evidence: `docs/history.md` *"The empty daily bar"*.
 - **`plan:{TICKER}` IS CODE'S, THE RATING IS THE MODEL'S — never merge them.** Plan state
   (open/stopped/closed/unknown, the stop, the breach) is decided by the pure plan engine
   with no model judgment, and **nothing may override, cap or rewrite a rating from it** —
@@ -744,7 +744,16 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
   the forming-bar rule, as the Swing pairs do; a close with no high or low stays null with
   the bar and field named, and the close is never substituted. **Every non-null channel
   ships `droppedNoClose`**: the dates of the no-close entries dropped from the last
-  `minBars` (36) sessions, oldest first, `[]` when none. It is a report, not a gate: it
+  `minBars` (36) sessions **and NOT rebuilt**, oldest first, `[]` when none, with a parallel
+  **`dropReasons`** (one reason per date: the rebuild's own refusal, *"today's session: a
+  forming or same-day bar is never rebuilt"*, or *"no rebuild was attempted for this date"*).
+  **Since 2026-12-24 (BARFIX) the batch and the scan first try to rebuild each such entry**
+  and write an accepted rebuild into the daily response BEFORE any reader sees it, so the
+  swing pairs, the channel bars, RSI and the 20-session levels read ONE series and
+  `channel.z === swingZ` still holds; the rebuilt sessions ship in **`repairedBars`**
+  (their provenance blocks, `[]` when none). A rebuilt bar has no volume: it is left out
+  of the 20-bar volume average, and a break decided on one cannot fire on volume —
+  `breaking.volumeReason` names the date. It is a report, not a gate: it
   changes no state, call, confidence or plan. **A reading with a non-empty
   `droppedNoClose` is built on a shortened series**, and when the dropped date is after
   `asOf` the reading is behind the feed. A null volume disables only the one-close-on-volume break test, and
@@ -989,8 +998,23 @@ last ten, whose evidence is in [`docs/history.md`](docs/history.md).
   so the channel reads the Swing pairs' sessions and `channel.z === swingZ`; the dropped
   dates are reported in `droppedNoClose`; a close with a missing high or low stays a gap
   and is never filled from the close.** Not reproduced; the shape is inferred from the reason.
+- **A REBUILT BAR WRITTEN INTO ONE READER'S SERIES AND NOT ANOTHER'S BREAKS
+  `channel.z === swingZ` (BARFIX, 2026-12-24).** The batch reads one daily response three
+  ways (swing pairs, channel bars, RSI/levels). Repairing only the channel bars would move
+  `channel.z` (AMZN on the 12-23 capture: 2.06 → 1.64) while `swingZ` stayed 2.06 — two
+  numbers that are defined to be one. So `barfixApply` writes the rebuild into the RESPONSE,
+  once, before any reader, and returns the very same object when nothing was rebuilt (a
+  normal day is byte-identical, measured against b56dc53 on six series). **The 07:15
+  post-open read is NOT repaired**: it takes its swing pairs from Yahoo spark
+  (`yahooSparkQuotes`), so on a day with a rebuilt bar its swing state can differ from the
+  batch's `swingZ`. Recorded in `docs/history.md` *"The empty daily bar"*, not fixed.
 - **DROPPING A NO-CLOSE ENTRY IS RIGHT FOR A SERIES AND WRONG FOR A STOP TEST: a session
-  the scan cannot see is a session the stop was never tested on.** On 2026-12-23 Yahoo's
+  the scan cannot see is a session the stop was never tested on.** **The clock detail
+  (measured on fixtures, 2026-12-24):** on the FIRST pass after an empty session, with
+  nothing after it, b8da174 holds the cursor before it and reads `open` (*"not a gap
+  yet"*); it reads `unknown` from the next session on; the rebuild decides it on the first
+  pass (open, or stopped on the rebuilt bar, unless the rebuilt extreme is inside the 2% band
+  or the self-check fails). On 2026-12-23 Yahoo's
   daily response carried 2026-12-22 as an entry with **every field null** (AAPL, AMZN, AVGO,
   SPY, at 3mo and 6mo, through the deployed `/api/chart`), while the hourly series held all
   seven bars of the session. `planBarsFromChart` drops it, `planScan` walked the surviving
