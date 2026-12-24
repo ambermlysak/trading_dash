@@ -57,6 +57,11 @@
  *      gap; a breach before it; a breach after it (breachUntested); the bar returning;
  *      gaps that predate the plan or the cursor; no ratchet while unknown; the wiring
  *      through tickerEvidence; and the field names on the wire.
+ * Section (2026-12-24), BARFIX, on the real AAPL/AMZN/AVGO 12-23 daily + hourly + price fixtures:
+ *  31. The rebuild helper: detection, range, the measured all-null shape accepted on three names,
+ *      SYNTHETIC self-check rejects (low +1.5% — the size of the SHOP 12-18 error — close, high),
+ *      the previous close used / absent / outside tolerance, session length from tradingPeriods
+ *      (full, half day, fallback), fewer intact dates, and the fetch (none, once, 429, throw).
  */
 import fs from 'fs';
 import { tally, record, reportVerdict, populated } from './check-harness.mjs';
@@ -1488,6 +1493,141 @@ console.log('\n== 30. A null session is never skipped silently =================
   row('full wire (analysis GET, synthesis POST): both keys, same text', `${full.unknownReason === GAPMSG}/${full.reason === GAPMSG}`, 'true/true');
 }
 
+console.log('\n== 31. BARFIX: an empty daily bar rebuilt from Yahoo\'s own hourly bars ===\n');
+/* REAL SHAPES: /api/chart/{T}?range=3mo&interval=1d and ?range=5d&interval=1h and the
+   /api/quote price module, as the deployed Worker served them at 2026-12-23T17:41Z
+   (12:41 ET, mid-session). 2026-12-22 is all-null in every daily response; its hourly
+   session is complete (7 bars, 09:30–15:30 ET). Independent figures, worked by hand from
+   the same files: AAPL 12-22 hourly o 345.025 h 345.60 l 340.72 c 341.60; previous close
+   341.54 (0.018% away). Self-check vs the real daily bars of 12-17/12-18/12-21 — AAPL
+   worst high −0.059% (12-18), low +0.033% (12-21), close +0.080% (12-18).
+   Every row whose name says SYNTHETIC runs on an input changed from the real one; the
+   change is stated beside it. */
+{
+  const F = n => JSON.parse(fs.readFileSync(`fixtures/${n}`, 'utf8'));
+  const day = t => F(`barfix-${t}-2026-12-23.1d.json`).chart.result[0];
+  const hr  = t => F(`barfix-${t}-2026-12-23.1h.json`).chart.result[0];
+  const px  = t => F(`barfix-${t}-2026-12-23.price.json`).quoteSummary.result[0].price;
+  const CLK = { todayEt: '2026-12-23', etHour: 12 };
+  const r3 = v => Math.round(v * 1000) / 1000;
+  const D22 = ['2026-12-22'];
+
+  // 1. Detection.
+  const A = day('AAPL');
+  row('wanted: after the plan cursor 12-21', j(W.barfixWantedDates(A, { todayEt: '2026-12-23', after: '2026-12-21' })), j(D22));
+  row('wanted: after a cursor already at 12-22', j(W.barfixWantedDates(A, { todayEt: '2026-12-23', after: '2026-12-22' })), '[]');
+  row('wanted: inside the last 36 sessions', j(W.barfixWantedDates(A, { todayEt: '2026-12-23', withinSessions: 36 })), j(D22));
+  row('wanted: never today (todayEt 12-22)', j(W.barfixWantedDates(A, { todayEt: '2026-12-22', after: '2026-12-01' })), '[]');
+  for (const s of ['NVDA', 'AAPL', 'MSFT']) row(`wanted: ${s} 2026-12-15 fixture, no empty entry`, j(W.barfixWantedDates(load(s), { todayEt: '2026-12-15', withinSessions: 36 })), '[]');
+  row('range: 12-22 in a series ending 12-23 → 5d', W.barfixRangeFor(A, D22), '5d');
+  const dates = [...new Set(A.timestamp.map(s => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new RealDate(s * 1000))))].sort();
+  row('range: 10 sessions back → 1mo', W.barfixRangeFor(A, [dates[dates.length - 10]]), '1mo');
+  row('range: 30 sessions back → 3mo (the cap)', W.barfixRangeFor(A, [dates[dates.length - 30]]), '3mo');
+  row('previous close: AAPL 341.54, for the session before the quote\'s (12-22)', j(W.barfixPrevClose(px('AAPL'), A)), j({ value: 341.54, forDate: '2026-12-22' }));
+
+  // 2. The measured all-null shape, rebuilt and accepted, three tickers.
+  const want = { AAPL: { o: 345.025, h: 345.6, l: 340.72, hourlyC: 341.6, prev: 341.54 },
+                 AMZN: { o: 270.61, h: 273, l: 269.88, hourlyC: 272.81, prev: 272.83 },
+                 AVGO: { o: 384.85, h: 389.69, l: 378.66, hourlyC: 388.83, prev: 388.94 } };
+  for (const s of ['AAPL', 'AMZN', 'AVGO']) {
+    const d = day(s), out = W.barfixRebuild(hr(s), d, D22, { ...CLK, prevClose: W.barfixPrevClose(px(s), d) });
+    const b = out.rebuilt[0] || {}, p = b.provenance || {};
+    row(`${s} 12-22 rebuilt and accepted`, `${out.rebuilt.length}/${out.failed.length}/${out.selfCheck?.ok}`, '1/0/true');
+    near(`${s}   open  (first hourly open)`, b.o, want[s].o, 0.006);
+    near(`${s}   high  (max hourly high)`, b.h, want[s].h, 0.006);
+    near(`${s}   low   (min hourly low)`, b.l, want[s].l, 0.006);
+    row(`${s}   close = previous close ${want[s].prev} (hourly ${want[s].hourlyC})`, `${b.c}/${p.closeSource}`, `${want[s].prev}/previousClose`);
+    row(`${s}   volume null, never the hourly sum`, b.v, null);
+    row(`${s}   7 of 7 bars, from tradingPeriods`, `${p.bars}/${p.expectedBars}/${p.sessionRule}`, '7/7/tradingPeriods');
+    row(`${s}   checked against the three nearest intact dates`, j(p.checkedAgainst), j(['2026-12-17', '2026-12-18', '2026-12-21']));
+    console.log(`     ${s} provenance ${j(p)}`);
+  }
+  const aOut = W.barfixRebuild(hr('AAPL'), A, D22, { ...CLK, prevClose: W.barfixPrevClose(px('AAPL'), A) });
+  const ap = aOut.rebuilt[0].provenance;
+  row('AAPL worst high diff (12-18, hand: −0.059%)', r3(ap.highDiffPct), -0.059);
+  row('AAPL worst low diff (12-21, hand: +0.033%)', r3(ap.lowDiffPct), 0.033);
+  row('AAPL worst close diff (12-18, hand: +0.080%)', r3(ap.closeDiffPct), 0.08);
+  row('AMZN worst close diff (12-18, hand: +0.125%) — under 0.25%', r3(W.barfixRebuild(hr('AMZN'), day('AMZN'), D22, CLK).selfCheck.closeDiffPct), 0.125);
+
+  // 3. SYNTHETIC self-check rejects: ONE hourly value changed in each file (see its _SYNTHETIC note).
+  for (const [k, field, pct] of [['low', 'low', 1.5], ['close', 'close', -0.5], ['high', 'high', 0.5]]) {
+    const H = F(`barfix-SYNTHETIC-AAPL-${k}-reject.1h.json`).chart.result[0];
+    const out = W.barfixRebuild(H, A, D22, { ...CLK, prevClose: W.barfixPrevClose(px('AAPL'), A) });
+    row(`SYNTHETIC ${k} reject: nothing rebuilt`, `${out.rebuilt.length}/${out.failed.length}/${out.selfCheck.ok}`, '0/1/false');
+    row(`SYNTHETIC ${k} reject: worst ${field} diff ${pct}%`, r3(out.selfCheck[`${field}DiffPct`]), pct);
+    row(`SYNTHETIC ${k} reject: the reason names it`, out.failed[0].reason.includes(`${field} ${r3(out.selfCheck[`${field}DiffPct`])}%`), true);
+  }
+  console.log(`     ${W.barfixRebuild(F('barfix-SYNTHETIC-AAPL-low-reject.1h.json').chart.result[0], A, D22, CLK).failed[0].reason}`);
+
+  // 4. The official close.
+  const H = hr('AAPL');
+  const noPrev = W.barfixRebuild(H, A, D22, { ...CLK, prevClose: null }).rebuilt[0];
+  row('previous close absent: hourly close 341.60', `${noPrev.c.toFixed(2)}/${noPrev.provenance.closeSource}`, '341.60/hourly');
+  const far = W.barfixRebuild(H, A, D22, { ...CLK, prevClose: { value: 345, forDate: '2026-12-22' } }).rebuilt[0];
+  row('SYNTHETIC previous close 345.00 (1.0% off): hourly close, said so', `${far.c.toFixed(2)}/${far.provenance.closeSource}`, '341.60/hourly');
+  row('  ... the note says outside tolerance', far.provenance.closeNote.includes('outside 0.25%'), true);
+  const wrong = W.barfixRebuild(H, A, D22, { ...CLK, prevClose: { value: 341.54, forDate: '2026-12-21' } }).rebuilt[0];
+  row('previous close for another session: hourly close', wrong.provenance.closeSource, 'hourly');
+  const later = W.barfixRebuild(H, A, D22, { todayEt: '2026-12-24', etHour: 9, prevClose: W.barfixPrevClose(px('AAPL'), A) }).rebuilt[0];
+  row('12-24 pre-open: 12-23 is the latest completed, so 12-22 keeps the hourly close', later.provenance.closeSource, 'hourly');
+  row('  ... 12-23 (partial in this file, 5 of 7) is not a self-check date', j(later.provenance.checkedAgainst), j(['2026-12-17', '2026-12-18', '2026-12-21']));
+
+  // 5. Session length from meta.tradingPeriods.
+  const hq = c => c.indicators.quote[0];
+  const idx22 = H.timestamp.map((s, i) => [s, i]).filter(([s]) => s >= 1797949800 && s < 1797973200).map(([, i]) => i);
+  row('12-22 has 7 hourly bars in the real response', idx22.length, 7);
+  const short = structuredClone(H); hq(short).close[idx22[3]] = null;
+  const sOut = W.barfixRebuild(short, A, D22, CLK);
+  row('SYNTHETIC one 12-22 close nulled: 6 of 7 refused', `${sOut.rebuilt.length}/${sOut.failed[0]?.reason.startsWith('6 of the 7')}`, '0/true');
+  const half = structuredClone(H);
+  half.meta.tradingPeriods = half.meta.tradingPeriods.map(a => a.map(p => p.start === 1797949800 ? { ...p, end: p.start + 3.5 * 3600 } : p));
+  const hOut = W.barfixRebuild(half, A, D22, CLK).rebuilt[0];
+  const first4 = idx22.slice(0, 4), q0 = hq(H);
+  row('SYNTHETIC half day (12-22 published 09:30–13:00): 4 of 4 rebuilt', `${hOut?.provenance.bars}/${hOut?.provenance.expectedBars}`, '4/4');
+  near('  ... high = max of the first four bars only', hOut?.h, Math.max(...first4.map(i => q0.high[i])), 1e-9);
+  near('  ... close = the 12:30 bar\'s close', hOut?.c, q0.close[first4[3]], 1e-9);
+  const half3 = structuredClone(half); hq(half3).low[idx22[2]] = null;
+  const h3 = W.barfixRebuild(half3, A, D22, CLK);
+  row('SYNTHETIC half day with one bar null: 3 of 4 refused', `${h3.rebuilt.length}/${h3.failed[0]?.reason.startsWith('3 of the 4')}`, '0/true');
+  const noTp = structuredClone(H); delete noTp.meta.tradingPeriods;
+  const nOut = W.barfixRebuild(noTp, A, D22, CLK);
+  row('SYNTHETIC tradingPeriods removed: fallback, 7 ≥ 6, rebuilt', `${nOut.rebuilt.length}/${nOut.rebuilt[0]?.provenance.sessionRule}`, '1/fallback-min-bars');
+  const noTp5 = structuredClone(noTp); for (const i of idx22.slice(0, 2)) hq(noTp5).close[i] = null;
+  row('SYNTHETIC tradingPeriods removed, 5 bars: refused', W.barfixRebuild(noTp5, A, D22, CLK).failed[0]?.reason.includes('at least 6'), true);
+
+  // 6. Fewer intact dates.
+  const only21 = structuredClone(H);
+  for (let i = 0; i < only21.timestamp.length; i++) if (only21.timestamp[i] < 1797863400) for (const k of ['open', 'high', 'low', 'close']) hq(only21)[k][i] = null;
+  const o21 = W.barfixRebuild(only21, A, D22, CLK);
+  row('SYNTHETIC 12-17/12-18 hourly nulled: checked 1 date (12-21), accepted', `${o21.selfCheck.checked}/${j(o21.selfCheck.checkedAgainst)}/${o21.rebuilt.length}`, `1/${j(['2026-12-21'])}/1`);
+  const none = structuredClone(only21);
+  for (let i = 0; i < none.timestamp.length; i++) if (none.timestamp[i] < 1797949800) hq(none).close[i] = null;
+  row('SYNTHETIC no intact date left: refused', W.barfixRebuild(none, A, D22, CLK).failed[0]?.reason, 'no intact daily session in the hourly response to check the rebuild against');
+
+  // 7. The fetch: none when nothing is wanted, once per ticker, a failure and a 429.
+  const okRes = JSON.stringify({ chart: { result: [H] } });
+  const n0 = fetchLog.length;
+  const z = await W.barfixForChart('AAPL', A, [], { clock: CLK });
+  row('nothing wanted: no fetch', `${z.fetched}/${fetchLog.length - n0}`, 'false/0');
+  FETCH = async () => new Response(okRes, { status: 200 });
+  const cache = new Map(), n1 = fetchLog.length;
+  const f1 = await W.barfixForChart('AAPL', A, D22, { clock: CLK, cache, prevClose: W.barfixPrevClose(px('AAPL'), A) });
+  const f2 = await W.barfixForChart('AAPL', A, D22, { clock: CLK, cache });
+  row('two consumers, one cache: ONE hourly fetch', fetchLog.length - n1, 1);
+  row('  ... its query', fetchLog[n1]?.split('?')[1], 'range=5d&interval=1h&includePrePost=false');
+  row('  ... both rebuilt', `${f1.rebuilt.length}/${f2.rebuilt.length}/${f1.rebuilt[0]?.c}`, '1/1/341.54');
+  FETCH = async () => new Response('{}', { status: 429 });
+  const f429 = await W.barfixForChart('AAPL', A, D22, { clock: CLK, cache: new Map() });
+  row('429: nothing rebuilt, reason recorded', f429.failed[0]?.reason, 'the hourly chart fetch failed (Yahoo 429); one attempt, not retried');
+  const n2 = fetchLog.length;
+  FETCH = async () => { throw new Error('network down'); };
+  const fx = await W.barfixForChart('AAPL', A, D22, { clock: CLK, cache: new Map() });
+  row('fetch throws: nothing rebuilt, reason recorded, one attempt', `${fx.rebuilt.length}/${fetchLog.length - n2}/${fx.failed[0]?.reason.includes('network down')}`, '0/1/true');
+  FETCH = async () => new Response(JSON.stringify({ chart: { result: null } }), { status: 200 });
+  row('200 with no result: refused', (await W.barfixForChart('AAPL', A, D22, { clock: CLK, cache: new Map() })).failed[0]?.reason, 'no hourly chart result');
+  FETCH = async () => new Response('{}', { status: 404 });
+}
+
 process.exit(reportVerdict({
-  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 641,
+  label: 'plan engine', comparisons: t.comparisons, failures: t.failures, minComparisons: 712,
 }));

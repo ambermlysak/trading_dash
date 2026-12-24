@@ -444,6 +444,33 @@ completed bar, or before the forming bar. Then:
 An unknown plan is not ratcheted (the existing rule). A null entry with nothing after it
 (the evening of the session itself) is not a gap yet; the cursor simply cannot pass it.
 
+**Rebuilding an empty daily bar — BARFIX (2026-12-24).** A pure helper with one fetch
+(`worker.js`, just before the plan engine); Task 1 builds it, later commits wire it in.
+`barfixWantedDates(daily, {todayEt, after | withinSessions})` lists the no-close dates a
+caller cares about (after the plan cursor, or inside the channel window), never today's
+ET date. `barfixForChart(ticker, daily, dates, {clock, prevClose, cache})` makes **no fetch
+when the list is empty**, else ONE `?range=<5d|1mo|3mo>&interval=1h&includePrePost=false`
+through `yahoo()` (shortest range covering the oldest date plus one session, counted in the
+daily series' own entries; 3mo cap), memoised per ticker in a caller-owned `Map` so every
+consumer in one request or job shares it, one attempt, never throws. `barfixRebuild` (pure):
+- **a date is rebuilt** only when every bar of its published regular session
+  (`meta.tradingPeriods`, ceil(hours): 7 full, 4 on a 13:00 ET close) is present and
+  non-null — or, with no published period for the date, at least `BARFIX_MIN_HOURLY_BARS`
+  (6), recorded as `sessionRule: 'fallback-min-bars'`; o = first open, h = max, l = min,
+  c = last close, **v = null** (the hourly sum runs 26–37% short);
+- **the self-check** rebuilds the `BARFIX_SELFCHECK_DATES` (3) nearest intact daily dates
+  (never today, and only dates whose own hourly session is complete) from the same response;
+  high, low and close must each be within `BARFIX_TOL_PCT` (0.25%) on all of them; at least
+  one is required; failure rebuilds NOTHING for the ticker, with the reason;
+- **the official close**: `price.regularMarketPreviousClose` replaces the hourly close only
+  for the most recent completed session, only when it is that session's (`barfixPrevClose`:
+  the session before `price.regularMarketTime`'s), and only within 0.25%; `closeNote` says
+  which case applied;
+- **provenance** on every rebuilt bar: `{date, source: 'hourly', closeSource:
+  'previousClose'|'hourly', closeNote, bars, expectedBars, sessionRule, checkedAgainst[],
+  checked, highDiffPct, lowDiffPct, closeDiffPct}`, each diff the signed largest across the
+  dates checked. A refused date is `{date, reason}` in `failed[]`.
+
 **States** `none · open · stopped · closed · unknown`, transitions:
 
 | prior | rating | result |

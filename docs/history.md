@@ -30,6 +30,8 @@ Where to look for the other halves of the record:
 - [The channel detector's indicator settings match the charts — 2026-12-18](#the-channel-detectors-indicator-settings-match-the-charts-2026-12-18)
 - [The channel detector backtest, phase 2A — 2026-12-18](#the-channel-detector-backtest-phase-2a-2026-12-18)
 - [The no-close blackout — the channel detector, 2026-12-17](#the-no-close-blackout-the-channel-detector-2026-12-17)
+- [The null session — the plan engine, 2026-12-23](#the-null-session-the-plan-engine-2026-12-23)
+- [The empty daily bar — the hourly rebuild, 2026-12-24](#the-empty-daily-bar-the-hourly-rebuild-2026-12-24)
 - [The NVDA stop that moved down — the plan engine, 2026-12-15](#the-nvda-stop-that-moved-down-the-plan-engine-2026-12-15)
 - [The first live post-open read — five defects, 2026-11-16](#the-first-live-post-open-read-five-defects-2026-11-16)
 - [Rule 1 — fan-out, `capCost`, and the `_instr` contamination rule](#rule-1-fan-out-capcost-and-the-_instr-contamination-rule)
@@ -452,6 +454,8 @@ removed, `droppedNoClose` aside, and matches `swingZ`):
 **The AAPL fixture is INFERRED, not a capture of the blackout**: real bars from the
 2026-12-18 response with the shape the reason string implies applied to its last entry.
 
+**Corrected 2026-12-24.** The only no-close entry ever CAPTURED (2026-12-22, read on 2026-12-23) is ALL-null — open, high, low, close, volume and adjclose — not the high-and-low-without-a-close this section inferred. See *"The empty daily bar"*.
+
 ---
 
 ## The null session — the plan engine, 2026-12-23
@@ -481,11 +485,80 @@ null session is never skipped silently"*); `breachUntested`. Same fixture: stop 
 → stopped 12-23 (low 340.38), `breachUntested ["2026-12-22"]`; with a 12-22 bar supplied
 → `open / 2026-12-23`, or stopped 12-22 when its low is under the stop.
 
-**Rebuilding the session from hourly bars was measured, not yet used.** On 12-21 (an intact
+**Rebuilding the session from hourly bars was measured here and is built in *"The empty daily bar"* below.** On 12-21 (an intact
 day) the 7 hourly bars reproduce the daily high exactly on AAPL/AMZN/AVGO; open, low and
 close within 0.20; **volume 26–37% short** (presumably the closing auction and other
 volume the intraday bars do not carry — not established from the payloads). The rebuilt
 12-22 close is +0.06 / −0.02 / −0.11 from `regularMarketPreviousClose`.
+
+---
+
+## The empty daily bar — the hourly rebuild, 2026-12-24
+
+**The incident shape, corrected.** Measured 2026-12-23 through the deployed Worker only
+(nothing requested from Yahoo from the dev machine): Yahoo's daily series returned the
+2026-12-22 entry with **open, high, low, close, volume and adjclose ALL null**, at 3mo and
+6mo, for AAPL, AMZN, AVGO and SPY, and for all 13 open-plan tickers, still null at about
+14:05 PT the next day. **This corrects the 2026-12-17 write-up** (*"The no-close blackout"*
+above), which inferred from a reason string an entry with a high and a low but no close;
+the shape actually captured is an all-null entry. The hourly series (`interval=1h`,
+`includePrePost=false`) for the same day was complete: 7 bars, 09:30–15:30 ET, none null.
+`price.regularMarketPreviousClose` on 2026-12-23 was within 0.11 of the rebuilt 12-22 close
+on AAPL, AMZN and AVGO (341.54 vs 341.60 · 272.83 vs 272.81 · 388.94 vs 388.83).
+
+**Rebuild accuracy** — days with both hourly and daily bars (12-18, 12-21, 12-23), 13 tickers:
+the high and low usually match the daily bar exactly, not always. Worst cases: **SHOP
+2026-12-18 rebuilt low 2.55 ABOVE the daily low (1.5% of price)**; APP 2026-12-18 low 0.57
+above; CRWV 2026-12-21 low 0.84 BELOW. The error runs in both directions. 12-18 was an
+unusually heavy-volume session. Volume rebuilt 26–37% short on the three names measured.
+**The SHOP, APP and CRWV figures are recorded evidence without saved responses**: only
+AAPL, AMZN and AVGO's hourly and daily responses were captured
+(`fixtures/barfix-{AAPL,AMZN,AVGO}-2026-12-23.{1d,1h,price}.json`, copied from the
+2026-12-23 17:41Z capture). A check of all 13 open plans found **no stop breached on
+2026-12-22**; the smallest margin was AVGO at 4.2% of price.
+
+**On the saved responses** (`plan.check.mjs` §31, hand-worked independently): AAPL 12-22
+rebuilds to o 345.025 · h 345.60 · l 340.72 · hourly close 341.60; its self-check against
+12-17/12-18/12-21 is worst high −0.059% (12-18), low +0.033% (12-21), close +0.080% (12-18);
+AMZN's worst close is +0.125% (12-18); AVGO's +0.079%. All under 0.25%, so all three are
+accepted, and the previous close becomes the bar's close on 12-23 (0.018% / 0.007% /
+0.028% from the hourly close).
+
+**The helper (BARFIX, Task 1).** `barfixWantedDates` → `barfixForChart` (one hourly fetch,
+shortest range covering the oldest date with a session to spare, capped at 3mo; shared per
+ticker through a caller-owned cache; one attempt, never retried; no fetch when nothing is
+wanted) → `barfixRebuild` (pure). Rules: open = first bar's open, high = max, low = min,
+close = last bar's close, **volume null**; every bar of the date's published regular session
+present and non-null, the count read from `meta.tradingPeriods` as ceil(session hours) — 7
+for a full day, 4 for a 13:00 ET close — or, when Yahoo publishes no period for the date, at
+least `BARFIX_MIN_HOURLY_BARS` (6), recorded as `sessionRule: 'fallback-min-bars'`; the
+three nearest intact daily dates (never today) rebuilt from the same response and
+compared, **all of high, low and close within `BARFIX_TOL_PCT` (0.25%)** on every one, at
+least one required; the previous close used only for the most recent completed session,
+only when it is that session's close (the session before `price.regularMarketTime`'s), and
+only within 0.25%. **The tradingPeriods half-day rule has been exercised only on a
+synthetic period** (12-22 rewritten to 09:30–13:00); no real half day has been seen through it.
+
+**The synthetic rejects.** No SHOP response exists, so the self-check's reject case is
+built from the real AAPL hourly file with ONE value changed and labelled SYNTHETIC in the
+file name and in a `_SYNTHETIC` note inside it: the 12-18 09:30 bar's low 326.33 → 331.225
+(the rebuilt low then sits 1.5% above the real daily low — the SHOP error's size); the 12-18
+15:30 bar's close → 336.07 (−0.5%); the 12-17 12:30 bar's high → 331.55 (+0.5%). Each
+rejects, nothing is rebuilt, and the reason names the field and its percentage.
+
+**Known effects of an empty daily bar that BARFIX does not touch** (recorded, not fixed;
+line numbers as of this commit):
+- **Forward returns** (`fillForwardReturns`, `worker.js` ~9075, `const idx = anchor + h.days`)
+  count bar INDICES, and `chartDailyBars` (~17213) drops a no-close entry, so a 5- or
+  20-session return spanning the gap silently measures one extra session.
+- **HV30** (`historicalVol` ~6326, called by `longRow` ~5532 and `handleIv` ~6549) filters
+  non-finite closes, so one log return spans two sessions.
+- **The earnings reaction window** (`gatherEarningsFacts` ~17285, bars from `chartDailyBars`
+  at ~17296) is one session longer than its label when it spans the gap.
+- **Mood** (`moodBars` ~9492) drops any bar with a null o/h/l/c; its bar counts and SMA20
+  span the gap.
+- **Move series** (`collectMoveSeries` ~9168, spark closes filtered at ~2890) and the
+  **golden cross** (`smaCrossState` ~2295, the same spark closes) bridge the gap.
 
 ---
 

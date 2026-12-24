@@ -1452,6 +1452,193 @@ function computeSR(highs, lows) {
   };
 }
 
+/* ── BARFIX: rebuild an empty daily bar from Yahoo's own hourly bars (2026-12-24) ──
+ * THE INCIDENT. On 2026-12-23 Yahoo's daily series carried 2026-12-22 as an entry with
+ * open, high, low, close, volume and adjclose ALL null (AAPL, AMZN, AVGO, SPY and all 13
+ * open-plan tickers, 3mo and 6mo, still null at ~14:05 PT the next day), while the
+ * hourly series for the same day was complete: 7 bars, 09:30–15:30 ET, none null.
+ *
+ * WHAT THIS DOES. Given a daily chart result and the empty dates a caller cares about,
+ * ONE hourly fetch (interval=1h, includePrePost=false, the shortest range covering the
+ * oldest date, capped at 3mo) and a pure rebuild: open = first bar's open, high = max,
+ * low = min, close = last bar's close, volume = NULL (the hourly sum ran 26–37% short
+ * on the three names measured, so it is never substituted).
+ *
+ * NO VALUE IS INVENTED. A bar is rebuilt only from hourly bars Yahoo published, only
+ * when every bar of that day's PUBLISHED regular session is present and non-null
+ * (`meta.tradingPeriods`: ceil(session length in hours) bars, so a 13:00 ET half day
+ * needs 4 of 4 — no typed calendar), and only when the SAME response rebuilds the
+ * nearest intact daily dates within BARFIX_TOL_PCT on high, low and close. Anything
+ * else is "not rebuilt", with the reason, and the caller carries on as before.
+ * ─────────────────────────────────────────────────────────────────────────── */
+const BARFIX_MIN_HOURLY_BARS = 6;      // fallback only: a date tradingPeriods does not describe
+const BARFIX_TOL_PCT         = 0.25;   // self-check and previous-close tolerance, % of price
+const BARFIX_SELFCHECK_DATES = 3;      // nearest intact daily dates rebuilt and compared
+const BARFIX_RANGES          = ['5d', '1mo', '3mo'];   // shortest first; 3mo is the cap
+const BARFIX_ET = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' });
+const barfixEt  = s => BARFIX_ET.format(new Date(s * 1000));
+const barfixFin = v => typeof v === 'number' && Number.isFinite(v);
+const barfixPct = (a, b) => Math.round((a - b) / b * 100 * 1000) / 1000;
+
+/** The empty daily dates a caller cares about: entries with a timestamp and no finite
+ *  close (planNullSessionsFromChart), never today's ET date (forming, or settled with an
+ *  hourly tail that may still be forming), and either after `after` (the plan's cursor)
+ *  or inside the last `withinSessions` finite-close sessions (the channel window). */
+function barfixWantedDates(daily, { todayEt = null, after = null, withinSessions = null } = {}) {
+  let out = planNullSessionsFromChart(daily).filter(d => todayEt == null || d < todayEt);
+  if (after != null) out = out.filter(d => d > after);
+  if (withinSessions != null) {
+    const ts = daily?.timestamp || [], c = daily?.indicators?.quote?.[0]?.close || [];
+    const have = [...new Set(ts.filter((t, i) => barfixFin(t) && barfixFin(c[i])).map(barfixEt))].sort();
+    const cutoff = have.length ? have[Math.max(0, have.length - withinSessions)] : null;
+    out = cutoff == null ? out : out.filter(d => d >= cutoff);
+  }
+  return out;
+}
+
+/** The shortest hourly range that covers the oldest wanted date with one daily session to
+ *  spare before it (the self-check's nearest intact dates sit on both sides), counted in
+ *  the DAILY series' own sessions — every entry has a timestamp, empty or not. 5d ≈ 5
+ *  sessions and 1mo ≈ 21; past ~20 sessions, 3mo, the cap. */
+function barfixRangeFor(daily, dates) {
+  const all = [...new Set((daily?.timestamp || []).filter(barfixFin).map(barfixEt))].sort();
+  const oldest = [...dates].sort()[0];
+  const back = all.filter(d => d >= oldest).length + 1;
+  return back <= 5 ? '5d' : back <= 20 ? '1mo' : '3mo';
+}
+
+/** Per ET date, the regular session Yahoo published in `meta.tradingPeriods` (an array of
+ *  arrays with includePrePost=false; `{regular: …}` with it on). */
+function barfixSessions(meta) {
+  const tp = meta?.tradingPeriods;
+  const list = (Array.isArray(tp) ? tp : Array.isArray(tp?.regular) ? tp.regular : []).flat(2);
+  const out = new Map();
+  for (const p of list) {
+    if (!barfixFin(p?.start) || !barfixFin(p?.end) || !(p.end > p.start)) continue;
+    out.set(barfixEt(p.start), { start: p.start, end: p.end, expected: Math.ceil((p.end - p.start) / 3600) });
+  }
+  return out;
+}
+
+/** One date rebuilt from the hourly bars, or refused with the reason. */
+function barfixDay(hourly, sessions, date) {
+  const ts = hourly?.timestamp || [], q = hourly?.indicators?.quote?.[0] || {};
+  const sess = sessions.get(date);
+  const day = [];
+  for (let i = 0; i < ts.length; i++) {
+    if (!barfixFin(ts[i]) || barfixEt(ts[i]) !== date) continue;
+    if (sess && (ts[i] < sess.start || ts[i] >= sess.end)) continue;
+    day.push({ t: ts[i], o: q.open?.[i], h: q.high?.[i], l: q.low?.[i], c: q.close?.[i] });
+  }
+  day.sort((a, b) => a.t - b.t);
+  const good = day.filter(b => [b.o, b.h, b.l, b.c].every(barfixFin));
+  const rule = sess ? 'tradingPeriods' : 'fallback-min-bars';
+  if (sess ? (good.length !== sess.expected || day.length !== sess.expected) : good.length < BARFIX_MIN_HOURLY_BARS) {
+    return { ok: false, bars: good.length, expectedBars: sess?.expected ?? null, sessionRule: rule,
+      reason: sess
+        ? `${good.length} of the ${sess.expected} hourly bars of the ${date} regular session Yahoo published are present and non-null; all ${sess.expected} are required`
+        : `${good.length} non-null hourly bars for ${date} and no published session length for it; at least ${BARFIX_MIN_HOURLY_BARS} are required (fallback)` };
+  }
+  return { ok: true, bars: good.length, expectedBars: sess?.expected ?? null, sessionRule: rule,
+    o: good[0].o, h: Math.max(...good.map(b => b.h)), l: Math.min(...good.map(b => b.l)), c: good[good.length - 1].c };
+}
+
+/** The close `price.regularMarketPreviousClose` belongs to: the daily session before the
+ *  quote's own (`price.regularMarketTime`). Null when either is missing. */
+function barfixPrevClose(price, daily) {
+  const v = price?.regularMarketPreviousClose?.raw ?? price?.regularMarketPreviousClose;
+  const t = price?.regularMarketTime?.raw ?? price?.regularMarketTime;
+  if (!barfixFin(v) || !barfixFin(t)) return null;
+  const quoteDay = barfixEt(t);
+  const before = [...new Set((daily?.timestamp || []).filter(barfixFin).map(barfixEt))].filter(d => d < quoteDay).sort();
+  return before.length ? { value: v, forDate: before[before.length - 1] } : null;
+}
+
+/** PURE. Rebuild `dates` of `daily` from `hourly`. `clock` is `{todayEt, etHour}`;
+ *  `prevClose` is barfixPrevClose's answer (or null). Returns
+ *  `{ rebuilt: [{d, o, h, l, c, v: null, provenance}], failed: [{date, reason}], selfCheck }`.
+ *  A failed self-check fails EVERY date: nothing is rebuilt for the ticker. */
+function barfixRebuild(hourly, daily, dates, { todayEt = null, etHour = null, prevClose = null } = {}) {
+  const want = [...new Set(dates)].sort();
+  const fail = reason => ({ rebuilt: [], failed: want.map(date => ({ date, reason })), selfCheck: { ok: false, reason } });
+  if (!want.length) return { rebuilt: [], failed: [], selfCheck: null };
+  if (!hourly) return fail('no hourly chart result');
+  const sessions = barfixSessions(hourly.meta);
+
+  // The daily series, per ET date, and the dates that are completed sessions.
+  const ts = daily?.timestamp || [], q = daily?.indicators?.quote?.[0] || {};
+  const real = new Map();
+  for (let i = 0; i < ts.length; i++) {
+    if (!barfixFin(ts[i])) continue;
+    real.set(barfixEt(ts[i]), { h: q.high?.[i], l: q.low?.[i], c: q.close?.[i] });
+  }
+  const order = [...real.keys()].sort();
+  const settled = barfixFin(etHour) && etHour >= SWING_SETTLE_ET_HOUR;
+  const completed = order.filter(d => todayEt == null || d < todayEt || (d === todayEt && settled));
+  const latestDone = completed.length ? completed[completed.length - 1] : null;
+
+  // Self-check: the nearest intact daily dates (never today), by session distance.
+  const pos = d => order.indexOf(d);
+  const intact = order.filter(d => (todayEt == null || d < todayEt) && !want.includes(d)
+    && ['h', 'l', 'c'].every(k => barfixFin(real.get(d)[k])));
+  const dist = d => Math.min(...want.map(w => Math.abs(pos(d) - pos(w))));
+  const cands = intact.map(d => ({ d, r: barfixDay(hourly, sessions, d) })).filter(x => x.r.ok)
+    .sort((a, b) => dist(a.d) - dist(b.d) || (a.d < b.d ? -1 : 1)).slice(0, BARFIX_SELFCHECK_DATES);
+  if (!cands.length) return fail('no intact daily session in the hourly response to check the rebuild against');
+  const worst = k => cands.map(x => barfixPct(x.r[k], real.get(x.d)[k]))
+    .reduce((a, b) => Math.abs(b) > Math.abs(a) ? b : a, 0);
+  const selfCheck = { checkedAgainst: cands.map(x => x.d).sort(), checked: cands.length,
+    highDiffPct: worst('h'), lowDiffPct: worst('l'), closeDiffPct: worst('c') };
+  const over = ['high', 'low', 'close'].filter(k => Math.abs(selfCheck[`${k}DiffPct`]) > BARFIX_TOL_PCT);
+  if (over.length) {
+    const reason = `the hourly bars do not reproduce the intact daily bars within ${BARFIX_TOL_PCT}%`
+      + ` (${over.map(k => `${k} ${selfCheck[`${k}DiffPct`]}%`).join(', ')} across ${selfCheck.checkedAgainst.join(', ')}), so no bar is rebuilt from them`;
+    return { ...fail(reason), selfCheck: { ...selfCheck, ok: false, reason } };
+  }
+
+  const rebuilt = [], failed = [];
+  for (const date of want) {
+    const r = barfixDay(hourly, sessions, date);
+    if (!r.ok) { failed.push({ date, reason: r.reason }); continue; }
+    // The official close: only for the most recent completed session, only when the
+    // previous close is that session's (the session before the quote's), only within tolerance.
+    let c = r.c, closeSource = 'hourly', closeNote;
+    if (date !== latestDone) closeNote = 'not the most recent completed session, so no previous close applies';
+    else if (!prevClose) closeNote = 'no previous close in hand';
+    else if (prevClose.forDate !== date) closeNote = `the previous close in hand is the ${prevClose.forDate} close, not ${date}'s`;
+    else if (Math.abs(barfixPct(prevClose.value, r.c)) > BARFIX_TOL_PCT) {
+      closeNote = `the previous close ${prevClose.value} is ${barfixPct(prevClose.value, r.c)}% from the hourly close ${planR(r.c)}, outside ${BARFIX_TOL_PCT}%, so the hourly close is kept`;
+    } else { c = prevClose.value; closeSource = 'previousClose'; closeNote = `previous close ${prevClose.value}, ${barfixPct(prevClose.value, r.c)}% from the hourly close ${planR(r.c)}`; }
+    rebuilt.push({ d: date, o: r.o, h: r.h, l: r.l, c, v: null, provenance: {
+      date, source: 'hourly', closeSource, closeNote, bars: r.bars, expectedBars: r.expectedBars, sessionRule: r.sessionRule,
+      checkedAgainst: selfCheck.checkedAgainst, checked: selfCheck.checked,
+      highDiffPct: selfCheck.highDiffPct, lowDiffPct: selfCheck.lowDiffPct, closeDiffPct: selfCheck.closeDiffPct,
+    } });
+  }
+  return { rebuilt, failed, selfCheck: { ...selfCheck, ok: true } };
+}
+
+/** The one fetch. At most once per ticker per `cache` (a Map the caller owns for one
+ *  request or one cron job), shared by every consumer; one attempt, no retry. Nothing
+ *  wanted → no fetch at all, so a normal day costs exactly what it did. Never throws. */
+async function barfixForChart(ticker, daily, dates, { clock = {}, prevClose = null, cache = null } = {}) {
+  const want = [...new Set(dates || [])].sort();
+  if (!want.length) return { rebuilt: [], failed: [], selfCheck: null, fetched: false, range: null };
+  let entry = cache?.get(ticker);
+  if (!entry) {
+    const range = barfixRangeFor(daily, want);
+    entry = { range, p: yahoo(`/v8/finance/chart/${encodeURIComponent(ticker)}`, `?range=${range}&interval=1h&includePrePost=false`)
+      .then(r => ({ result: r?.chart?.result?.[0] ?? null, error: null }), e => ({ result: null, error: e?.message || String(e) })) };
+    cache?.set(ticker, entry);
+  }
+  const res = await entry.p;
+  if (res.error) {
+    const reason = `the hourly chart fetch failed (${res.error}); one attempt, not retried`;
+    return { rebuilt: [], failed: want.map(date => ({ date, reason })), selfCheck: null, fetched: true, range: entry.range };
+  }
+  return { ...barfixRebuild(res.result, daily, want, { ...clock, prevClose }), fetched: true, range: entry.range };
+}
+
 /* ── THE PLAN ENGINE — `plan:{TICKER}` (2026-12-15) ───────────────────────────
  * WHY IT EXISTS. Measured on NVDA: the verdict read "BUY … stop below 124" on
  * 2026-12-14 and "BUY … stop below 118" on 2026-12-15. The Dec 14 session traded
@@ -2001,6 +2188,7 @@ function planClock(now = new Date()) {
 
 /* Named FUNCTION exports for plan.check.mjs — every named export must be a
    function or workerd refuses to boot. */
+export { barfixWantedDates, barfixRangeFor, barfixSessions, barfixDay, barfixPrevClose, barfixRebuild, barfixForChart };
 export { planBarsFromChart, planNullSessionsFromChart, planSplitBars, planAtr, planStopFor, readPlanRecord, planEvaluate,
          planApplyRating, planSentence, planClock, planSessionInProgress, planPriorCall, planWithCall, planWire };
 /* …and the prompt half (2026-12-15), declared further down; hoisted bindings. */
