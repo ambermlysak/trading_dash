@@ -750,7 +750,7 @@ differs from its retention, both are given and the reason is in the notes.
 | `income:prev` | none | Previous sleeve, snapshotted before every overwrite — the one-step undo, exactly as `watchlist:prev` is for the watchlist. Verified by readback 2026-08-19. |
 | `incomerow:{TICKER}` | **36h retention / 6h freshness** (`INCOME_ROW_TTL` / `INCOME_FRESH_MS`) | One income row's SLOW half: yield and its source field, payout ratio, the whole dividend history read (kind, cadence, last/prior payment, `ttmRate`, 5y growth, cut) and the published ex-div date. `INCOME_SCHEMA` 1, **strict equality** — any other value reads as absent and the row rebuilds. Freshness ≠ retention for the same reason as `premium:`: evicting at the freshness horizon leaves nothing to render *as* stale. **The prefix is `incomerow:`, NOT `income:`, and that is load-bearing** — `TICKERS` and `PREV` both pass `REC_SYMBOL_RE`, so a row key of `income:{TICKER}` would put the sleeve list inside the rows' own prefix and any future `list({prefix:'income:'})` would read the sleeve as a ticker called TICKERS. Same rule as `ivsweep:last` sitting outside `iv:`. The price half is never cached — see the endpoint notes. |
 | `watchlist:prev` | none | Previous watchlist, snapshotted before every overwrite — a one-step undo for a clobbered list |
-| `watchlist:tickers` | none | **The ONLY sweep universe.** Written by the dashboard on an EDIT, or on load only when this key is empty (read-then-adopt — see the bootstrap rule; an unconditional on-load push clobbered it once). `DEFAULT_WATCHLIST` is deleted, so an absent or unusable value makes `sweepUniverse()` refuse loudly rather than sweep zero names. Also seeds scan universes |
+| `watchlist:tickers` | none | **The ONLY sweep universe.** Written by the dashboard on an EDIT, or on load only when this key is empty (the server list is read first on every load — see the bootstrap rule; an unconditional on-load push clobbered it once). `DEFAULT_WATCHLIST` is deleted, so an absent or unusable value makes `sweepUniverse()` refuse loudly rather than sweep zero names. Also seeds scan universes |
 | `rec:{TICKER}` | none | Recommendation history, one entry per PT trading day (up to 500) |
 | `recfwd:last` | 2d | PT date of the last forward-return fill. **Outside the `rec:` prefix** so the fill sweep's own `list()` cannot see it. |
 | `admin:token` | none | Bearer token gating the `/api/admin/*` routes |
@@ -1234,7 +1234,7 @@ it most needs to not overwrite anything.
 
 `node sweep-universe.check.mjs` covers all of it — cleaning, dedup, cap, junk
 dropping, and that **every** unusable shape returns null with a distinguishable
-ERROR. **37 comparisons.**
+ERROR. **75 comparisons** (the script's `minComparisons` floor).
 
 **Check the UTC hour in both DST regimes before scheduling anything.** The 13F job used to run at 3pm PT, which is 22:00 UTC under PDT but **23:00 under PST** — outside this window — so it silently never ran for the winter half of the year. It moved to 10am PT (17:00/18:00 UTC), inside the window in both. Every other job was already safe; this one was not.
 
