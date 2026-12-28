@@ -90,6 +90,18 @@ turn had replaced an "Options" V/OI recap, also deleted rather than moved.
 Sectors and Scanner paint a KV snapshot immediately and revalidate behind it, so no
 tab requires a click to show data.
 
+**The Watchlist tab's list is the server's, read first on every load (2026-12-28).**
+`initWatchlist()` reads `GET /api/watchlist` before anything reads the list, and a
+non-empty answer replaces the localStorage copy, which is only a cache. A page load never
+writes `watchlist:tickers`. Add and remove read the server list at click time, apply one
+change to it and `POST /api/watchlist/save` the result, one edit at a time, checking
+`count === previousCount ± 1`. A failed read shows the cached copy, labelled possibly out
+of date, and writes nothing. The defaults are seeded only when the read succeeded and held
+nothing. It used to be local-first: a populated localStorage skipped the server read, and
+`loadWatchlistBatch()` pushed that copy back on every load, which is how SMR, removed twice
+through decision_dash, kept returning (CLAUDE.md, *"A browser-held watchlist copy overwrote
+the server list"*). `index.html` holds no copy of the list and writes nothing to it.
+
 **Painting is cheap, not free.** `primeTabs()` fires the Long batch read on every
 page load, costing one KV read per symbol — 33 on the current watchlist — which
 counts against the same 10,000 pool as an outbound fetch. A full dashboard page
@@ -1294,7 +1306,7 @@ GET  /api/chart/:ticker            ?range=1y&interval=1d
 GET  /api/options/:ticker          ?date=<unix>
 GET  /api/iv/:ticker               ATM IV front/back, term structure, IV rank, HV30, POP ladder
 GET  /api/premium/*                REMOVED 2026-08-10 — returns 410. Became Lane F of the Long screen.
-GET  /api/watchlist                The saved list; read path for the adopt-on-empty bootstrap
+GET  /api/watchlist                The saved list; read FIRST on every dashboard load (server is the source of truth)
 GET  /api/long/batch?symbols=      Long screen — no fetches; 1 KV read/symbol + 1 macro read (33 = capCost 34)
 GET  /api/long/:ticker             One ticker (?refresh=1 forces, ?cached=1 never fetches).
                                    NO-PARAM: a cached row inside LONG_FRESH_MS is served UNLESS its

@@ -1836,123 +1836,207 @@ async function loadIPOs() {
 }
 
 /* ─── Watchlist storage ─── */
+/* THE SERVER LIST IS THE SOURCE OF TRUTH; localStorage is a cache of it.
+ *
+ * THE BUG THIS REPLACES (2026-12-28, SMR): the bootstrap returned early whenever
+ * localStorage held a list ("local populated -> use it") and never read the server,
+ * and loadWatchlistBatch() then pushed that local copy through a passive 'sync' save.
+ * `POST /api/watchlist/save` REPLACES `watchlist:tickers`, so any browser holding an
+ * older copy rewrote the shared list every time its Watchlist tab loaded: SMR, removed
+ * twice through decision_dash, came back both times, and a name added there would have
+ * been dropped the same way. The 'sync' guard only asked "does this browser hold a list
+ * it chose?" — an old list it once chose passed it.
+ *
+ * The rules now:
+ *   · on load, GET /api/watchlist FIRST; a non-empty server list replaces the local copy
+ *     whether or not one existed. Nothing is pushed.
+ *   · a failed read renders the local copy (or the defaults), labelled possibly out of
+ *     date, and pushes nothing. A failed read is never mistaken for an empty server.
+ *   · the server read succeeded and returned nothing → seed DEFAULT_WL, once.
+ *   · an add or remove reads the server list AT CLICK TIME, applies the one change to
+ *     THAT list and saves it (decision_dash's wlMutate does the same). The locally held
+ *     list is never saved wholesale.
+ */
+const WL_MAX = 60;   // the Worker's handleWatchlistSave .slice(0, 60)s silently
 function getWatchlist() {
   try { return JSON.parse(localStorage.getItem(WL_KEY)) || DEFAULT_WL.slice(); }
   catch (_) { return DEFAULT_WL.slice(); }
 }
-function saveWatchlist(tickers) {
-  localStorage.setItem(WL_KEY, JSON.stringify(tickers));
-  syncWatchlistToServer(tickers, 'edit');
+function setLocalWatchlist(tickers) {
+  try { localStorage.setItem(WL_KEY, JSON.stringify(tickers)); } catch (_) {}
 }
 
-/** Does THIS browser hold a watchlist it actually chose? `getWatchlist()` cannot
- *  answer that — it falls back to DEFAULT_WL, which is exactly how a fresh
- *  profile ends up pushing the defaults over a populated server list. */
-function hasLocalWatchlist() {
-  try {
-    const v = JSON.parse(localStorage.getItem(WL_KEY));
-    return Array.isArray(v) && v.length > 0;
-  } catch (_) { return false; }
+/** GET /api/watchlist, classified. Returns {ok:true, tickers:[...]} (possibly empty)
+ *  or {ok:false, reason}. The Worker answers HTTP 200 with `tickers: null` both when
+ *  nothing is saved AND when its own KV read failed — the reason string separates
+ *  them, and only the first is an empty server. */
+async function readServerWatchlist() {
+  let r;
+  try { r = await apiFetch('/watchlist', { cache: 'no-store' }); }
+  catch (e) { return { ok: false, reason: e.message }; }
+  if (!r || typeof r !== 'object' || !('tickers' in r)) {
+    return { ok: false, reason: 'response carries no tickers field' };
+  }
+  if (/^KV read failed/.test(r.reason || '')) return { ok: false, reason: r.reason };
+  const tickers = Array.isArray(r.tickers)
+    ? [...new Set(r.tickers.map(t => String(t).trim().toUpperCase()).filter(Boolean))]
+    : [];
+  return { ok: true, tickers, reason: r.reason || null };
 }
 
-/* ── Bootstrap: READ THEN ADOPT, never push defaults over a populated server ──
- *
- * `watchlist:tickers` is now the ONLY universe every cron sweep runs over — the
- * Worker's DEFAULT_WATCHLIST union is gone, so a bad value is no longer bounded
- * by a fallback. That makes any write from this page consequential.
- *
- * THE BUG THIS REPLACES: the first version pushed `getWatchlist()` on every load.
- * On an empty localStorage that returns DEFAULT_WL, so a new device, a cleared
- * profile or an incognito window would have silently replaced a populated server
- * list with the 22 bare defaults — and every sweep would have followed it. It was
- * only survivable in testing by seeding localStorage from the server first, which
- * is the tell: needing a workaround to avoid destroying data while testing IS the
- * bug report.
- *
- * The rule now: **push only on an actual edit, or when the server is also empty.**
- *
- *   local populated              -> use it. No push; an unedited load asserts nothing.
- *   local empty, server has one  -> ADOPT the server's list into localStorage. No push.
- *   local empty, server empty    -> genuinely nothing anywhere: seed DEFAULT_WL and
- *                                   push it. Nothing can be destroyed.
- *   local empty, read FAILED     -> render the defaults so the page works, but do
- *                                   NOT adopt and do NOT push. A failed read must
- *                                   never be mistaken for an empty server.
- */
-async function initWatchlist() {
+/* How this load's list was obtained — rendered beside the watchlist status, because
+ * a copy the server never confirmed must not look like the saved list. */
+let wlBoot = { source: 'pending' };
+let wlInitPromise = null;
+function initWatchlist() {
+  if (!wlInitPromise) wlInitPromise = initWatchlistOnce();
+  return wlInitPromise;
+}
+async function initWatchlistOnce() {
   let local = null;
   try { local = JSON.parse(localStorage.getItem(WL_KEY)); } catch (_) {}
-  if (Array.isArray(local) && local.length) return { source: 'local', count: local.length };
+  const hasLocal = Array.isArray(local) && local.length > 0;
 
-  let server = null, failed = false;
+  const srv = await readServerWatchlist();
+  if (srv.ok && srv.tickers.length) {
+    if (hasLocal) {
+      const gone  = local.filter(t => !srv.tickers.includes(t));
+      const added = srv.tickers.filter(t => !local.includes(t));
+      if (gone.length || added.length) {
+        console.log(`[watchlist] server list replaced this browser's copy: dropped ${gone.join(', ') || 'none'}; `
+          + `added ${added.join(', ') || 'none'}`);
+      }
+    }
+    setLocalWatchlist(srv.tickers);
+    wlBoot = { source: 'server', count: srv.tickers.length };
+    return wlBoot;
+  }
+  if (!srv.ok) {
+    console.warn('[watchlist] server read failed — rendering the local copy, pushing nothing:', srv.reason);
+    wlBoot = { source: hasLocal ? 'local-unconfirmed' : 'defaults-unconfirmed', reason: srv.reason };
+    return wlBoot;
+  }
+  // The read SUCCEEDED and the server holds nothing. The only case that may seed.
+  setLocalWatchlist(DEFAULT_WL.slice());
   try {
-    const r = await apiFetch('/watchlist');
-    server = Array.isArray(r?.tickers) && r.tickers.length ? r.tickers : null;
+    await syncWatchlistToServer(DEFAULT_WL.slice(), 'seed');
+    console.log('[watchlist] server had no list; seeded the defaults');
+    wlBoot = { source: 'seeded', count: DEFAULT_WL.length };
   } catch (e) {
-    failed = true;
-    console.warn('[watchlist] bootstrap read failed — not adopting and NOT pushing:', e.message);
+    console.error('[watchlist] seeding the defaults failed:', e.message);
+    wlBoot = { source: 'defaults-unconfirmed', reason: 'seed save failed — ' + e.message };
   }
-
-  if (server) {
-    localStorage.setItem(WL_KEY, JSON.stringify(server));
-    console.log(`[watchlist] adopted ${server.length} tickers from the server (empty profile)`);
-    return { source: 'adopted', count: server.length };
-  }
-  if (failed) {
-    // Rendering the defaults is fine; PERSISTING or pushing them is not, because
-    // the server may hold a real list this browser simply could not read.
-    return { source: 'read-failed', count: 0 };
-  }
-  // Server is genuinely empty. This is the only case that may write defaults.
-  localStorage.setItem(WL_KEY, JSON.stringify(DEFAULT_WL.slice()));
-  syncWatchlistToServer(DEFAULT_WL.slice(), 'seed');
-  console.log('[watchlist] server had no list; seeded the defaults');
-  return { source: 'seeded', count: DEFAULT_WL.length };
+  return wlBoot;
 }
 
-// Push the watchlist to the Worker so the 6am cron refreshes analysis
-// (the consolidated recommendation) for exactly the tickers on this tab.
-let wlSyncTimer = null;
-/**
- * @param {string[]} tickers
- * @param {'edit'|'seed'|'sync'} reason — WHY this browser is writing the one key
- *   every cron sweep now depends on. Every call site must say, because the
- *   answer decides whether the write is allowed at all:
- *
- *     'edit' — the user added or removed a ticker. Always pushed.
- *     'seed' — the bootstrap confirmed the server has NOTHING. Always pushed;
- *              there is nothing to destroy.
- *     'sync' — a passive "keep the cron in step with this tab" write. Pushed
- *              ONLY if this browser holds a list it actually chose.
- *
- * THE 'sync' GUARD IS THE WHOLE POINT. `getWatchlist()` falls back to
- * DEFAULT_WL, so a passive sync from a fresh profile pushes the 22 defaults —
- * and with the Worker's DEFAULT_WATCHLIST union deleted, that silently becomes
- * the universe for every sweep with no fallback to bound it. This is not
- * hypothetical: it clobbered a 33-name list during verification.
- */
-function syncWatchlistToServer(tickers, reason = 'sync') {
-  if (reason === 'sync' && !hasLocalWatchlist()) {
-    console.warn('[wl-sync] skipped a passive sync: this profile has no saved watchlist, '
-      + 'so the push would be DEFAULT_WL and could overwrite a populated server list.');
-    return;
+function wlBootNote() {
+  let s = '';
+  if (wlBoot.source === 'local-unconfirmed') {
+    s = ` · server watchlist unreadable (${wlBoot.reason}) — showing this browser's copy, possibly out of date`;
+  } else if (wlBoot.source === 'defaults-unconfirmed') {
+    s = ` · server watchlist unreadable (${wlBoot.reason}) — showing the defaults, not the saved list`;
   }
-  clearTimeout(wlSyncTimer);
-  wlSyncTimer = setTimeout(() => {
-    // Through apiFetch so the shared key rides along — this write seeds the
-    // cron sweeps, so it is gated like any other KV write.
-    apiFetch('/watchlist/save', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ tickers: tickers || getWatchlist() }),
-    }).catch(e => console.error('[wl-sync]', e.message));
-  }, 800); // debounce rapid add/remove edits
+  if (typeof wlEditWarn === 'string' && wlEditWarn) s += ' · ' + wlEditWarn;
+  return s;
+}
+
+/**
+ * POST /api/watchlist/save. Resolves to the Worker's {ok, count, previousCount};
+ * rejects on failure. No debounce: an edit is a read-modify-save and must finish
+ * before the next one reads.
+ *
+ * @param {'edit'|'seed'} reason — WHY this browser is writing the one key every cron
+ *   sweep depends on. 'edit': one add or remove, applied to the list read from the
+ *   server at click time. 'seed': the server read succeeded and held nothing.
+ *   There is NO passive 'sync' — a page load asserts nothing (see the block above).
+ */
+async function syncWatchlistToServer(tickers, reason) {
+  if (reason !== 'edit' && reason !== 'seed') {
+    throw new Error(`watchlist save refused: reason '${reason}' is not 'edit' or 'seed'`);
+  }
+  return apiFetch('/watchlist/save', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tickers }),
+  });
+}
+
+/* One edit in flight. A second click is refused with a reason, never queued: two
+ * read-modify-saves overlapping would each save a list missing the other's change. */
+let wlEditInFlight = false;
+
+/**
+ * Read the server list now, apply ONE change to it, save, check the response.
+ * `apply(list)` returns {list, delta} or {refuse: 'message'}.
+ * Resolves to {ok, list?, message}; every outcome is shown in the status line.
+ */
+async function wlEdit(label, apply) {
+  if (wlEditInFlight) {
+    const message = `${label}: not saved — another watchlist change is still saving`;
+    showStatus(message, true);
+    return { ok: false, message };
+  }
+  wlEditInFlight = true;
+  try {
+    const srv = await readServerWatchlist();
+    if (!srv.ok) {
+      const message = `${label}: NOT saved — could not read the server watchlist (${srv.reason})`;
+      showStatus(message, true);
+      return { ok: false, message };
+    }
+    // The read is the truth whatever happens next, including for the boot label.
+    if (srv.tickers.length) {
+      setLocalWatchlist(srv.tickers);
+      wlBoot = { source: 'server', count: srv.tickers.length };
+    }
+    const res = apply(srv.tickers.slice());
+    if (res.refuse) { showStatus(`${label}: ${res.refuse}`, true); return { ok: false, message: res.refuse, list: srv.tickers }; }
+    if (!res.list.length) {
+      const message = `${label}: not saved — it would leave the watchlist empty`;
+      showStatus(message, true);
+      return { ok: false, message, list: srv.tickers };
+    }
+    if (res.list.length > WL_MAX) {
+      const message = `${label}: not saved — the watchlist holds at most ${WL_MAX} names`;
+      showStatus(message, true);
+      return { ok: false, message, list: srv.tickers };
+    }
+    let resp;
+    try { resp = await syncWatchlistToServer(res.list, 'edit'); }
+    catch (e) {
+      const message = `${label}: NOT saved — ${e.message}`;
+      showStatus(message, true);
+      return { ok: false, message, list: srv.tickers };
+    }
+    setLocalWatchlist(res.list);
+    const expected = (resp?.previousCount ?? NaN) + res.delta;
+    if (resp?.count !== expected) {
+      const message = `${label}: saved, but the Worker reports ${resp?.count} names where `
+        + `${resp?.previousCount} ${res.delta > 0 ? '+' : '−'} 1 = ${expected} was expected — `
+        + 'another write may have landed; reload to see the server list';
+      console.error('[watchlist] WL_COUNT_MISMATCH', resp, res.list.length);
+      showStatus(message, true);
+      return { ok: true, list: res.list, mismatch: true, message };
+    }
+    let message = `${label}: saved (${resp.count} names)`;
+    if (resp.previousCount !== srv.tickers.length) {
+      message += ` · the server held ${resp.previousCount} at save time, ${srv.tickers.length} at the read — another write landed in between`;
+    }
+    showStatus(message, resp.previousCount !== srv.tickers.length);
+    return { ok: true, list: res.list, message };
+  } finally {
+    wlEditInFlight = false;
+  }
 }
 
 /* ─── Watchlist data ─── */
 async function loadWatchlistBatch() {
   if (wlLoading) return;
   wlLoading = true;
+  // A #watchlist deep link reaches here through switchTab() BEFORE the boot sequence
+  // calls initWatchlist(); without this wait it would render the cached copy the
+  // server read is about to replace.
+  try { await initWatchlist(); } catch (_) {}
   auctionData = {};
 
   // Cancel any pending auto-retry from a previous analysis-loading cycle
@@ -1967,11 +2051,9 @@ async function loadWatchlistBatch() {
 
   try {
     const tickers = getWatchlist();
-    // PASSIVE sync — dropped unless this browser holds a list it chose. This line
-    // predates the bootstrap work and is the SECOND way a fresh profile could
-    // push DEFAULT_WL over a populated server list; it is the one that actually
-    // did it, running from browser cache during verification.
-    syncWatchlistToServer(tickers, 'sync');
+    // NO SAVE HERE. A passive 'sync' push of `tickers` used to sit on this line; it
+    // wrote this browser's cached copy over the shared list on every load (the SMR
+    // return, 2026-12-28). Loading the tab reads; only an edit or a seed writes.
     const CHUNK = 15;
     const allStocks = {};
     let anyAnalysisLoading = false;
@@ -1991,12 +2073,12 @@ async function loadWatchlistBatch() {
     const banner = document.getElementById('analysis-banner');
     if (anyAnalysisLoading) {
       document.getElementById('wl-status').textContent =
-        `Updated ${new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })} · AI analysis generating…`;
+        `Updated ${new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })} · AI analysis generating…` + wlBootNote();
       if (banner) banner.style.display = '';
       analysisRefreshTimer = setTimeout(loadWatchlistBatch, 45000);
     } else {
       document.getElementById('wl-status').textContent =
-        `Updated ${new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}`;
+        `Updated ${new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' })}` + wlBootNote();
       if (banner) banner.style.display = 'none';
     }
     renderWatchlist();
@@ -2167,29 +2249,43 @@ function esc(str) {
 }
 
 /* ─── Add/remove tickers ─── */
-function addTicker(sym) {
+/* Both go through wlEdit(): the change is applied to the server list read at click
+ * time, never to getWatchlist()'s cached copy. */
+async function addTicker(sym) {
   sym = sym.toUpperCase().trim();
   if (!sym || sym.length > 10) return;
-  const list = getWatchlist();
-  if (list.includes(sym)) { showStatus(sym + ' already in watchlist'); return; }
-  list.push(sym);
-  saveWatchlist(list);
-  showStatus(sym + ' added');
-  loadWatchlistBatch();
+  const r = await wlEdit('add ' + sym, list => list.includes(sym)
+    ? { refuse: `${sym} is already on the server watchlist` }
+    : { list: [...list, sym], delta: +1 });
+  // Reload whenever the server list was read: it may hold names added elsewhere.
+  if (r.list) loadWatchlistBatch();
+  return r;
 }
 
-function removeTicker(sym) {
-  const list = getWatchlist().filter(t => t !== sym);
-  saveWatchlist(list);
-  if (expandedTicker === sym) expandedTicker = null;
-  delete wlData[sym];
-  renderWatchlist();
+async function removeTicker(sym) {
+  const r = await wlEdit('remove ' + sym, list => list.includes(sym)
+    ? { list: list.filter(t => t !== sym), delta: -1 }
+    : { refuse: `${sym} is no longer on the server watchlist — nothing saved` });
+  if (!r.list) return r;   // the read failed: nothing changed, the message is showing
+  // The row goes only when the save succeeded. A failed or refused save leaves
+  // r.list = the server list as read, which is what renders.
+  if (r.ok) {
+    if (expandedTicker === sym) expandedTicker = null;
+    delete wlData[sym];
+  }
+  if (r.list.some(t => !wlData[t])) loadWatchlistBatch();   // names added elsewhere
+  else renderWatchlist();
+  return r;
 }
 
-function showStatus(msg) {
+/* `sticky` keeps a failure or a mismatch on screen instead of clearing it after 3s,
+ * and carries it into the next "Updated …" line, so a reload cannot swallow it. */
+let wlEditWarn = '';
+function showStatus(msg, sticky = false) {
   const el = document.getElementById('wl-status');
   el.textContent = msg;
-  setTimeout(() => { el.textContent = ''; }, 3000);
+  wlEditWarn = sticky ? msg : '';
+  if (!sticky) setTimeout(() => { if (el.textContent === msg) el.textContent = ''; }, 3000);
 }
 
 /* ─── Tab switching ─────────────────────────────────────────────────────────

@@ -26,7 +26,8 @@ Where to look for the other halves of the record:
 
 ## Contents
 
-- [The off-watchlist channel scan — design decisions, 2026-12-19](#the-off-watchlist-channel-scan-design-decisions-2026-12-19) *(newest, placed first)*
+- [The watchlist a browser kept pushing back — SMR, 2026-12-28](#the-watchlist-a-browser-kept-pushing-back-smr-2026-12-28) *(newest, placed first)*
+- [The off-watchlist channel scan — design decisions, 2026-12-19](#the-off-watchlist-channel-scan-design-decisions-2026-12-19)
 - [The channel detector's indicator settings match the charts — 2026-12-18](#the-channel-detectors-indicator-settings-match-the-charts-2026-12-18)
 - [The channel detector backtest, phase 2A — 2026-12-18](#the-channel-detector-backtest-phase-2a-2026-12-18)
 - [The no-close blackout — the channel detector, 2026-12-17](#the-no-close-blackout-the-channel-detector-2026-12-17)
@@ -65,6 +66,84 @@ Where to look for the other halves of the record:
 - [Appendix — the pre-compaction wording of the rules that stayed](#appendix-the-pre-compaction-wording-of-the-rules-that-stayed)
 
 ---
+
+## The watchlist a browser kept pushing back — SMR, 2026-12-28
+
+**What happened.** Amber removed SMR through decision_dash twice, and it came back both
+times. decision_dash edits `watchlist:tickers` by reading the server list at click time
+(`wlMutate`), so its removal was correct when it landed. The old terminal undid it.
+`dashboard.html`'s `initWatchlist()` returned at its first line whenever localStorage held
+a non-empty list (*"local populated -> use it. No push"*) and never read the server; then
+`loadWatchlistBatch()` called `syncWatchlistToServer(getWatchlist(), 'sync')`, and
+`handleWatchlistSave` REPLACES the key. So "No push" held for the bootstrap only, and
+every Watchlist tab load in a browser with an older copy wrote that copy back. A name removed
+elsewhere returned, and a name added elsewhere was dropped.
+
+**Why the earlier guards missed it.** The bootstrap work (the DEFAULT_WL clobber, see
+*"A workaround adopted to make a test safe is evidence about production"*) defended against
+a browser with NO list pushing the defaults. The `'sync'` guard asked
+`hasLocalWatchlist()`, which means "does this browser hold a list it chose?". A list chosen
+weeks ago and since edited elsewhere passes that test. The question that mattered was
+whether the copy was still the server's, and nothing asked it.
+
+**A second hazard found in the same read.** `handleWatchlistList` answers HTTP 200 with
+`tickers: null` both for "no watchlist saved yet" and for its own KV read failure
+(`reason: 'KV read failed — …'`). The old bootstrap tested only `tickers`, so on an empty
+profile a KV blip would have seeded the 22 defaults over the real list. The new read treats
+that reason as a failed read.
+
+**The change (dashboard.html only; no Worker change):**
+
+| | before | after |
+|---|---|---|
+| load, local copy present | used the local copy, read nothing | reads `GET /api/watchlist`; a non-empty answer replaces the local copy |
+| load, any state | `'sync'` save of the local copy | **no save** — the `'sync'` reason is deleted |
+| add / remove | `saveWatchlist(getWatchlist() ± sym)`, debounced 800 ms | `wlEdit()`: read the server list now, apply one change, save, check `count === previousCount ± 1`; one edit in flight |
+| edit, read fails | n/a (never read) | nothing saved; the status line says why |
+| load, read fails | (only reached with no local copy) | local copy rendered, labelled *possibly out of date*; nothing saved |
+| server empty, read ok | seed DEFAULT_WL | unchanged |
+| `tickers: null` + *KV read failed* | treated as empty → seed | treated as a failed read |
+| `#watchlist` deep link | `switchTab()` ran the batch before `initWatchlist()` | `loadWatchlistBatch()` awaits the one `initWatchlist()` promise |
+
+**Checks, offline** (a harness in the session scratchpad that lifts `apiFetch`, the
+watchlist storage/bootstrap/batch block and the add/remove block out of `dashboard.html`
+by source and runs them in a `vm` context, with `fetch`, `localStorage` and the DOM
+stubbed. The stub Worker mirrors `handleWatchlistList` and `handleWatchlistSave`). Every
+row printed computed beside expected. All 41 rows passed on the new page:
+
+| case | result | saves |
+|---|---|---|
+| local [AAPL,NVDA,SMR], server [AAPL,NVDA] | rendered and stored [AAPL,NVDA]; server unchanged | **0** |
+| local [AAPL,NVDA], server [AAPL,NVDA,KO] | rendered and stored [AAPL,NVDA,KO] | **0** |
+| loaded [AAPL,NVDA,SMR], server then becomes [AAPL,NVDA,KO], add MSFT | saved [AAPL,NVDA,KO,MSFT] | 1 edit |
+| same, remove NVDA | saved [AAPL,KO]; KO's row loaded | 1 edit |
+| read throws on load (local [AAPL,SMR]) | local copy rendered with the label; server untouched | **0** |
+| then add and remove with the read failing | *"remove SMR: NOT saved — could not read the server watchlist (…)"* | **0** |
+| 200 `{tickers:null, reason:'KV read failed — …'}` | local rendered with the label; no seed | **0** |
+| server empty, read ok, two loads | DEFAULT_WL (22) seeded once; one GET | 1 seed |
+| Worker answers count 4 against previousCount 2 | *"saved, but the Worker reports 4 names where 2 + 1 = 3 was expected …"*, still on screen after the reload | 1 edit |
+| save answers 500 on remove NVDA | *"NOT saved — API 500"*; NVDA's row kept | 1 edit (failed) |
+| two adds clicked together | the first saved; the second *"not saved — another watchlist change is still saving"* | 1 edit |
+
+Six saves in all, every one labelled `edit` or `seed`. **The same harness on the previous
+`dashboard.html` reproduces the bug:** in the SMR case it sent one save labelled `sync` with
+3 names and the server list became [AAPL,NVDA,SMR]; in the KO case one `sync` save with 2
+names, and KO was dropped.
+
+**`sweep-universe.check.mjs` §6–§7 asserted the old local-first table** (*"local populated
+-> use it"*, *"populated profile, passive sync -> pushed"*), so the suite encoded this bug as
+expected behaviour. Both sections are rewritten (Amber approved editing the file, 2026-12-28).
+They now lift the storage, batch and edit blocks out of `dashboard.html` by source, run
+them against a stub Worker with the same `tickers: null` / `reason` contract, and assert
+the new rules. That is 26 rows where there were 18, taking the script from 67 to 75
+comparisons with its floor raised to 75. **Driven against the previous `dashboard.html`,
+19 rows go red** before an edit result without `message` throws. Among them: the SMR case
+saves 1 and renders SMR, the KO case saves 1 and drops MRVL/DELL, and the KV-failure answer
+seeds the defaults twice.
+
+**Not verified:** no browser has run the new page; the stub is not the deployed Worker; a
+browser that keeps serving the previous `dashboard.html` from cache will go on pushing its
+copy until it loads the new bundle.
 
 ## The off-watchlist channel scan — design decisions, 2026-12-19
 

@@ -324,11 +324,11 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 **`channel` does both**, with its fetch stub installed before the import; given a directory
 of saved Yahoo chart responses it also prints each one's full block.
 
-Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 67 /
+Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 75 /
 144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 763 / 348 / 131** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan / channel / chanscan — **4,153** (channel 307 → 312 on 2026-12-24 with BARFIX `dropReasons` on the no-close cases, → 348 with §9, BARFIX through the real batch handler; chanscan 122 → 131 with §13, BARFIX in the scan; plan → 641 on 2026-12-23 with the null-session gap rule (b8da174, which left this list at 603) → 712 on 2026-12-24 with the BARFIX helper, §31, and → 763 the same day with the plan engine on a rebuilt bar, §32; chanscan 83 new on 2026-12-19, → 86 the same day with the 4-day walk-back, → 95 with the first-run evidence fields, → 115 with the manual run and → 122 when its cutoff moved to 2:00pm PT, offline on a fixed clock, so its floor IS its fixed count; channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
+printtape / postopen / plan / channel / chanscan — **4,161** (sweep-universe 67 → 75 on 2026-12-28, §6–§7 rewritten for the server-first watchlist bootstrap, offline, so its floor IS its fixed count; channel 307 → 312 on 2026-12-24 with BARFIX `dropReasons` on the no-close cases, → 348 with §9, BARFIX through the real batch handler; chanscan 122 → 131 with §13, BARFIX in the scan; plan → 641 on 2026-12-23 with the null-session gap rule (b8da174, which left this list at 603) → 712 on 2026-12-24 with the BARFIX helper, §31, and → 763 the same day with the plan engine on a rebuilt bar, §32; chanscan 83 new on 2026-12-19, → 86 the same day with the 4-day walk-back, → 95 with the first-run evidence fields, → 115 with the manual run and → 122 when its cutoff moved to 2:00pm PT, offline on a fixed clock, so its floor IS its fixed count; channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
 80 → 108 → 111 → 113 → 116 the same day, its new §8 importing the default export to drive the real batch
 and analysis handlers; the last full run that day observed 3,584 with 3 failing, all
@@ -918,10 +918,10 @@ http servers left running between tasks.
 
 ## Named failure modes
 
-Nineteen failure modes are named in this repo, each from a specific incident. **The
+Twenty-two failure modes are named in this repo, each from a specific incident. **The
 assertion is here; the narrative and post-mortem are in
 [`docs/failure-modes.md`](docs/failure-modes.md)** under the same heading, except the
-last ten, whose evidence is in [`docs/history.md`](docs/history.md).
+last thirteen, whose evidence is in [`docs/history.md`](docs/history.md).
 
 - **No hit rate goes on screen without its base rate**
 - **A single negative probe right after a deploy is UNCONFIRMED, not a failure**
@@ -1036,6 +1036,27 @@ last ten, whose evidence is in [`docs/history.md`](docs/history.md).
   *"the rebuilt <date> low is within 2% of the stop; hourly bars are not precise enough to
   call it"*. Outside it the rebuilt bar decides, and the decision carries its provenance.
   Evidence: [`docs/history.md`](docs/history.md) *"The empty daily bar"*.
+- **A BROWSER-HELD WATCHLIST COPY OVERWROTE THE SERVER LIST: names removed elsewhere came
+  back and names added elsewhere were dropped (2026-12-28, SMR).** Amber removed SMR through
+  decision_dash twice and it returned both times. `dashboard.html`'s `initWatchlist()`
+  returned early whenever localStorage held a list and never read the server, and
+  `loadWatchlistBatch()` then pushed that copy through a passive `'sync'` save;
+  `POST /api/watchlist/save` REPLACES `watchlist:tickers`, so every load of the Watchlist
+  tab in a browser with an older copy rewrote the shared list. The `'sync'` guard asked only
+  whether the browser held a list it had chosen, and a stale list it once chose passes that.
+  **The server list is the source of truth and localStorage is a cache of it:** every load
+  reads `GET /api/watchlist` first and a non-empty answer replaces the local copy; **a page
+  load never writes** (there is no `'sync'` reason any more, only `'edit'` and `'seed'`); an
+  add or remove reads the server list at click time, applies the one change to THAT list and
+  saves it (decision_dash's `wlMutate` does the same), with one edit in flight and the
+  response checked as `count === previousCount ± 1`; a failed read renders the local copy
+  labelled possibly out of date and writes nothing; `'seed'` fires only when the read
+  succeeded and held nothing. **`tickers: null` on HTTP 200 is NOT always an empty server:**
+  `handleWatchlistList` returns it for a KV read failure too, and only its `reason` (*"KV
+  read failed — …"*) tells them apart; the old bootstrap would have seeded the 22 defaults
+  over the list on that answer. **Any page holding a copy of a list another page also
+  edits must re-read before it writes, and must never write on load.** Evidence:
+  [`docs/history.md`](docs/history.md) *"The watchlist a browser kept pushing back"*.
 
 ## Verification standard
 

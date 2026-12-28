@@ -113,124 +113,175 @@ row('env undefined',       await M.sweepUniverse(undefined, 'testjob', 60), null
    because the deletion of DEFAULT_WATCHLIST created both risks at once: with no
    fallback, a clobbered key is no longer bounded by anything.
 
-   The first version of the bootstrap pushed `getWatchlist()` on every load, which
-   on an empty localStorage is DEFAULT_WL — so a new device, a cleared profile or
-   an incognito window would silently replace a populated server list with the
-   bare defaults. Extracted from dashboard.html by source, for the same reason the
-   Worker functions are: it is the shipped code or it proves nothing.
+   TWO BROWSER BUGS, both of which wrote a browser's list over the server's:
+     · 2026-08: a fresh profile pushed DEFAULT_WL on load.
+     · 2026-12-28 (SMR): a profile with an OLD list skipped the server read
+       ("local populated -> use it") and loadWatchlistBatch()'s passive 'sync'
+       pushed that list back on every load, so SMR, removed twice through
+       decision_dash, kept returning. This section used to assert that old
+       behaviour as correct ("populated profile, passive sync -> pushed").
+
+   The rules now: the server list is read first on every load and replaces the
+   local copy; a load never saves; an edit reads the server at click time and saves
+   that list ± one name; a failed read saves nothing; seed only on a successful empty
+   read. Extracted from dashboard.html by source, for the same reason the Worker
+   functions are: it is the shipped code or it proves nothing.
    ═══════════════════════════════════════════════════════════════════════════ */
 const dash = fs.readFileSync('dashboard.html', 'utf8');
-function grabDash(name) {
-  let i = dash.indexOf(`async function ${name}(`);
-  if (i < 0) throw new Error('missing ' + name + ' in dashboard.html');
-  let p = dash.indexOf('(', i), depth = 0, j = p;
-  do { if (dash[j] === '(') depth++; else if (dash[j] === ')') depth--; j++; } while (depth > 0);
-  let d = 0, k = dash.indexOf('{', j);
-  do { if (dash[k] === '{') d++; else if (dash[k] === '}') d--; k++; } while (d > 0);
-  return dash.slice(i, k);
+function dashBlock(from, to) {
+  const a = dash.indexOf(from), b = dash.indexOf(to, a + 1);
+  if (a < 0 || b < 0) throw new Error(`dashboard.html marker missing: ${a < 0 ? from : to}`);
+  return dash.slice(a, b);
 }
+const WL_STORAGE_SRC = dashBlock('/* ─── Watchlist storage ─── */', '/* ─── Watchlist data ─── */');
+const WL_BATCH_SRC   = dashBlock('async function loadWatchlistBatch()', '/* ─── Watchlist render ─── */');
+const WL_EDIT_SRC    = dashBlock('/* ─── Add/remove tickers ─── */', '/* ─── Tab switching');
 const DEFAULT_WL_SRC = dash.match(/^const DEFAULT_WL = (\[[^\]]*\]);/m);
 if (!DEFAULT_WL_SRC) throw new Error('missing DEFAULT_WL');
+const DEFAULT_WL = JSON.parse(DEFAULT_WL_SRC[1].replace(/'/g, '"'));
 
-/** Run initWatchlist() against a stubbed browser + server, and report what it did. */
-function runBootstrap({ local, server, readThrows }) {
+/** A stub browser + Worker. The Worker half mirrors handleWatchlistList (tickers:null
+ *  for nothing saved AND for its own KV failure, told apart by `reason`) and
+ *  handleWatchlistSave (replace, return {ok, count, previousCount}). */
+function wlWorld({ local, server, read = 'ok', countSkew = 0 }) {
   const store = {};
-  if (local !== undefined) store['trading_dash_watchlist'] = JSON.stringify(local);
-  const pushes = [];
-  const ctx = {
-    WL_KEY: 'trading_dash_watchlist',
-    DEFAULT_WL: JSON.parse(DEFAULT_WL_SRC[1].replace(/'/g, '"')),
-    localStorage: { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; } },
-    apiFetch: async () => { if (readThrows) throw new Error('network down'); return { tickers: server }; },
-    saveWatchlist: (t) => { pushes.push(t); store['trading_dash_watchlist'] = JSON.stringify(t); },
-    // The real guard, extracted rather than stubbed — a 'sync' push from a
-    // profile with no chosen list is the exact bug this section exists for.
-    hasLocalWatchlist: () => {
-      try { const v = JSON.parse(store['trading_dash_watchlist']); return Array.isArray(v) && v.length > 0; }
-      catch (_) { return false; }
-    },
-    syncWatchlistToServer: (t, reason) => {
-      if (reason === 'sync' && !(() => { try { const v = JSON.parse(store['trading_dash_watchlist']); return Array.isArray(v) && v.length > 0; } catch (_) { return false; } })()) return;
-      pushes.push(t);
-    },
-    console: { log() {}, warn() {} },
+  if (local !== undefined) store.trading_dash_watchlist = JSON.stringify(local);
+  const W = { list: (server || []).slice(), read, saves: [], gets: 0, rendered: null, status: '' };
+  const apiFetch = async (path, opts = {}) => {
+    if (path === '/watchlist') {
+      W.gets++;
+      if (W.read === 'throw') throw new Error('network down');
+      if (W.read === 'kv') return { tickers: null, count: 0, reason: 'KV read failed — stub' };
+      return { tickers: W.list.length ? W.list.slice() : null, count: W.list.length,
+        reason: W.list.length ? null : 'no watchlist saved yet' };
+    }
+    if (path === '/watchlist/save') {
+      const t = JSON.parse(opts.body).tickers;
+      const prev = W.list.length;
+      W.list = t.slice();
+      return { ok: true, count: t.length + countSkew, previousCount: prev };
+    }
+    if (path.startsWith('/watchlist/batch')) return { stocks: {} };
+    throw new Error('unexpected ' + path);
   };
-  const fn = new Function(...Object.keys(ctx), `${grabDash('initWatchlist')}; return initWatchlist();`);
-  return fn(...Object.values(ctx)).then(r => ({
-    ...r,
-    pushed: pushes.length ? pushes[0].length : null,
-    stored: store['trading_dash_watchlist'] ? JSON.parse(store['trading_dash_watchlist']).length : null,
-  }));
+  const els = {};   // one element per id: the batch writes the button and the status line separately
+  const el = id => (els[id] ||= { textContent: '', innerHTML: '', disabled: false, style: {} });
+  const ctx = {
+    WL_KEY: 'trading_dash_watchlist', DEFAULT_WL, apiFetch,
+    localStorage: { getItem: k => (k in store ? store[k] : null), setItem: (k, v) => { store[k] = v; } },
+    document: { getElementById: el },
+    setTimeout: () => 0, clearTimeout: () => {},
+    console: { log() {}, warn() {}, error() {} },
+    setBadge() {}, loadWatchlistAuction() {}, updateSwingHeader() {},
+  };
+  const body = `
+    var wlLoading = false, wlData = {}, auctionData = {}, analysisRefreshTimer = null, expandedTicker = null;
+    var wlSwing = { threshold: null, bars: null };
+    function renderWatchlist() { __W.rendered = getWatchlist(); }
+    ${WL_STORAGE_SRC}
+    const __save = syncWatchlistToServer;
+    syncWatchlistToServer = function (t, reason) { __W.saves.push({ reason, n: t.length, t: t.slice() }); return __save(t, reason); };
+    ${WL_BATCH_SRC}
+    ${WL_EDIT_SRC}
+    return { initWatchlist, loadWatchlistBatch, addTicker, removeTicker, syncWatchlistToServer: __save,
+      stored: () => JSON.parse(localStorage.getItem(WL_KEY)), status: () => document.getElementById('wl-status').textContent };`;
+  const fn = new Function(...Object.keys(ctx), '__W', body);
+  W.api = fn(...Object.values(ctx), W);
+  W.load = async () => { await W.api.initWatchlist(); await W.api.loadWatchlistBatch(); };
+  return W;
 }
 
-console.log('\n══ 6. BOOTSTRAP: a fresh browser must never push defaults over a real list ══');
+console.log('\n══ 6. BOOTSTRAP: the server list wins on every load, and a load never saves ══');
 const POP = ['AAPL', 'NVDA', 'MRVL', 'DELL'];
 
-console.log('\n   local populated -> use it, push nothing:');
+console.log('\n   local holds SMR, server does not (THE 2026-12-28 BUG CASE):');
 {
-  const r = await runBootstrap({ local: POP, server: ['ZZZZ'] });
-  row('source', r.source, 'local');
-  row('pushed nothing', r.pushed, null);
-  row('kept local', r.stored, 4);
+  const W = wlWorld({ local: [...POP, 'SMR'], server: POP });
+  await W.load();
+  row('rendered the server list', W.rendered, POP);
+  row('localStorage replaced with it', W.api.stored(), POP);
+  row('*** saved NOTHING — SMR not pushed back ***', W.saves.length, 0);
+  row('server list unchanged', W.list, POP);
 }
-console.log('\n   local EMPTY, server populated -> ADOPT, push nothing (THE BUG CASE):');
+console.log('\n   server holds a name the local copy lacks:');
 {
-  const r = await runBootstrap({ local: undefined, server: POP });
-  row('source', r.source, 'adopted');
-  row('*** pushed NOTHING — defaults did not clobber ***', r.pushed, null);
-  row('adopted the server list into localStorage', r.stored, 4);
+  const W = wlWorld({ local: ['AAPL', 'NVDA'], server: POP });
+  await W.load();
+  row('rendered the server list', W.rendered, POP);
+  row('saved nothing — MRVL/DELL not dropped', W.saves.length, 0);
 }
-console.log('\n   local empty AND server empty -> seed defaults (nothing to destroy):');
+console.log('\n   local EMPTY, server populated -> adopt, save nothing:');
 {
-  const r = await runBootstrap({ local: undefined, server: null });
-  row('source', r.source, 'seeded');
-  row('pushed the defaults', r.pushed, 22);
+  const W = wlWorld({ local: undefined, server: POP });
+  await W.load();
+  row('adopted into localStorage', W.api.stored(), POP);
+  row('*** saved NOTHING — defaults did not clobber ***', W.saves.length, 0);
 }
-console.log('\n   local empty, server read FAILED -> adopt nothing, push nothing:');
+console.log('\n   an empty-array localStorage counts as empty:');
 {
-  const r = await runBootstrap({ local: undefined, server: POP, readThrows: true });
-  row('source', r.source, 'read-failed');
-  row('*** pushed NOTHING on a failed read ***', r.pushed, null);
-  row('did not persist anything', r.stored, null);
+  const W = wlWorld({ local: [], server: POP });
+  await W.load();
+  row('adopted', W.api.stored(), POP);
+  row('saved nothing', W.saves.length, 0);
 }
-console.log('\n   an empty-array localStorage counts as empty, not as a list:');
+console.log('\n   server empty AND read succeeded -> seed once (nothing to destroy):');
 {
-  const r = await runBootstrap({ local: [], server: POP });
-  row('source', r.source, 'adopted');
-  row('pushed nothing', r.pushed, null);
+  const W = wlWorld({ local: undefined, server: [] });
+  await W.load(); await W.api.loadWatchlistBatch();
+  row('saves', W.saves.map(s => `${s.reason}:${s.n}`), [`seed:${DEFAULT_WL.length}`]);
+  row('one server read across two loads', W.gets, 1);
+}
+console.log('\n   server read FAILED on load -> render the local copy, labelled, save nothing:');
+{
+  const W = wlWorld({ local: ['AAPL', 'SMR'], server: POP, read: 'throw' });
+  await W.load();
+  row('rendered the local copy', W.rendered, ['AAPL', 'SMR']);
+  row('labelled possibly out of date', /possibly out of date/.test(W.api.status()), true);
+  row('*** saved NOTHING on a failed read ***', W.saves.length, 0);
+  row('server untouched', W.list, POP);
+}
+console.log('\n   HTTP 200 {tickers:null, reason:"KV read failed"} is a failed read, NOT an empty server:');
+{
+  const W = wlWorld({ local: undefined, server: POP, read: 'kv' });
+  await W.load();
+  row('*** did NOT seed the defaults ***', W.saves.length, 0);
+  row('did not persist anything', W.api.stored(), null);
 }
 
-/* THE PASSIVE-SYNC GUARD. `loadWatchlistBatch()` has always ended with a
-   "keep the cron's copy in sync with this tab" push. It predates the bootstrap
-   work, was not audited when DEFAULT_WATCHLIST was deleted, and is the call that
-   actually clobbered a 33-name list — running from browser HTTP cache while curl
-   reported the new bundle. A second push path is worth its own assertions. */
-console.log('\n══ 7. Passive sync must never push a list this browser did not choose ══');
+console.log('\n══ 7. EDITS read the server at click time; nothing else saves ══');
+row('loadWatchlistBatch() source calls no save', /syncWatchlistToServer\s*\(/.test(WL_BATCH_SRC), false);
+row("a 'sync' reason is refused", await (async () => {
+  const W = wlWorld({ local: POP, server: POP });
+  try { await W.api.syncWatchlistToServer(POP, 'sync'); return 'sent'; } catch (e) { return /refused/.test(e.message) ? 'refused' : e.message; }
+})(), 'refused');
 {
-  const store = {};
-  const pushes = [];
-  const mkSync = () => {
-    const has = () => { try { const v = JSON.parse(store.wl); return Array.isArray(v) && v.length > 0; } catch (_) { return false; } };
-    return (t, reason = 'sync') => { if (reason === 'sync' && !has()) return; pushes.push({ t, reason }); };
-  };
-  const sync = mkSync();
-
-  sync(['A', 'B', 'C'], 'sync');
-  row('empty profile, passive sync -> DROPPED', pushes.length, 0);
-
-  sync(['A', 'B', 'C'], 'edit');
-  row('empty profile, EDIT -> pushed (user intent)', pushes.length, 1);
-
-  sync(['A', 'B', 'C'], 'seed');
-  row('empty profile, SEED -> pushed (server empty)', pushes.length, 2);
-
-  store.wl = JSON.stringify(['X', 'Y']);
-  sync(['X', 'Y'], 'sync');
-  row('populated profile, passive sync -> pushed', pushes.length, 3);
-
-  row('default reason is the guarded one', (() => {
-    const s2 = mkSync(); s2(['Q']); return 0;
-  })(), 0);
+  const W = wlWorld({ local: [...POP, 'SMR'], server: [...POP, 'SMR'] });
+  await W.load();
+  W.list = ['AAPL', 'NVDA', 'KO'];               // changed elsewhere since load
+  await W.api.addTicker('msft');
+  row('add after a change elsewhere saves server + 1', W.saves.map(s => s.t), [['AAPL', 'NVDA', 'KO', 'MSFT']]);
+  row('  …labelled edit', W.saves.map(s => s.reason), ['edit']);
+}
+{
+  const W = wlWorld({ local: [...POP, 'SMR'], server: [...POP, 'SMR'] });
+  await W.load();
+  W.list = ['AAPL', 'NVDA', 'KO'];
+  await W.api.removeTicker('NVDA');
+  row('remove after a change elsewhere saves server − 1', W.saves.map(s => s.t), [['AAPL', 'KO']]);
+}
+{
+  const W = wlWorld({ local: POP, server: POP });
+  await W.load();
+  W.read = 'throw';
+  const r = await W.api.addTicker('MSFT');
+  row('edit with the read failing saves nothing', W.saves.length, 0);
+  row('  …and says so', /NOT saved — could not read the server watchlist/.test(r.message), true);
+}
+{
+  const W = wlWorld({ local: POP, server: POP, countSkew: 1 });
+  await W.load();
+  const r = await W.api.addTicker('MSFT');
+  row('a count other than previousCount ± 1 is shown', r.mismatch === true && /was expected/.test(r.message), true);
 }
 
 /* ══════════════════════════════════════════════════════════════════════════════
@@ -302,5 +353,5 @@ for (const [job, fnName, dedupKey] of [
 
 console.error = realErr; console.warn = realWarn;
 process.exitCode = reportVerdict({
-  label: 'sweep-universe.check', comparisons: T.comparisons, failures: T.failures, minComparisons: 67,
+  label: 'sweep-universe.check', comparisons: T.comparisons, failures: T.failures, minComparisons: 75,
 });
