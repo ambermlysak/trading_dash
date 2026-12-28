@@ -1177,15 +1177,34 @@ constraint does not stop the model, it stops *constraining* it, so the briefing
 would have named arbitrary tickers and looked entirely normal. It now switches to
 an explicit instruction to return `null` for both and not substitute its own.
 
-**The dashboard bootstraps with READ-THEN-ADOPT, and pushes only on an edit or an
-empty server.** `initWatchlist()` runs before anything reads the list:
+**The dashboard reads the SERVER FIRST on every load, and saves only on an edit or
+an empty server** (`dashboard.html` as of trading_dash `7bde7eb`, 2026-12-28).
+`initWatchlist()` (one memoised promise that `loadWatchlistBatch()` also awaits, so
+a `#watchlist` deep link cannot render before the read) runs `GET /api/watchlist`
+before anything reads the list:
 
-| local | server | action |
+| local | server read | action |
 |---|---|---|
-| populated | — | use it. **No push** — an unedited load asserts nothing |
-| empty | populated | **ADOPT** into localStorage. No push |
-| empty | empty | seed `DEFAULT_WL` and push. Nothing can be destroyed |
-| empty | **read failed** | render defaults, **adopt nothing, push nothing** |
+| any | **populated** | the server list **REPLACES** localStorage. No save |
+| any | empty (`tickers: null`, read OK) | seed `DEFAULT_WL` and save it (reason `'seed'`). Nothing can be destroyed |
+| populated | **failed** (throw, no `tickers` field, or `reason` starting `KV read failed`) | render the local copy labelled *possibly out of date*. **Save nothing** |
+| empty | **failed** | render defaults labelled as not the saved list. **Save nothing** |
+
+**There is no passive save.** The old `'sync'` push from `loadWatchlistBatch()` is
+gone and `syncWatchlistToServer()` throws on any reason but `'edit'` or `'seed'`.
+**An edit (`wlEdit()`, behind add and remove) is a read-modify-save at click time:**
+it re-reads `GET /api/watchlist`, applies one change to THAT list, refuses an empty
+list or one over 60, saves, and checks `count === previousCount ± 1`, showing a
+mismatch. If the click-time read fails, it saves nothing and says so. One edit in
+flight; a second click is refused. **The KV-failed case is the trap:** the Worker
+answers HTTP 200 with `tickers: null` both for "nothing saved" and for "KV read
+failed", so testing `tickers` alone would seed the defaults over a real list.
+
+**Second data-loss bug, 2026-12-28 (SMR):** the read-then-adopt version used a
+populated local copy without reading the server, and every load then pushed it
+back (`'sync'`). A name removed elsewhere (SMR, twice from decision_dash) returned
+on the next old-terminal load, and a name added elsewhere was dropped. A local
+copy is a cache of the server's list, never a source for it.
 
 **The first version of this was a data-loss bug and the shape is worth keeping.**
 It pushed `getWatchlist()` on every load; on an empty localStorage that returns
@@ -1207,9 +1226,10 @@ the event visible and recoverable rather than refusing it. Recoverability is
 precisely what the `DEFAULT_WATCHLIST` deletion removed — before it, a clobbered
 list still swept the defaults.
 
-**`GET /api/watchlist`** exists only so the adopt path can tell "the server has 33"
-from "the server has nothing". Origin-gated, NOT secret-gated: requiring the key
-would make adoption fail exactly when the key is misconfigured, which is the moment
+**`GET /api/watchlist`** is the dashboard's source of truth: read on every load and
+again at every edit, and the only way to tell "the server has 33" from "the server
+has nothing". Origin-gated, NOT secret-gated: requiring the key
+would make the read fail exactly when the key is misconfigured, which is the moment
 it most needs to not overwrite anything.
 
 `node sweep-universe.check.mjs` covers all of it — cleaning, dedup, cap, junk
