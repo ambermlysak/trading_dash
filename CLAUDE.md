@@ -325,10 +325,10 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 of saved Yahoo chart responses it also prints each one's full block.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 75 /
-144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 763 / 348 / 131** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 763 / 348 / 146** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan / channel / chanscan — **4,161** (sweep-universe 67 → 75 on 2026-12-28, §6–§7 rewritten for the server-first watchlist bootstrap, offline, so its floor IS its fixed count; channel 307 → 312 on 2026-12-24 with BARFIX `dropReasons` on the no-close cases, → 348 with §9, BARFIX through the real batch handler; chanscan 122 → 131 with §13, BARFIX in the scan; plan → 641 on 2026-12-23 with the null-session gap rule (b8da174, which left this list at 603) → 712 on 2026-12-24 with the BARFIX helper, §31, and → 763 the same day with the plan engine on a rebuilt bar, §32; chanscan 83 new on 2026-12-19, → 86 the same day with the 4-day walk-back, → 95 with the first-run evidence fields, → 115 with the manual run and → 122 when its cutoff moved to 2:00pm PT, offline on a fixed clock, so its floor IS its fixed count; channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
+printtape / postopen / plan / channel / chanscan — **4,176** (chanscan 131 → 146 on 2026-12-28 with the cap raised to 1000: the main world sits at CAP + 320 and every cap figure is read from `CHANSCAN_MAX_NAMES` in worker.js's source, plus §14, a 760-name universe below the cap, one exactly at it and one past it; sweep-universe 67 → 75 on 2026-12-28, §6–§7 rewritten for the server-first watchlist bootstrap, offline, so its floor IS its fixed count; channel 307 → 312 on 2026-12-24 with BARFIX `dropReasons` on the no-close cases, → 348 with §9, BARFIX through the real batch handler; chanscan 122 → 131 with §13, BARFIX in the scan; plan → 641 on 2026-12-23 with the null-session gap rule (b8da174, which left this list at 603) → 712 on 2026-12-24 with the BARFIX helper, §31, and → 763 the same day with the plan engine on a rebuilt bar, §32; chanscan 83 new on 2026-12-19, → 86 the same day with the 4-day walk-back, → 95 with the first-run evidence fields, → 115 with the manual run and → 122 when its cutoff moved to 2:00pm PT, offline on a fixed clock, so its floor IS its fixed count; channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
 80 → 108 → 111 → 113 → 116 the same day, its new §8 importing the default export to drive the real batch
 and analysis handlers; the last full run that day observed 3,584 with 3 failing, all
@@ -834,15 +834,21 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
   became a realised 0.65–0.81, because losses run past the void level. **`EXCLUDE` in
   the script keeps SNDK out of every pooled figure** until its price history is explained.
   The method, the tables and the honesty caveats are in `docs/history.md`.
-- **THE OFF-WATCHLIST SCAN (`chanscan:{PT-date}`, `GET /api/channel/scan`, 2026-12-19, not
-  deployed, has never fired).** Once a trading day in the 2:00pm PT settled-bar window it reads
+- **THE OFF-WATCHLIST SCAN (`chanscan:{PT-date}`, `GET /api/channel/scan`, 2026-12-19;
+  scheduled scans have published records since, the latest dated 2026-12-28, as Amber reports).** Once a trading day in the 2:00pm PT settled-bar window it reads
   every universe name NOT on `watchlist:tickers` through the same `channelRead` (default params,
   the clock passed in, no rating) and keeps `turn_confirmed` only. **The universe is a
   size-and-liquidity screen, not an index constituent list**: the crumb-authed screener with
   Radar's gates, paged, never `goldenCrossUniverse`'s `most_actives` fallback or its watchlist
   union. **`CHANSCAN_MAX_NAMES` caps the scan, the first that many in market-cap order after the
   watchlist is removed, and RAISING IT IS MY DECISION, made after I have seen the stats and
-  `_instr` of at least two clean scheduled runs.** It is the safety check standing in for the
+  `_instr` of at least two clean scheduled runs.** **It went 200 → 1000 on 2026-12-28, my
+  decision**, on my manual scan of 2026-12-19 (200 names, 5.9 s, capCost 214, zero fetch
+  failures, a universe of 760 after watchlist removal) and the scheduled records since, so the
+  whole universe is scanned. It stays a real bound: past 1000 the scan is capped in market-cap
+  order with `capped: true` and `stats.unscanned`. **The next change to this constant needs the
+  same evidence: the stats and `_instr` of real runs at the current value**, above all a
+  full-universe run's `wallMs` and `capCost`. The cost table is in the `worker-internals` skill. It is the safety check standing in for the
   per-name cost Step 0 could not measure (Yahoo 429'd it twice). A capped record says
   `capped: true` with `stats.unscanned`, so it never reads as a full scan. **`rows: []` on a
   complete record is a finding; `rows: null` is a refusal or an unreadable universe.** It is

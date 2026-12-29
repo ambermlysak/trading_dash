@@ -900,7 +900,34 @@ measured:** ext `0–2` crumb + 3 gate counts + `ceil(U/250)` pages + S charts +
 bindings 1 stamp get + 1 watchlist get + 0–2 crumb + 1 record put + 0–1 stamp put. At S = 200,
 U ≈ 900, 25 enriched: **≈ 257 ext + ≤ 6 bindings ≈ 263**. The offline check counts 256 ext at
 U = 528 (3 pages). **It shares the invocation** with the three branch jobs, so its `_instr` is an
-upper bound. **The branch with the scan, by derivation:** forward-returns
+upper bound.
+
+**`CHANSCAN_MAX_NAMES` = 1000 since 2026-12-28 (was 200), Amber's decision**, so the whole
+universe is scanned. Evidence, as Amber reported it (no record of it is in this repo): the manual
+scan of 2026-12-19 read 200 names in 5.9 s, capCost 214, 0 fetch failures, universe 760 after the
+watchlist; scheduled records since, the latest 2026-12-28. Still a real bound: past 1000 it caps in
+market-cap order with `capped: true` and `stats.unscanned` (`chanscan.check` §2, §14). The fetch
+concurrency is `CHANSCAN_CHUNK` = 4, unchanged. **Cost at U = S = 760, by derivation from the
+measured 214** (a manual run, the only one whose `_instr` is the scan alone). The universe is paged
+whole at ANY cap, so 214 already holds the 3 counts, the pages, the crumb and the 4–6 bindings;
+760 adds 560 charts and at most 2·(25 − E₂₀₀) enrichment calls (E₂₀₀ is that run's enriched count,
+not reported to this repo, so the range takes ΔE from 0 to 25):
+
+| case | ext fetches | capCost | 2:00pm branch total (+ ≈ 248 for the other three jobs) | of 10,000 |
+|---|---|---|---|---|
+| measured, S = 200 | ≈ 208–210 | **214** | ≈ 462 | 4.6% |
+| full scan, normal day (R = 0) | ≈ 768–820 | **≈ 774–824** | ≈ 1,022–1,072 | ≈ 10–11% |
+| full scan, every name one rebuild fetch (R = S = 760) | ≈ 1,528–1,580 | **≈ 1,534–1,584** | ≈ 1,782–1,832 | ≈ 18% |
+
+ext = capCost − bindings (4–6). The ≈ 248 is the branch derivation below, every input but
+market-mood's 19 unmeasured. **Wall time:** 5.9 s / 200 = 29.5 ms a name, so ≈ 22 s for 760 if
+it scales linearly with the chart rounds (190 rounds of 4); a rebuild fetch adds a second
+sequential round per chunk, plausibly up to ≈ 2× (≈ 45 s), not measured. **CPU time for 760 names
+has not been measured**, and `wrangler.toml` sets no `limits.cpu_ms`. Rule #1's other half still
+applies: the cap is not what stops fan-out, Yahoo is, and 760 charts is 3.8× the run that met no
+failure. **The next change to this constant needs the same evidence: the `stats` and `_instr` of
+real runs at the current value**, above all a full-universe run's `wallMs`, `capCost` and
+`fetchFailures`. **The branch with the scan, by derivation:** forward-returns
 `3 + ceil(K/1000) + K + P + D + R` (stamp get, stamp put, pooled put; K `rec:` keys, P of them with pending entries fetched, D written
 back, R `moves:` reads; none measured since ~45 charts on 2026-08-10) + move-series
 `ceil(N/20) + 2N + 3` (85 at N = 40) + market-mood 19 + the scan ≈ 263. At K ≈ P ≈ R ≈ 45 and

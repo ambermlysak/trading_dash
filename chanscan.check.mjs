@@ -24,14 +24,16 @@
  *      record under its own date (a Friday record read on the Tuesday after a Monday
  *      holiday, on a fixed clock); 5 days back is ok:false with a reason.
  *  11. The dispatch window equals the 2:00pm PT branch's on every quarter-hour.
+ *  14. The cap read from the Worker's constant: a universe below it is scanned whole
+ *      (unscanned 0, capped false), exactly at it too, and one name past it is capped.
  *  13. BARFIX per scanned name: stats.repaired / repairFailed, one hourly fetch per name
  *      with an empty entry and none otherwise, and the cost derivation (+R).
  *
  * BLIND SPOTS:
- *   - Yahoo is stubbed. Whether the live screener honours the exchange term, what its
- *     rows carry and how many names it returns have NEVER been measured (Step 0 met a
- *     429 on 2026-12-18 and 2026-12-19). The dry run is the only live path, and it has
- *     not been run either.
+ *   - Yahoo is stubbed. Step 0 met a 429 on 2026-12-18 and 2026-12-19; the universe
+ *     size (760 off-watchlist) and the 200-name cost (5.9 s, capCost 214, 0 failures)
+ *     come from Amber's manual run of 2026-12-19 as she reported them, not from this
+ *     script. The dry run (60 names) has not been run. No full-universe scan has run.
  *   - The scan is called directly, not through scheduled(), so `_instr.bindingOps` is 0
  *     here: the KV stub is not wrapped. It proves the job's logic, not a cron firing.
  *   - The fixtures prove the pipeline keeps what channelRead confirms. Nothing here says
@@ -141,7 +143,8 @@ function universe(good) {
   const R = (symbol, cap, o = {}) => ({ symbol, quoteType: 'EQUITY', exchange: o.exchange ?? 'NMS', longName: `${symbol} Corp`,
     marketCap: { raw: cap }, regularMarketPrice: { raw: o.price ?? 100 },
     ...(o.noAvg ? {} : { averageDailyVolume3Month: { raw: o.avg ?? 1_000_000 } }) });
-  const rows = Array.from({ length: good }, (_, i) => R(nm(i), 9e11 - i * 1e9));
+  const step = Math.min(1e9, 8.5e11 / good);              // 1e9 up to 850 names: the old worlds unchanged
+  const rows = Array.from({ length: good }, (_, i) => R(nm(i), 9e11 - i * step));
   const ex = { capLow: 7, priceLow: 5, otc: 6, shape: 2, dup: 1, lowDv: 3, noAvg: 2 };
   let j = 0; const cap = () => 8.995e11 - (j++) * 7.3e9;   // interleaved among the good rows
   for (let i = 0; i < ex.capLow; i++) rows.push(R(`XC${letters(i)}`, 5e9));
@@ -196,8 +199,15 @@ function install(w) {
 const CRUMB = { 'yahoo:crumb': { crumb: 'c', cookie: '', ts: Date.now() } };
 const scan = (env, o = {}) => W.collectChannelScan(env, { nowMs: NOW, todayPt: TODAY, ...o });
 
-/* ═══ The main world: 520 good names, 5 on the watchlist, 30 turned ═══ */
-const GOOD = 520;
+/* ═══ The main world: CAP + 320 good names, 5 on the watchlist, 30 turned ═══
+   THE CAP IS READ FROM THE WORKER'S SOURCE (`CHANSCAN_MAX_NAMES`, the way §10 reads the
+   TTL: worker.js exports functions only), never typed, so this world stays ABOVE it
+   whatever its value: 315 off-watchlist names go unscanned. */
+const CAP = Number(fs.readFileSync(new URL('./worker.js', import.meta.url), 'utf8')
+  .match(/const CHANSCAN_MAX_NAMES\s*=\s*(\d+);/)?.[1]);
+if (!Number.isInteger(CAP) || CAP < 1) { console.log('FAIL CHANSCAN_MAX_NAMES not found in worker.js'); process.exit(1); }
+const GOOD = CAP + 320;
+const pagesFor = n => [...Array(Math.floor(n / 250)).fill(250), ...(n % 250 ? [n % 250] : [])];
 const { rows: U, ex: EX } = universe(GOOD);
 const WATCH = [0, 1, 2, 40, 41].map(nm);
 const offList = Array.from({ length: GOOD }, (_, i) => nm(i)).filter(s => !WATCH.includes(s));   // market-cap order
@@ -208,9 +218,9 @@ assign('falling',  [5, 11, 17, 23, 29, 35, 41, 47]);                         // 
 assign('void',     [7, 13, 19, 25, 31, 37]);                                 //  6 × 1
 assign('twoTouch', [77, 88, 99, 111]);                                       //  4 × 2
 assign('short',    [150, 151]);
-types[offList[250]] = 'turn';                                                // past the cap: never scanned
+types[offList[CAP + 50]] = 'turn';                                           // past the cap: never scanned
 const turnedNames = Object.keys(types).filter(s => ['turn', 'falling', 'void', 'twoTouch'].includes(types[s])
-  && offList.indexOf(s) < 200);
+  && offList.indexOf(s) < CAP);
 const W1 = { rows: U, types,
   oi: { [offList[9]]: 500, [offList[15]]: 'none' },                         // dropped: below OI, no chain
   earnDays: { [offList[21]]: 5 },                                            // inside the 14-day veto
@@ -234,7 +244,7 @@ console.log('\n§1  THE UNIVERSE: paging and every gate');
   row('removed by market cap (in the query)', u.removed['market-cap'], EX.capLow);
   row('removed by price (in the query)', u.removed.price, EX.priceLow);
   row('removed by the exchange term (in the query)', u.removed['exchange-query'], EX.otc);
-  row('paged until exhausted: page sizes', u.pages, [250, 250, passQuery - 500]);
+  row('paged until exhausted: page sizes', u.pages, pagesFor(passQuery));
   row('returned = the screener total', `${u.returned}/${u.screenerTotal}`, `${passQuery}/${passQuery}`);
   row('removed on the rows: shape / duplicate / exchange', [u.removed.shape, u.removed.duplicate, u.removed.exchange], [EX.shape, EX.dup, 0]);
   row('removed on the rows: no $-volume / under the floor', [u.removed['no-dollar-volume'], u.removed['dollar-volume']], [EX.noAvg, EX.lowDv]);
@@ -271,17 +281,19 @@ console.log('\n§2  THE WATCHLIST AND THE CAP');
   row('no watchlist name was fetched', charts.filter(s => WATCH.includes(s)), []);
   row('onWatchlist counted', S1.onWatchlist, WATCH.length);
   row('universe size = eligible minus the watchlist', S1.universeSize, GOOD - WATCH.length);
-  row('cap', S1.cap, 200);
-  row('scanned / unscanned', `${S1.scanned}/${S1.unscanned}`, `200/${GOOD - WATCH.length - 200}`);
+  row('cap = the Worker\'s CHANSCAN_MAX_NAMES', S1.cap, CAP);
+  row('  CHANSCAN_MAX_NAMES is 1000 (Amber, 2026-12-28)', CAP, 1000);
+  row('  the record\'s cap, unscanned and capped agree', `${S1.cap}/${S1.unscanned === S1.universeSize - S1.cap}/${R1.capped}`, `${CAP}/true/true`);
+  row('scanned / unscanned', `${S1.scanned}/${S1.unscanned}`, `${CAP}/${GOOD - WATCH.length - CAP}`);
   row('the record says capped', R1.capped, true);
-  row('scanned the first 200 off-watchlist names, in market-cap order', charts.join() === offList.slice(0, 200).join(), true);
-  row('the turned name at position 251 was never fetched', charts.includes(offList[250]), false);
+  row(`scanned the first ${CAP} off-watchlist names, in market-cap order`, charts.join() === offList.slice(0, CAP).join(), true);
+  row(`the turned name at position ${CAP + 51} was never fetched`, charts.includes(offList[CAP + 50]), false);
 }
 
 console.log('\n§3  ONLY turn_confirmed IS KEPT');
 {
   const want = { turn: 12, falling: 8, void: 6, twoTouch: 4, short: 2 };
-  row('states', S1.states, { mid: 200 - 30 - 2, turn_confirmed: 30, null: 2 });
+  row('states', S1.states, { mid: CAP - 30 - 2, turn_confirmed: 30, null: 2 });
   row('  null channels counted', S1.nullReasons, 2);
   row('turned', S1.turned, Object.values(want).reduce((a, b) => a + b, 0) - want.short);
   row('every kept row is turn_confirmed', (R1.rows || []).every(r => r.channel?.state === 'turn_confirmed'), true);
@@ -337,10 +349,12 @@ console.log('\n§6  THE RECORD AND THE STAMP');
   row('stamp written: a complete scan', env1.store.get('chanscansweep:last'), TODAY);
   row('the stamp is outside the chanscan: prefix', 'chanscansweep:last'.startsWith('chanscan:'), false);
   const stored = JSON.parse(env1.store.get(`chanscan:${TODAY}`));
-  row('stored = returned, rows and stats', JSON.stringify(stored.rows) === JSON.stringify(R1.rows) && stored.stats.scanned === 200, true);
+  row('stored = returned, rows and stats', JSON.stringify(stored.rows) === JSON.stringify(R1.rows) && stored.stats.scanned === CAP, true);
   row('stats carry asOf, ranAt and _instr', `${stored.stats.asOf}/${typeof stored.stats.ranAt}/${stored.stats._instr?.phase}`, `${TODAY}/string/complete`);
   console.log(`     _instr: ext ${stored.stats._instr.extFetches} · bindings ${stored.stats._instr.bindingOps} (the KV stub is not wrapped) · stub calls ${EXT1}`);
-  row('external calls = 3 counts + 3 pages + 200 charts + 2×25 enrichment', EXT1, 3 + 3 + 200 + 50);
+  const pages1 = S1.universe.pages.length;               // W1.screenerCalls is reset by §1's re-install
+  row('  pages = ceil(screener total / 250)', pages1, Math.ceil(S1.universe.screenerTotal / 250));
+  row(`external calls = 3 counts + ${pages1} pages + ${CAP} charts + 2×25 enrichment`, EXT1, 3 + pages1 + CAP + 50);
   row('_instr extFetches agrees with the stub', stored.stats._instr.extFetches, EXT1);
   const { ranAt, finishedAt, wallMs } = stored.stats;
   console.log(`     wall: ranAt ${ranAt} · finishedAt ${finishedAt} · wallMs ${wallMs}`);
@@ -358,7 +372,7 @@ console.log('\n§6  THE RECORD AND THE STAMP');
   console.log(`     ${ran}`);
   const i6 = R6.stats._instr;
   row('ran line: universe / scanned / unscanned (capped) / turned / kept',
-      /universe 515 · scanned 200 · unscanned 315 \(capped\) · turned 30 · kept 28 · complete true/.test(ran), true);
+      ran.includes(`universe ${GOOD - WATCH.length} · scanned ${CAP} · unscanned 315 (capped) · turned 30 · kept 28 · complete true`), true);
   row('ran line: wall time and capCost from the record',
       ran.includes(`wall ${(R6.stats.wallMs / 1000).toFixed(1)}s`)
       && ran.includes(`capCost ${i6.capCost} (ext ${i6.extFetches} · bind ${i6.bindingOps} · invocation ${i6.invocationCapCost})`), true);
@@ -537,7 +551,7 @@ console.log('\n§12 THE MANUAL RUN: POST /api/admin/channel-scan');
   console.log(`     Saturday: status ${r.status} · key ${r.body.key} · complete ${r.body.complete} · rowCount ${r.body.rowCount} · ext ${ext}`);
   row('weekend: 200, complete, writes chanscan:{Saturday}', `${r.status}/${r.body.complete}/${satRec?.ptDate}`, '200/true/2026-12-19');
   row('  stamps Saturday', env.store.get('chanscansweep:last'), '2026-12-19');
-  row('  response: stats and the row count, not the rows', `${'rows' in r.body}/${r.body.rowCount}/${r.body.stats?.scanned}`, `false/${satRec?.rows?.length}/200`);
+  row('  response: stats and the row count, not the rows', `${'rows' in r.body}/${r.body.rowCount}/${r.body.stats?.scanned}`, `false/${satRec?.rows?.length}/${CAP}`);
   row('  its asOf is the ET date of the run', satRec?.stats?.asOf, '2026-12-19');
   row('  its bars end at the last completed session (the fixture\'s last bar)', [...new Set(satRec.rows.map(x => x.channel.asOf))], ['2026-12-15']);
 
@@ -609,5 +623,26 @@ console.log('\n§13 BARFIX IN THE SCAN: 3 of 11 names carry the 2026-12-22 empty
   row('§1–§6 world (no empty entry): zero hourly fetches', fetchedMain.filter(u => u.includes('interval=1h')).length, 0);
 }
 
+console.log(`\n§14 THE CAP FROM THE WORKER (${CAP}): below it, at it, one past it`);
+{
+  /* Each world: G good names, 5 on the watchlist, so G − 5 off-watchlist. 760 is the
+     off-watchlist universe Amber reported for 2026-12-19; CAP and CAP + 1 are the edge. */
+  for (const [off, label] of [[760, 'U = 760, below the cap'], [CAP, 'U = CAP, exactly at it'], [CAP + 1, 'U = CAP + 1, one past it']]) {
+    const G = off + WATCH.length, { rows } = universe(G);
+    const offN = Array.from({ length: G }, (_, i) => nm(i)).filter(s => !WATCH.includes(s));
+    install({ rows, types: {} });
+    fetched.length = 0;
+    const r = await scan(kv({ ...CRUMB, 'watchlist:tickers': WATCH }));
+    const got = fetched.filter(u => u.includes('/v8/finance/chart/')).map(u => u.match(/chart\/([A-Za-z.]+)/)[1]);
+    const over = off > CAP;
+    console.log(`     ${label}: universe ${r.stats.universeSize} · scanned ${r.stats.scanned} · unscanned ${r.stats.unscanned} · capped ${r.capped} · complete ${r.complete}`);
+    row(`${label}: universe / scanned / unscanned`, `${r.stats.universeSize}/${r.stats.scanned}/${r.stats.unscanned}`,
+        `${off}/${Math.min(off, CAP)}/${Math.max(0, off - CAP)}`);
+    row(`  capped`, r.capped, over);
+    row(`  every chart fetched is the first ${Math.min(off, CAP)} off-watchlist, in market-cap order`, got.join() === offN.slice(0, CAP).join(), true);
+    row(`  no watchlist name fetched; complete`, `${got.filter(s => WATCH.includes(s)).length}/${r.complete}`, '0/true');
+  }
+}
+
 globalThis.fetch = realFetch;
-process.exit(reportVerdict({ label: 'channel scan', comparisons: t.comparisons, failures: t.failures, minComparisons: 131 }));
+process.exit(reportVerdict({ label: 'channel scan', comparisons: t.comparisons, failures: t.failures, minComparisons: 146 }));

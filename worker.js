@@ -15196,20 +15196,32 @@ async function handleRadar(origin, env, params) {
    `capped: true` and `stats.unscanned` say so whenever names were left out, so a
    capped scan can never read as a full one. RAISING IT IS AMBER'S DECISION, after
    the stats and `_instr` of at least two clean scheduled runs.
+   RAISED 200 → 1000 ON 2026-12-28 (Amber's decision), so today's universe is scanned
+   whole. Evidence, as Amber reported it (not read from a record in this repo): the
+   manual scan of 2026-12-19 read 200 names in 5.9 s, capCost 214, zero fetch failures,
+   universe 760 after watchlist removal; scheduled scans have since published records,
+   the latest dated 2026-12-28. It STAYS A REAL BOUND: a universe past 1000 is capped
+   in market-cap order with `capped: true` and `stats.unscanned`, as before. THE NEXT
+   CHANGE TO THIS CONSTANT NEEDS THE SAME EVIDENCE: the stats and `_instr` of real runs
+   at the current value, above all a full-universe scan's wallMs and capCost.
 
-   COST (rule #1), by derivation, since no run has been measured. U = screener
+   COST (rule #1), by derivation (the build-time figures below predate any run). U = screener
    rows, S = names scanned (≤ CHANSCAN_MAX_NAMES), T = turned, E = min(T, 25):
      ext       0–2 crumb (warm 0) + 3 gate counts + ceil(U/250) pages + S charts + 2E + R hourly
      bindings  1 stamp get + 1 watchlist get + 0–2 crumb + 1 record put + 0–1 stamp put
    R = scanned names with an empty daily session in the channel window (BARFIX, 0 on a
    normal day, at most S). At S = 200, U ≈ 900, E = 25: 3 + 4 + 200 + 50 = 257 ext + ≤ 6
    bindings ≈ 263 on a normal day, ≈ 463 at the worst case R = S = 200.
+   AT THE 1000 CAP, U = 760 (S = 760): the universe is paged whole at ANY cap, so the
+   measured 214 at S = 200 already holds the counts, pages, crumb and bindings; going to
+   760 adds 560 charts and at most 2·25 enrichment: ≈ 774–824 capCost on a normal day,
+   ≈ 1,534–1,584 if every scanned name needs one rebuild fetch (R = S = 760).
    It SHARES the 2:00pm invocation with forward-returns, move-series and
    market-mood, so its `_instr` is an upper bound on the job and a lower bound on
-   the invocation, never a measurement. The universe size has never been measured.
+   the invocation, never a measurement. The 760 universe is Amber's reported figure.
    ══════════════════════════════════════════════════════════════════════════ */
 const CHANSCAN_SCHEMA                = 1;
-const CHANSCAN_MAX_NAMES             = 200;   // see above: raising it is Amber's decision
+const CHANSCAN_MAX_NAMES             = 1000;  // 200 → 1000 on 2026-12-28 (Amber); see above
 const CHANSCAN_ENRICH_MAX            = 25;    // quoteSummary + option chain, per kept row
 const CHANSCAN_MAX_CONSECUTIVE_FAILS = 8;     // two whole chunks in a row: Yahoo, not the names
 const CHANSCAN_CHUNK                 = 4;     // the batch handler's own chunk size

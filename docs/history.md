@@ -26,7 +26,8 @@ Where to look for the other halves of the record:
 
 ## Contents
 
-- [The watchlist a browser kept pushing back — SMR, 2026-12-28](#the-watchlist-a-browser-kept-pushing-back-smr-2026-12-28) *(newest, placed first)*
+- [The channel scan reads the whole universe — the cap 200 → 1000, 2026-12-28](#the-channel-scan-reads-the-whole-universe-the-cap-200-1000-2026-12-28) *(newest, placed first)*
+- [The watchlist a browser kept pushing back — SMR, 2026-12-28](#the-watchlist-a-browser-kept-pushing-back-smr-2026-12-28)
 - [The off-watchlist channel scan — design decisions, 2026-12-19](#the-off-watchlist-channel-scan-design-decisions-2026-12-19)
 - [The channel detector's indicator settings match the charts — 2026-12-18](#the-channel-detectors-indicator-settings-match-the-charts-2026-12-18)
 - [The channel detector backtest, phase 2A — 2026-12-18](#the-channel-detector-backtest-phase-2a-2026-12-18)
@@ -66,6 +67,54 @@ Where to look for the other halves of the record:
 - [Appendix — the pre-compaction wording of the rules that stayed](#appendix-the-pre-compaction-wording-of-the-rules-that-stayed)
 
 ---
+
+## The channel scan reads the whole universe — the cap 200 → 1000, 2026-12-28
+
+**`CHANSCAN_MAX_NAMES` went from 200 to 1000, Amber's decision on 2026-12-28.** At 200 the scan
+read about a quarter of a 760-name universe and published `capped: true` every day. At 1000 that
+universe is read whole. Nothing else about the scan changed: the 8-failure stop, the 25-row
+enrichment cap, the dedup stamp, the settled-bar window, the manual route, the rebuild helper and
+the fetch concurrency (`CHANSCAN_CHUNK` = 4) are as they were. **It stays a real bound**: a universe
+past 1000 is cut in market-cap order and says so with `capped: true` and `stats.unscanned`.
+
+**The evidence, as Amber reported it.** None of it is in a record in this repo:
+
+- **The manual run of 2026-12-19** read 200 names in 5.9 s, capCost 214, zero fetch failures.
+  The universe after watchlist removal was 760.
+- **Scheduled scans have published records since**, the latest dated 2026-12-28.
+
+The rule from the build said to raise the cap only after the stats and `_instr` of two clean
+scheduled runs. **The next change to this constant needs the same evidence**: the `stats` and
+`_instr` of real runs at the current value, above all a full-universe run's `wallMs`, `capCost` and
+`fetchFailures`.
+
+**Cost, by derivation from the measured 214.** The manual run is the only one whose `_instr` is the
+scan alone. The universe is paged whole at any cap, so 214 already holds the counts, the pages, the
+crumb and the bindings. Going to 760 adds 560 charts and at most 50 enrichment calls. E₂₀₀, that
+run's enriched count, was not reported here, so the range runs from 0 to the full 25.
+
+| case | ext fetches | capCost | 2:00pm branch (+ ≈ 248) | of 10,000 |
+|---|---|---|---|---|
+| measured, S = 200 | ≈ 208–210 | 214 | ≈ 462 | 4.6% |
+| full, normal day | ≈ 768–820 | ≈ 774–824 | ≈ 1,022–1,072 | ≈ 10–11% |
+| full, one rebuild fetch per name | ≈ 1,528–1,580 | ≈ 1,534–1,584 | ≈ 1,782–1,832 | ≈ 18% |
+
+**Wall time** scales from 29.5 ms a name to ≈ 22 s for 760 names, or up to ≈ 45 s if every name
+needs a rebuild. **CPU time for 760 names has not been measured.**
+
+**Checks:** `chanscan.check.mjs` went 131 → 146, offline:
+
+- The cap is now read from `CHANSCAN_MAX_NAMES` in worker.js's source wherever a case depends on
+  it, the way §10 reads the TTL. worker.js exports functions only.
+- The main world sits at CAP + 320, so it stays above the cap at any value. Every assertion it
+  made at 200 is kept, with its figures derived from the cap.
+- §14 adds three worlds:
+  - 760 off-watchlist names, below the cap: 760 scanned, unscanned 0, capped false.
+  - Exactly at the cap: 1000 scanned, unscanned 0, capped false.
+  - One name past it: 1000 scanned, unscanned 1, capped true.
+
+**Not verified:** the first full-universe scan has not run. Whether Yahoo serves 760 charts in one
+firing without 429s is unknown, since the cap is not what stops fan-out.
 
 ## The watchlist a browser kept pushing back — SMR, 2026-12-28
 
@@ -176,6 +225,7 @@ build with (b) unmeasured, and bound the scan instead. Two consequences in the c
   that many in market-cap order, AFTER the watchlist is removed. `capped`, `stats.cap`,
   `stats.scanned` and `stats.unscanned` make a capped scan impossible to read as a full one.
   Raising it is Amber's decision after the stats and `_instr` of at least two clean scheduled runs.
+  *Raised to 1000 on 2026-12-28, see "The channel scan reads the whole universe".*
 - **The exchange gate runs twice.** The term goes in the query AND the returned rows are filtered on
   `SCANNER_MAJOR_EXCHANGES`, the removal counted. A non-zero row count with the term in the query
   means the screener ignored it; a first page refused with a 400 drops the term and records
