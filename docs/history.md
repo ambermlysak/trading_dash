@@ -26,7 +26,8 @@ Where to look for the other halves of the record:
 
 ## Contents
 
-- [The channel scan reads the whole universe — the cap 200 → 1000, 2026-12-28](#the-channel-scan-reads-the-whole-universe-the-cap-200-1000-2026-12-28) *(newest, placed first)*
+- [What the Channels board needs on every reading — 2026-12-31](#what-the-channels-board-needs-on-every-reading-2026-12-31) *(newest, placed first)*
+- [The channel scan reads the whole universe — the cap 200 → 1000, 2026-12-28](#the-channel-scan-reads-the-whole-universe-the-cap-200-1000-2026-12-28)
 - [The watchlist a browser kept pushing back — SMR, 2026-12-28](#the-watchlist-a-browser-kept-pushing-back-smr-2026-12-28)
 - [The off-watchlist channel scan — design decisions, 2026-12-19](#the-off-watchlist-channel-scan-design-decisions-2026-12-19)
 - [The channel detector's indicator settings match the charts — 2026-12-18](#the-channel-detectors-indicator-settings-match-the-charts-2026-12-18)
@@ -65,6 +66,35 @@ Where to look for the other halves of the record:
 - [Data: real vs. stubbed, and the POP caption](#data-real-vs-stubbed-and-the-pop-caption)
 - [`return ''` in a render helper — the full audit](#return-''-in-a-render-helper-the-full-audit)
 - [Appendix — the pre-compaction wording of the rules that stayed](#appendix-the-pre-compaction-wording-of-the-rules-that-stayed)
+
+---
+
+## What the Channels board needs on every reading — 2026-12-31
+
+Worker only, built and not deployed that day. `channelRead` gained `series`, `evalX`, `near`,
+`checks`, `checksPassed`, `pctToFloor`, `pctToCeiling` and `distanceReason`, and ships `plan` on
+`near` rows. Everything is computed from numbers it already held: at 15 symbols the batch still
+makes 31 external and 31 KV calls, and the 1,000-name scan fixture still makes 1,059.
+
+**The rule: the page draws from these fields and decides nothing.** `near` (|z| ≥ 1.2 on a `mid`
+row) is display-only. `checks` repeats the grade's own inputs, and five of five is not `high`.
+
+**Nothing that existed moved.** 53,280 readings (9 saved Yahoo responses, 25 seeded walks, 8
+waves; clocks, ratings, earnings dates and prices varied) were dumped before the first edit and
+compared after the last code change, new keys stripped: 53,280 byte-identical, 0 different,
+every state covered. The one intended change, a `plan` on `near` rows, was set aside on 2,510.
+
+**Reward to risk is back on the card (Amber, 2026-12-31, "for now", reversing the 2026-12-18
+decision).** `plan.rrMid` had never stopped shipping, so this is a display decision with no code
+change: it stays at two decimals, the page rounds to one, and it stays out of the grade.
+
+**Size**, uncompressed JSON on the fixtures: added per row 789 (`breaking`), 792 (`mid`), 813
+(`not_channel`), 1,240 (`at_rail`), 1,263 (`turn_confirmed`), 1,466 (`near`, plan included).
+Forty-one mixed rows: 40,283 → 83,881 bytes, +43,598. Stored scan rows: +1,263 each. Prices near
+100 are assumed; a four-digit price costs a byte or so more per close.
+
+**Not a defect, but easy to misread:** `plan.extended` means "inside the rail", and on a `near`
+row that is true whether or not the price ever reached it.
 
 ---
 

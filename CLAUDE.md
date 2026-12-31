@@ -325,10 +325,10 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 of saved Yahoo chart responses it also prints each one's full block.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 75 /
-144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 763 / 348 / 146** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 763 / 511 / 153** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan / channel / chanscan — **4,176** (chanscan 131 → 146 on 2026-12-28 with the cap raised to 1000: the main world sits at CAP + 320 and every cap figure is read from `CHANSCAN_MAX_NAMES` in worker.js's source, plus §14, a 760-name universe below the cap, one exactly at it and one past it; sweep-universe 67 → 75 on 2026-12-28, §6–§7 rewritten for the server-first watchlist bootstrap, offline, so its floor IS its fixed count; channel 307 → 312 on 2026-12-24 with BARFIX `dropReasons` on the no-close cases, → 348 with §9, BARFIX through the real batch handler; chanscan 122 → 131 with §13, BARFIX in the scan; plan → 641 on 2026-12-23 with the null-session gap rule (b8da174, which left this list at 603) → 712 on 2026-12-24 with the BARFIX helper, §31, and → 763 the same day with the plan engine on a rebuilt bar, §32; chanscan 83 new on 2026-12-19, → 86 the same day with the 4-day walk-back, → 95 with the first-run evidence fields, → 115 with the manual run and → 122 when its cutoff moved to 2:00pm PT, offline on a fixed clock, so its floor IS its fixed count; channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
+printtape / postopen / plan / channel / chanscan — **4,346** (channel 348 → 511 and chanscan 146 → 153 on 2026-12-31 with the Channels board's fields, §10–§15 and the stored rows, offline; chanscan 131 → 146 on 2026-12-28 with the cap raised to 1000: the main world sits at CAP + 320 and every cap figure is read from `CHANSCAN_MAX_NAMES` in worker.js's source, plus §14, a 760-name universe below the cap, one exactly at it and one past it; sweep-universe 67 → 75 on 2026-12-28, §6–§7 rewritten for the server-first watchlist bootstrap, offline, so its floor IS its fixed count; channel 307 → 312 on 2026-12-24 with BARFIX `dropReasons` on the no-close cases, → 348 with §9, BARFIX through the real batch handler; chanscan 122 → 131 with §13, BARFIX in the scan; plan → 641 on 2026-12-23 with the null-session gap rule (b8da174, which left this list at 603) → 712 on 2026-12-24 with the BARFIX helper, §31, and → 763 the same day with the plan engine on a rebuilt bar, §32; chanscan 83 new on 2026-12-19, → 86 the same day with the 4-day walk-back, → 95 with the first-run evidence fields, → 115 with the manual run and → 122 when its cutoff moved to 2:00pm PT, offline on a fixed clock, so its floor IS its fixed count; channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
 80 → 108 → 111 → 113 → 116 the same day, its new §8 importing the default export to drive the real batch
 and analysis handlers; the last full run that day observed 3,584 with 3 failing, all
@@ -775,7 +775,25 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
   and no turn can be confirmed, even at the rail.
 - **Reward:risk is information and grades nothing.** Its 2.0 minimum was deleted 2026-12-17:
   from inside the void level at the rail the far figure is always at least 3.5. The grade
-  asks instead whether the live price is beyond `plan.voidClose`.
+  asks instead whether the live price is beyond `plan.voidClose`. **It is SHOWN on the card
+  again (my decision 2026-12-31, for now, reversing 2026-12-18)**: `plan.rrMid` ships at two
+  decimals, as it always did, and the page rounds it to one. It stays out of the grade.
+- **THE CHANNELS BOARD'S FIELDS (2026-12-31): THE PAGE DRAWS FROM THESE AND DECIDES
+  NOTHING.** On every non-null block; none is an input to a state, grade, queue or the
+  scanner's kept set. A block without them came from an older Worker or an older scan record.
+  - `series` `{dates, closes, x}` + `evalX`: the `regBars` bars the line was fitted on, oldest
+    first; the line at a bar is `mid + slopePerBar * (x - evalX)`. Rebuilt bars are in it,
+    dropped ones absent; no highs, lows, volume or forming bar. **Draw the rails from `rails`**:
+    redrawn from the rounded `mid` and `sigma` they can sit a cent or so off.
+  - `near` `lower`|`upper`|null: a `mid` row at |z| ≥ `CHANNEL_NEAR_Z` (`nearZ`),
+    **display-only**. It ships the same `plan` an at_rail row on that side does. Its `side` can
+    be `mid`, so read the rail from `near`; its `plan.extended` is always true.
+  - `checks` (at_rail, turn_confirmed and near rows, else null): `at_edge` · `tilt_ok` ·
+    `touched` · `earnings_ok` · `turned`, in that order, `{key, pass, detail}`, with
+    `checksPassed`. Each reads the variable the grade reads. **Five of five is NOT `high`**:
+    that also needs a price inside the void level and an agreeing rating.
+  - `pctToFloor` / `pctToCeiling`: signed percent from the live price to each rail, 1dp, null
+    with `distanceReason`. With no live price the whole block is null instead.
 - **A trade against the tilt cannot grade `high`.** `plan.againstTilt` is true when the
   lower rail of a `falling` channel is bought or the upper rail of a `rising` one sold, and
   false on a flat tilt. Such a turn grades `moderate` with a `tilt` entry naming the tilt
@@ -794,7 +812,7 @@ sits in it, and whether it has turned. `channelRead()` is pure: the clock is pas
   `_VOID_Z` · `_ADX_MAX` · `_MIN_WIDTH_ATR` · `_TREND_DRIFT` · `_FLAT_DRIFT` ·
   `_MIN_TOUCHES` · `_HIGH_MIN_TOUCHES` · `_TURN_ZONE_Z` · `_TURN_LOOKBACK` · `_EARNINGS_VETO_DAYS` ·
   `_BREAK_VOL_MULT` · `_PERIOD` · `_BAND_BARS` · `_RSI_LOW` · `_STOCH_LOW` · `_CCI_ABS` ·
-  `_MIN_VOTES` · `_MIN_BARS`; values in `worker.js`.
+  `_MIN_VOTES` · `_MIN_BARS` · `_NEAR_Z` (display-only); values in `worker.js`.
 - **THE INDICATOR SETTINGS ARE THE CHARTS' (decision 2026-12-18)**: slow stochastic (14-bar
   %K smoothed over 3, %D a further 3), CCI 14, MACD 9/21/9. ATR, ADX and RSI stay 14, and the
   RSI cut-offs stay 35/65. Before that they were fast %K(14)/%D 3, CCI 20 and MACD 12/26/9.
