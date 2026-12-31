@@ -2941,16 +2941,42 @@ function channelRead(bars, livePrice, ctx = {}, params = null) {
   }
 
   const call = state === 'turn_confirmed' ? (dir > 0 ? 'BUY' : 'SELL') : null;
+  // Read by the grade AND by `checks` below, so the two cannot disagree.
+  const blocking = vetoes.filter(v => v.kind !== 'news');
+  const enoughTouches = touchCount >= P.highMinTouches;
   let confidence = null, confidenceMissing = null;
   if (call) {
-    confidenceMissing = vetoes.filter(v => v.kind !== 'news').map(v => ({ kind: v.kind, detail: v.detail }));
-    if (touchCount < P.highMinTouches) confidenceMissing.push({ kind: 'touches', detail: `${touchCount} distinct rail touches, under ${P.highMinTouches}` });
+    confidenceMissing = blocking.map(v => ({ kind: v.kind, detail: v.detail }));
+    if (!enoughTouches) confidenceMissing.push({ kind: 'touches', detail: `${touchCount} distinct rail touches, under ${P.highMinTouches}` });
     if (plan.againstTilt) confidenceMissing.push({ kind: 'tilt',
       detail: `trade is against the channel's tilt (${tilt}); the midline target moves ${slopePerBar} per bar` });
     if ((livePrice - plan.voidClose) * dir < 0) confidenceMissing.push({ kind: 'void', detail: 'price beyond the void level' });
     if (rating !== call) confidenceMissing.push({ kind: 'verdict',
       detail: rating == null ? 'no rating under 48 hours old' : `the rating is ${rating}, not ${call}` });
     confidence = confidenceMissing.length ? 'moderate' : 'high';
+  }
+
+  /* THE BOARD'S FIVE CHECKS (2026-12-31), in this fixed order, on at_rail, turn_confirmed
+     and `near` rows. A display of what the grade already decided, never an input to it.
+     NOT the grade: 'high' also needs a price inside the void level and an agreeing
+     rating, so five of five can still be moderate. */
+  let checks = null;
+  if (plan) {
+    const earnings = blocking.find(v => v.kind === 'earnings');
+    checks = [
+      { key: 'at_edge', pass: atRail, detail: state === 'at_rail' ? `price is ${z}σ from the midline, at or past the ${side} rail (${P.railZ}σ)`
+        : atRail ? `the turn off the ${side} rail is confirmed; price is ${z}σ from the midline`
+        : `price is ${z}σ from the midline, near the ${near} rail (${P.railZ}σ) but not at it` },
+      { key: 'tilt_ok', pass: !plan.againstTilt, detail: plan.againstTilt
+        ? `against the channel's tilt (${tilt}); the midline target moves ${slopePerBar} per bar` : `the channel's tilt is ${tilt}, not against the trade` },
+      { key: 'touched', pass: enoughTouches, detail: `${touchCount} distinct rail touches, ${enoughTouches ? 'at least' : 'under'} ${P.highMinTouches}` },
+      { key: 'earnings_ok', pass: !earnings, detail: earnings ? earnings.detail
+        : daysToEarnings == null ? 'a fund reports no earnings'
+        : daysToEarnings < 0 ? 'the earnings date on file has passed'
+        : `earnings in ${daysToEarnings} days, outside ${P.earningsVetoDays}` },
+      { key: 'turned', pass: confirmed, detail: stretch.count == null ? 'no recent close at the rail, so no turn can be confirmed'
+        : `${stretch.count} of 3 stretch readings and ${signals.length} of 3 turn signals; each needs ${P.minVotes}` },
+    ];
   }
 
   return { channelReason: null, channel: {
@@ -2974,7 +3000,7 @@ function channelRead(bars, livePrice, ctx = {}, params = null) {
        Fit window only: no highs, lows, volume or forming bar. */
     series: { dates: win.map(b => b.iso), closes: win.map(b => r2(b.close)), x: win.map((_, i) => i) },
     evalX: sw.swingEvalX,
-    near,
+    near, checks, checksPassed: checks && checks.filter(c => c.pass).length,
   } };
 }
 

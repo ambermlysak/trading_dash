@@ -30,6 +30,7 @@
  *  10. `series` and `evalX`: the fit window, and the line redrawn from the shipped numbers.
  *  11. `near`: its two edges, the gate, and that nothing else moves with it off.
  *  12. The plan on `near` rows equals the at_rail plan on that side.
+ *  13. `checks`: each pass against the grade's input, High implies five, five does not imply High.
  *
  * BLIND SPOTS:
  *   - §8 stubs Yahoo and KV. It proves the handler's wiring, not a deployed one.
@@ -843,6 +844,51 @@ for (const [name, b, d] of [['lower', F.range, 1], ['upper', mirror(F.range), -1
   row('  extended, and by how much', `${p.extended}/${p.extendedPct}`, `true/${r2((px - L(-1.5 * d)) * d / px * 100)}`);
 }
 row('mid but not near: still no plan', read(F.range, -1.19).channel.plan, null);
+console.log('\n§13 checks: five entries, each read from the grade\'s own input');
+{
+  const ORDER = 'at_edge,tilt_ok,touched,earnings_ok,turned';
+  const lean = (b, k) => b.map((x, i) => ({ ...x, high: x.high + k * i, low: x.low + k * i, close: x.close + k * i }));
+  /* What each entry must equal, from the block's OTHER shipped fields. */
+  const expected = c => [c.state === 'at_rail' || c.state === 'turn_confirmed', c.plan?.againstTilt === false,
+    c.touches.lower + c.touches.upper >= 3, !c.vetoes.some(v => v.kind === 'earnings'), c.turn.confirmed].join();
+  const flags = c => c.checks?.map(x => x.pass).join() ?? null;
+  const pool = [...ALL, ['falling', lean(F.turn, -0.2)], ['rising', lean(mk(tail(50, 4, 3, 0.8, 86)), 0.7)]];
+  for (const [name, b] of pool) for (const [lbl, x, z] of [['at −1.7', b, -1.7], ['at −1.3', b, -1.3], ['mirror at +1.3', mirror(b), 1.3]]) {
+    const c = read(x, z).channel, on = c.state === 'at_rail' || c.state === 'turn_confirmed' || c.near != null;
+    row(`${name} ${lbl}: ${c.state}${c.near ? `, near ${c.near}` : ''}`, `${flags(c)}/${c.checksPassed}`,
+      on ? `${expected(c)}/${expected(c).split(',').filter(v => v === 'true').length}` : 'null/null');
+  }
+  // The sweep: agreement on every row, and the grade against the checks.
+  let n = 0, agree = 0, high = 0, highFive = 0, five = 0, missAgree = 0, graded = 0, shape = 0;
+  for (const [, b0] of pool) for (const b of [b0, mirror(b0)]) for (let z = -2.8; z <= 2.8; z += 0.1)
+    for (const [rating, daysToEarnings, quoteType] of [['BUY', 60, null], ['SELL', 60, null], ['BUY', 5, null], ['SELL', null, 'EQUITY'], ['BUY', null, 'ETF'], [null, -3, null]]) {
+      const c = W.channelRead(b, at(b, z), { ...CTX, rating, daysToEarnings, quoteType }).channel;
+      if (!c.checks) continue;
+      n++; if (flags(c) === expected(c)) agree++;
+      if (c.checks.map(x => x.key).join() === ORDER && c.checks.every(x => Object.keys(x).join() === 'key,pass,detail' && typeof x.pass === 'boolean' && x.detail)) shape++;
+      if (c.checksPassed === 5) five++;
+      if (c.confidence === 'high') { high++; if (c.checksPassed === 5) highFive++; }
+      if (c.confidence) { graded++; const m = kinds(c.confidenceMissing).split(','), p = Object.fromEntries(c.checks.map(x => [x.key, x.pass]));
+        if (p.touched === !m.includes('touches') && p.tilt_ok === !m.includes('tilt') && p.earnings_ok === !m.includes('earnings') && p.at_edge && p.turned) missAgree++; }
+    }
+  console.log(`     ${n} rows with checks · graded ${graded} · high ${high} · five of five ${five}`);
+  row('every pass equals the grade\'s own input', `${agree}/${n}`, `${n}/${n}`);
+  row('fixed order, { key, pass, detail }, never empty', `${shape}/${n}`, `${n}/${n}`);
+  row('on graded rows, a failed check is exactly a confidenceMissing entry', `${missAgree}/${graded}`, `${graded}/${graded}`);
+  row('every High row passes all five', `${highFive}/${high}`, `${high}/${high}`);
+  row('  and the sweep reached High rows and rows with checks', `${high > 0}/${n > 0}`, 'true/true');
+  const five5 = (label, ctx, z, want) => { const c = read(F.turn, z, ctx).channel; row(label, `${c.checksPassed}/${c.confidence}/[${kinds(c.confidenceMissing)}]`, want); };
+  five5('5 of 5 and rated BUY: high', { rating: 'BUY' }, -1.7, '5/high/[]');
+  five5('5 of 5 and rated SELL: NOT high', { rating: 'SELL' }, -1.7, '5/moderate/[verdict]');
+  five5('5 of 5 and no rating: NOT high', {}, -1.7, '5/moderate/[verdict]');
+  five5('5 of 5 past the void level: NOT high', { rating: 'BUY' }, -2.7, '5/moderate/[void]');
+  const pass = (ctx) => { const x = read(F.turn, -1.7, ctx).channel.checks[3]; return `${x.pass}: ${x.detail}`; };
+  row('ETF with no earnings date passes', pass({ daysToEarnings: null, quoteType: 'ETF' }), 'true: a fund reports no earnings');
+  row('stock with no earnings date fails', pass({ daysToEarnings: null, quoteType: 'EQUITY' }), 'false: no earnings date available, so the earnings veto could not be tested');
+  row('14 days fails / 15 passes', `${pass({ daysToEarnings: 14 })} / ${pass({ daysToEarnings: 15 })}`, 'false: earnings in 14 days, within 14 / true: earnings in 15 days, outside 14');
+  row('a past date passes', pass({ daysToEarnings: -3 }), 'true: the earnings date on file has passed');
+  for (const x of [read(F.turn, -1.7), read(F.range, -1.3)]) for (const k of x.channel.checks) console.log(`     ${k.key} ${k.pass}: ${k.detail}`);
+}
 globalThis.fetch = realFetch;
 
 if (process.argv[2] && process.argv[3] === '--old-vs-new') {
@@ -885,4 +931,4 @@ if (process.argv[2] && process.argv[3] === '--old-vs-new') {
 }
 
 /* Offline on fixed inputs, so the floor IS the fixed count. §9 prints and adds none. */
-process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 456 }));
+process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 502 }));
