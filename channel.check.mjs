@@ -27,6 +27,8 @@
  *      every refusal dropped with its reason, the volume average, zero extra fetches and
  *      byte-identical output with no empty entry, and the cost at 15 symbols.
  *
+ *  10. `series` and `evalX`: the fit window, and the line redrawn from the shipped numbers.
+ *
  * BLIND SPOTS:
  *   - §8 stubs Yahoo and KV. It proves the handler's wiring, not a deployed one.
  *   - Saved responses exercise `channelRead` on live bars, not the batch path, and
@@ -766,6 +768,41 @@ console.log('\n§9  BARFIX ON THE REAL BATCH HANDLER: the 2026-12-22 all-null en
     row('  every row rebuilt, channel.z === swingZ', names.every(s => each.S[s].channel?.repairedBars?.length === 1 && each.S[s].channel.z === each.S[s].swingZ), true);
   }
 }
+
+/* ── What the Channels board draws from (2026-12-31) ──────────────────────── */
+const ALL = Object.entries(F).filter(([n]) => n !== 'short');
+console.log('\n§10 SERIES AND evalX: the bars the line was fitted on');
+{
+  const seriesRow = (label, b, r, evalX) => {
+    const c = r.channel, s = c.series, f = fit(b), L = x => f.c + f.m * x;
+    const line = x => c.mid + c.slopePerBar * (x - c.evalX);
+    console.log(`     ${label}: ${c.state} · ${s.dates[0]} … ${s.dates.at(-1)} · evalX ${c.evalX} · line at x=29 ${line(29).toFixed(4)} against ${L(29).toFixed(4)}`);
+    row(`${label}: three arrays of regBars; x 0…29; asOf last; evalX`, `${s.dates.length}/${s.closes.length}/${s.x.join()}/${s.dates.at(-1) === c.asOf}/${c.evalX}`,
+      `30/30/${Array.from({ length: 30 }, (_, i) => i).join()}/true/${evalX}`);
+    row('  dates strictly increasing', s.dates.every((d, i) => !i || d > s.dates[i - 1]), true);
+    row('  dates and closes are the last 30 bars\'', JSON.stringify([s.dates, s.closes]), JSON.stringify([b.slice(-30).map(x => x.iso), b.slice(-30).map(x => r2(x.close))]));
+    row('  line at the last bar, from the shipped numbers', line(29), L(29), 0.01);
+    row('  line at evalX', line(c.evalX), L(evalX), 0.01);
+    row('  lower rail = line at evalX − railZ·σ', c.rails.lower, line(c.evalX) - 1.5 * c.sigma, 0.01 + 1e-9);
+    row('  upper rail = line at evalX + railZ·σ', c.rails.upper, line(c.evalX) + 1.5 * c.sigma, 0.01 + 1e-9);
+  };
+  for (const [name, b] of ALL) seriesRow(name, b, read(b, -1.7), 30);
+  { const b = F.range, today = b.at(-1).iso;
+    seriesRow('settled today: read at the last bar', b, W.channelRead(b, 101, { ...CTX, today, etHour: 17 }), 29);
+    seriesRow('forming today: the bar is not in the series', b.slice(0, -1), W.channelRead(b, 101, { ...CTX, today, etHour: 10 }), 30); }
+  row('evalX is the swing column\'s swingEvalX', ALL.every(([, b]) => read(b, -1.7).channel.evalX === swingOf(b, -1.7).swingEvalX), true);
+  row('series keys: no highs, lows or volume', Object.keys(read(F.range).channel.series).join(), 'dates,closes,x');
+  row('a not_channel row ships it', `${read(F.uptrend).channel.state}/${read(F.uptrend).channel.series.dates.length}`, 'not_channel/30');
+  row('a null channel does not', read(F.short).channel, null);
+  // Dropped: absent, and the window reaches one session further back.
+  const gapDate = F.range.at(-10).iso, holed = F.range.map(x => x.iso === gapDate ? { ...x, close: null } : x);
+  const h = W.channelRead(holed, 100, CTX).channel;
+  row('dropped bar: absent, length still 30, starts one bar earlier', `${h.series.dates.includes(gapDate)}/${h.series.dates.length}/${h.series.dates[0]}`, `false/30/${F.range.at(-31).iso}`);
+  // Rebuilt: present at its rebuilt close.
+  const reb = F.range.map(x => x.iso === gapDate ? { ...x, close: 101.234, volume: null } : x);
+  const g = W.channelRead(reb, 100, { ...CTX, barfix: { rebuilt: [{ d: gapDate, provenance: { date: gapDate } }], failed: [] } }).channel;
+  row('rebuilt bar: present at its rebuilt close, length 30', `${g.series.closes[g.series.dates.indexOf(gapDate)]}/${g.series.dates.length}/${g.repairedBars.length}`, '101.23/30/1');
+}
 globalThis.fetch = realFetch;
 
 if (process.argv[2] && process.argv[3] === '--old-vs-new') {
@@ -808,4 +845,4 @@ if (process.argv[2] && process.argv[3] === '--old-vs-new') {
 }
 
 /* Offline on fixed inputs, so the floor IS the fixed count. §9 prints and adds none. */
-process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 348 }));
+process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 431 }));

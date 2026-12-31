@@ -2959,6 +2959,11 @@ function channelRead(bars, livePrice, ctx = {}, params = null) {
     // The default rule ships `{ confirmed, signals }` only; a research rule names itself.
     turn: P.turnRule === 'two-of-three' ? { confirmed, signals } : { confirmed, signals, rule: P.turnRule, priorBarBreak },
     breaking, vetoes, plan, asOf: sw.swingAsOf, bars: done.length, droppedNoClose, dropReasons, repairedBars,
+    /* FOR DRAWING (2026-12-31): the bars the line was fitted on, oldest first, and the x
+       the line is read at. The fitted line at a bar is mid + slopePerBar * (x - evalX).
+       Fit window only: no highs, lows, volume or forming bar. */
+    series: { dates: win.map(b => b.iso), closes: win.map(b => r2(b.close)), x: win.map((_, i) => i) },
+    evalX: sw.swingEvalX,
   } };
 }
 
