@@ -2979,6 +2979,13 @@ function channelRead(bars, livePrice, ctx = {}, params = null) {
     ];
   }
 
+  /* Signed percent from the live price to each PRINTED rail: negative is below the price.
+     No live price at all never gets here (the block is null, "no live price"). */
+  const rails = { upper: level(P.railZ), lower: level(-P.railZ) };
+  const distanceReason = !pass ? 'the gate failed, so there is no channel to measure to'
+    : livePrice > 0 ? null : `the live price ${livePrice} is not positive`;
+  const pctTo = lvl => distanceReason ? null : Math.round((lvl - livePrice) / livePrice * 1000) / 10;
+
   return { channelReason: null, channel: {
     state, side, call, confidence, confidenceMissing,
     // Opposite to the rail the price is AT; on a non-channel or a break there is no rail to oppose.
@@ -2987,7 +2994,7 @@ function channelRead(bars, livePrice, ctx = {}, params = null) {
     z, mid: r2(mid), sigma: r2(sigma), slopePerBar,
     tilt,
     widthPct: r2(width / mid * 100), widthAtr,
-    rails: { upper: level(P.railZ), lower: level(-P.railZ) },
+    rails,
     touches,
     gate: { pass, adx, drift, reasons },
     bollinger: { pctB: r2(raw.Bollinger) },
@@ -3001,6 +3008,7 @@ function channelRead(bars, livePrice, ctx = {}, params = null) {
     series: { dates: win.map(b => b.iso), closes: win.map(b => r2(b.close)), x: win.map((_, i) => i) },
     evalX: sw.swingEvalX,
     near, checks, checksPassed: checks && checks.filter(c => c.pass).length,
+    pctToFloor: pctTo(rails.lower), pctToCeiling: pctTo(rails.upper), distanceReason,
   } };
 }
 

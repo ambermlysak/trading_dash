@@ -31,6 +31,7 @@
  *  11. `near`: its two edges, the gate, and that nothing else moves with it off.
  *  12. The plan on `near` rows equals the at_rail plan on that side.
  *  13. `checks`: each pass against the grade's input, High implies five, five does not imply High.
+ *  14. The distances to the rails, and rrMid, against figures worked by hand.
  *
  * BLIND SPOTS:
  *   - §8 stubs Yahoo and KV. It proves the handler's wiring, not a deployed one.
@@ -889,6 +890,26 @@ console.log('\n§13 checks: five entries, each read from the grade\'s own input'
   row('a past date passes', pass({ daysToEarnings: -3 }), 'true: the earnings date on file has passed');
   for (const x of [read(F.turn, -1.7), read(F.range, -1.3)]) for (const k of x.channel.checks) console.log(`     ${k.key} ${k.pass}: ${k.detail}`);
 }
+console.log('\n§14 DISTANCES TO THE RAILS, AND rrMid, worked by hand');
+{
+  /* F.range, line read at x = 30: rails 95.45 / 104.04, midline 99.74, void 92.58 (§4's
+     second regression gives the same). Its mirror: 95.96 / 104.55, 100.26, 107.42.
+       94.50        floor 0.95/94.50 = 1.005    ceiling 9.54/94.50 = 10.095   rr 5.24/1.92 = 2.729
+       96.00        floor −0.55/96.00 = −0.573  ceiling 8.04/96.00 = 8.375    rr 3.74/3.42 = 1.094
+       105, mirror  floor −9.04/105 = −8.610    ceiling −0.45/105 = −0.429    rr 4.74/2.42 = 1.959 */
+  const seen = (b, px) => { const c = W.channelRead(b, px, CTX).channel;
+    return `${c.state}/${c.near}/${c.rails.lower}/${c.rails.upper}/${c.pctToFloor}/${c.pctToCeiling}/${c.plan?.rrMid ?? null}/${c.distanceReason}`; };
+  row('94.50, past the lower rail', seen(F.range, 94.5), 'at_rail/null/95.45/104.04/1/10.1/2.73/null');
+  row('96.00, near the lower rail', seen(F.range, 96), 'mid/lower/95.45/104.04/-0.6/8.4/1.09/null');
+  row('105.00 on the mirror, past the upper rail', seen(mirror(F.range), 105), 'at_rail/null/95.96/104.55/-8.6/-0.4/1.96/null');
+  row('97.00, mid-channel: distances, no plan', seen(F.range, 97), 'mid/null/95.45/104.04/-1.6/7.3/null/null');
+  const up = read(F.uptrend).channel;
+  row('gate failed: both null, with a reason', `${up.pctToFloor}/${up.pctToCeiling}/${up.distanceReason}`, 'null/null/the gate failed, so there is no channel to measure to');
+  const zero = W.channelRead(F.range, 0, CTX).channel;
+  row('a price of 0: both null, with a reason, never Infinity', `${zero.pctToFloor}/${zero.pctToCeiling}/${zero.distanceReason}`, 'null/null/the live price 0 is not positive');
+  const none = W.channelRead(F.range, null, CTX);
+  row('no live price: the block itself is null, and says so', `${none.channel}/${none.channelReason}`, 'null/no live price');
+}
 globalThis.fetch = realFetch;
 
 if (process.argv[2] && process.argv[3] === '--old-vs-new') {
@@ -931,4 +952,4 @@ if (process.argv[2] && process.argv[3] === '--old-vs-new') {
 }
 
 /* Offline on fixed inputs, so the floor IS the fixed count. §9 prints and adds none. */
-process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 502 }));
+process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 509 }));
