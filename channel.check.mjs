@@ -28,6 +28,7 @@
  *      byte-identical output with no empty entry, and the cost at 15 symbols.
  *
  *  10. `series` and `evalX`: the fit window, and the line redrawn from the shipped numbers.
+ *  11. `near`: its two edges, the gate, and that nothing else moves with it off.
  *
  * BLIND SPOTS:
  *   - §8 stubs Yahoo and KV. It proves the handler's wiring, not a deployed one.
@@ -566,7 +567,7 @@ console.log('\n§8  THE REAL BATCH HANDLER, stubbed I/O');
   const P = { regBars: 30, railZ: 1.5, bandZ: 2, voidZ: 2.5, adxMax: 25, minWidthAtr: 3, trendDrift: 1.5, flatDrift: 0.5,
     minTouches: 2, highMinTouches: 3, turnZoneZ: 1, turnLookback: 3, earningsVetoDays: 14, breakVolMult: 1.5, period: 14, bandBars: 20,
     rsiLow: 35, stochLow: 20, cciAbs: 100, minVotes: 2, minBars: 36,
-    stochMode: 'slow', stochSmooth: 3, stochD: 3, cciPeriod: 14, macdFast: 9, macdSlow: 21, macdSignal: 9, rsiPeriod: 14,
+    stochMode: 'slow', stochSmooth: 3, stochD: 3, cciPeriod: 14, macdFast: 9, macdSlow: 21, macdSignal: 9, rsiPeriod: 14, nearZ: 1.2,
     // BARFIX (2026-12-24), on the same envelope object after the detector's own params.
     barfixMinHourlyBars: 6, barfixTolPct: 0.25, barfixSelfCheckDates: 3, barfixStopBandPct: 2, barfixMaxRange: '3mo' };
   row('envelope channelParams', JSON.stringify(body.channelParams), JSON.stringify(P));
@@ -803,6 +804,31 @@ console.log('\n§10 SERIES AND evalX: the bars the line was fitted on');
   const g = W.channelRead(reb, 100, { ...CTX, barfix: { rebuilt: [{ d: gapDate, provenance: { date: gapDate } }], failed: [] } }).channel;
   row('rebuilt bar: present at its rebuilt close, length 30', `${g.series.closes[g.series.dates.indexOf(gapDate)]}/${g.series.dates.length}/${g.repairedBars.length}`, '101.23/30/1');
 }
+console.log('\n§11 near: display-only, on mid rows whose gate passed');
+/* The new keys, for "nothing else moved" comparisons; a near row's plan is new too. */
+const bareOf = r => JSON.stringify({ ...r, channel: r.channel && { ...r.channel, near: 0, checks: 0, checksPassed: 0, plan: r.channel.near ? 0 : r.channel.plan } });
+{
+  const n = (b, z, ctx) => { const c = read(b, z, ctx).channel; return `${c.z}/${c.state}/${c.near}`; };
+  for (const [z, state, near] of [[1.19, 'mid', false], [1.2, 'mid', true], [1.49, 'mid', true], [1.5, 'at_rail', false]]) {
+    row(`range at −${z}`, n(F.range, -z), `${-z}/${state}/${near ? 'lower' : null}`);
+    row(`  and at +${z}`, n(F.range, z), `${z}/${state}/${near ? 'upper' : null}`);
+  }
+  for (const z of [-1.3, 1.3]) row(`gate failed at ${z}`, n(F.uptrend, z), `${z}/not_channel/null`);
+  row('breaking at −1.3', n(F.break2, -1.3), '-1.3/breaking/null');
+  row('confirmed turn at −1.3 (inside the turn zone)', n(F.turn, -1.3), '-1.3/turn_confirmed/null');
+  /* nearZ 99 switches `near` off through the research argument: every other field must be
+     the same bytes, over every fixture, both mirrors and a sweep of z. */
+  let same = 0, total = 0, on = 0;
+  for (const [, b0] of ALL) for (const b of [b0, mirror(b0)]) for (let z = -2.8; z <= 2.8; z += 0.1) for (const rating of ['BUY', 'SELL', null]) {
+    const px = at(b, z), a = W.channelRead(b, px, { ...CTX, rating }), off = W.channelRead(b, px, { ...CTX, rating }, { nearZ: 99 });
+    total++; if (a.channel.near) on++;
+    if (off.channel.near === null && a.channel.state === off.channel.state && a.channel.confidence === off.channel.confidence
+      && bareOf(a) === bareOf({ ...off, channel: { ...off.channel, plan: a.channel.near ? 0 : off.channel.plan } })) same++;
+  }
+  console.log(`     ${total} readings, near set on ${on}`);
+  row('state, confidence and the rest are byte-identical with near off', `${same}/${total}`, `${total}/${total}`);
+  row('  and the sweep did reach near rows', on > 0, true);
+}
 globalThis.fetch = realFetch;
 
 if (process.argv[2] && process.argv[3] === '--old-vs-new') {
@@ -845,4 +871,4 @@ if (process.argv[2] && process.argv[3] === '--old-vs-new') {
 }
 
 /* Offline on fixed inputs, so the floor IS the fixed count. §9 prints and adds none. */
-process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 431 }));
+process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 445 }));

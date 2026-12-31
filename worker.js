@@ -2569,6 +2569,9 @@ const CHANNEL_MIN_VOTES          = 2;     // of 3, for both the stretch and the 
    9/21/9 (2026-12-18), so the settings change moved no row into or out of the null
    state on bar count alone. */
 const CHANNEL_MIN_BARS           = 36;
+/* DISPLAY-ONLY (2026-12-31): a `mid` row this close to a rail is shipped as `near` it, so
+   the board can list what is approaching. It decides no state, grade or scanner row. */
+const CHANNEL_NEAR_Z             = 1.2;
 
 const CHANNEL_PARAMS = {
   regBars: CHANNEL_REG_BARS, railZ: CHANNEL_RAIL_Z, bandZ: CHANNEL_BAND_Z, voidZ: CHANNEL_VOID_Z,
@@ -2582,6 +2585,7 @@ const CHANNEL_PARAMS = {
   stochMode: CHANNEL_STOCH_MODE, stochSmooth: CHANNEL_STOCH_SMOOTH, stochD: CHANNEL_STOCH_D,
   cciPeriod: CHANNEL_CCI_PERIOD, macdFast: CHANNEL_MACD_FAST, macdSlow: CHANNEL_MACD_SLOW,
   macdSignal: CHANNEL_MACD_SIGNAL, rsiPeriod: CHANNEL_PERIOD,
+  nearZ: CHANNEL_NEAR_Z,      // display-only
 };
 
 /* RESEARCH ONLY: the optional 4th argument to `channelRead`. The batch handler passes
@@ -2908,6 +2912,8 @@ function channelRead(bars, livePrice, ctx = {}, params = null) {
   const breaking = channelBreaking(zs, done, P);
   const state = !pass ? 'not_channel' : breaking.fired ? 'breaking' : confirmed ? 'turn_confirmed' : priceAtRail ? 'at_rail' : 'mid';
   const atRail = state === 'at_rail' || state === 'turn_confirmed';
+  // Display-only, read off the finished state: 'mid' already means the gate passed.
+  const near = state !== 'mid' ? null : z <= -P.nearZ ? 'lower' : z >= P.nearZ ? 'upper' : null;
 
   // Reward:risk is taken from the PRINTED levels, so a reader can reproduce it. It is
   // information: it grades nothing.
@@ -2964,6 +2970,7 @@ function channelRead(bars, livePrice, ctx = {}, params = null) {
        Fit window only: no highs, lows, volume or forming bar. */
     series: { dates: win.map(b => b.iso), closes: win.map(b => r2(b.close)), x: win.map((_, i) => i) },
     evalX: sw.swingEvalX,
+    near,
   } };
 }
 
