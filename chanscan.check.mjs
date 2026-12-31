@@ -361,6 +361,19 @@ console.log('\n§6  THE RECORD AND THE STAMP');
   row('wall time recorded: wallMs = finishedAt − ranAt, a whole number ≥ 0',
       Number.isInteger(wallMs) && wallMs >= 0 && Date.parse(finishedAt) - Date.parse(ranAt) === wallMs, true);
 
+  // The Channels board's fields (2026-12-31), as STORED: the record is what the page reads.
+  const kept = JSON.parse(env1.store.get(`chanscan:${TODAY}`)).rows.map(r => r.channel);
+  const KEYS = ['series', 'evalX', 'near', 'checks', 'checksPassed', 'pctToFloor', 'pctToCeiling', 'distanceReason'];
+  row('stored rows carry every new key', `${kept.filter(c => KEYS.every(k => k in c)).length}/${kept.length}`, `${kept.length}/${kept.length}`);
+  row('  series is the 30-bar fit window, ending at asOf', kept.every(c => c.series.dates.length === 30 && c.series.closes.length === 30 && c.series.x.length === 30 && c.series.dates.at(-1) === c.asOf), true);
+  row('  near is null on every kept row (none is mid)', kept.every(c => c.near === null), true);
+  row('  at_edge and turned pass on every kept row', kept.every(c => c.checks[0].key === 'at_edge' && c.checks[0].pass && c.checks[4].key === 'turned' && c.checks[4].pass), true);
+  row('  earnings_ok follows the re-grade: no earnings veto, no failure', kept.every(c => c.checks[3].pass === !c.vetoes.some(v => v.kind === 'earnings')), true);
+  row('    and both answers occur', [...new Set(kept.map(c => c.checks[3].pass))].sort(), [false, true]);
+  row('  both distances and rrMid are numbers, or rrReason says why', kept.every(c => Number.isFinite(c.pctToFloor) && Number.isFinite(c.pctToCeiling) && (Number.isFinite(c.plan.rrMid) || !!c.plan.rrReason)), true);
+  const size = x => Buffer.byteLength(JSON.stringify(x)), old = kept.map(c => { const o = { ...c }; for (const k of KEYS) delete o[k]; return o; });
+  console.log(`     ${kept.length} kept rows: channel blocks ${size(old)} → ${size(kept)} bytes, added ${Math.round((size(kept) - size(old)) / kept.length)} per row`);
+
   /* The `ran:` line is the log half of the first-run evidence: one fresh run in its
      own KV, console.log captured for its length only. */
   install(W1);
@@ -645,4 +658,4 @@ console.log(`\n§14 THE CAP FROM THE WORKER (${CAP}): below it, at it, one past 
 }
 
 globalThis.fetch = realFetch;
-process.exit(reportVerdict({ label: 'channel scan', comparisons: t.comparisons, failures: t.failures, minComparisons: 146 }));
+process.exit(reportVerdict({ label: 'channel scan', comparisons: t.comparisons, failures: t.failures, minComparisons: 153 }));

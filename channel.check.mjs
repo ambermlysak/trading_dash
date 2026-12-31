@@ -32,6 +32,7 @@
  *  12. The plan on `near` rows equals the at_rail plan on that side.
  *  13. `checks`: each pass against the grade's input, High implies five, five does not imply High.
  *  14. The distances to the rails, and rrMid, against figures worked by hand.
+ *  15. The added bytes per row, by state, and for 41 rows.
  *
  * BLIND SPOTS:
  *   - §8 stubs Yahoo and KV. It proves the handler's wiring, not a deployed one.
@@ -42,6 +43,7 @@
  */
 import fs from 'fs';
 import path from 'path';
+import { gzipSync } from 'zlib';
 import { tally, record, reportVerdict } from './check-harness.mjs';
 
 /* Installed before the import: INSTR captures globalThis.fetch at module load. */
@@ -910,6 +912,24 @@ console.log('\n§14 DISTANCES TO THE RAILS, AND rrMid, worked by hand');
   const none = W.channelRead(F.range, null, CTX);
   row('no live price: the block itself is null, and says so', `${none.channel}/${none.channelReason}`, 'null/no live price');
 }
+console.log('\n§15 WHAT THE NEW KEYS COST ON THE WIRE');
+{
+  const NEW = ['series', 'evalX', 'near', 'checks', 'checksPassed', 'pctToFloor', 'pctToCeiling', 'distanceReason'];
+  const bytes = x => Buffer.byteLength(JSON.stringify(x));
+  const bare = c => { const o = { ...c }; for (const k of NEW) delete o[k]; if (c.near) o.plan = null; return o; };
+  const by = {}, blocks = [];
+  for (const [, b0] of ALL) for (const b of [b0, mirror(b0)]) for (const z of [-1.7, -1.3, 0.3, 1.3]) {
+    const c = read(b, z, { rating: 'BUY' }).channel, k = c.near ? 'mid, near' : c.state;
+    blocks.push(c); (by[k] ??= []).push([bytes(bare(c)), bytes(c)]);
+  }
+  const avg = (a, i) => Math.round(mean(a.map(x => x[i])));
+  for (const [k, a] of Object.entries(by)) console.log(`     ${k.padEnd(15)} n ${String(a.length).padEnd(3)} before ${avg(a, 0)} · after ${avg(a, 1)} · added ${avg(a, 1) - avg(a, 0)} bytes per row`);
+  const rows41 = Array.from({ length: 41 }, (_, i) => blocks[i % blocks.length]), zip = x => gzipSync(JSON.stringify(x)).length;
+  const was = rows41.map(bare);
+  console.log(`     41 rows, all states mixed: ${bytes(was)} → ${bytes(rows41)}, added ${bytes(rows41) - bytes(was)} bytes · gzipped ${zip(was)} → ${zip(rows41)}`);
+  row('every block carries all eight new keys', blocks.every(c => NEW.every(k => k in c)), true);
+  row('41 rows add under 64 KB before compression', bytes(rows41) - bytes(was) < 65536, true);
+}
 globalThis.fetch = realFetch;
 
 if (process.argv[2] && process.argv[3] === '--old-vs-new') {
@@ -952,4 +972,4 @@ if (process.argv[2] && process.argv[3] === '--old-vs-new') {
 }
 
 /* Offline on fixed inputs, so the floor IS the fixed count. §9 prints and adds none. */
-process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 509 }));
+process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 511 }));
