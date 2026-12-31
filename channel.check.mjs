@@ -29,6 +29,7 @@
  *
  *  10. `series` and `evalX`: the fit window, and the line redrawn from the shipped numbers.
  *  11. `near`: its two edges, the gate, and that nothing else moves with it off.
+ *  12. The plan on `near` rows equals the at_rail plan on that side.
  *
  * BLIND SPOTS:
  *   - §8 stubs Yahoo and KV. It proves the handler's wiring, not a deployed one.
@@ -829,6 +830,19 @@ const bareOf = r => JSON.stringify({ ...r, channel: r.channel && { ...r.channel,
   row('state, confidence and the rest are byte-identical with near off', `${same}/${total}`, `${total}/${total}`);
   row('  and the sweep did reach near rows', on > 0, true);
 }
+console.log('\n§12 THE PLAN ON near ROWS: the at_rail plan on that side');
+for (const [name, b, d] of [['lower', F.range, 1], ['upper', mirror(F.range), -1]]) {
+  const px = at(b, -1.3 * d), c = read(b, -1.3 * d).channel, p = c.plan, rail = read(b, -1.6 * d).channel, L = k => r2(at(b, k));
+  console.log(`     ${name}: near ${c.near} · side ${c.side} · plan ${JSON.stringify(p)}`);
+  row(`${name}: near, side mid, plan shipped, no call or grade`, `${c.near}/${c.side}/${p != null}/${c.call}/${c.confidence}`, `${name}/mid/true/null/null`);
+  const fixed = q => JSON.stringify([q.entryLow, q.entryHigh, q.targetMid, q.targetFar, q.voidClose, q.againstTilt, q.targetMidDriftPerBar]);
+  row('  levels and tilt equal the at_rail plan on the same bars', `${rail.state}/${fixed(p) === fixed(rail.plan)}`, 'at_rail/true');
+  row('  levels, from the second regression', `${p.entryLow}/${p.entryHigh}/${p.targetMid}/${p.targetFar}/${p.voidClose}`,
+    (d > 0 ? [L(-2), L(-1.5)] : [L(1.5), L(2)]).concat(L(0), L(2 * d), L(-2.5 * d)).join('/'));
+  row('  rrMid / rrFar / rrReason', `${p.rrMid}/${p.rrFar}/${p.rrReason}`, `${r2((L(0) - px) * d / ((px - L(-2.5 * d)) * d))}/${r2((L(2 * d) - px) * d / ((px - L(-2.5 * d)) * d))}/null`);
+  row('  extended, and by how much', `${p.extended}/${p.extendedPct}`, `true/${r2((px - L(-1.5 * d)) * d / px * 100)}`);
+}
+row('mid but not near: still no plan', read(F.range, -1.19).channel.plan, null);
 globalThis.fetch = realFetch;
 
 if (process.argv[2] && process.argv[3] === '--old-vs-new') {
@@ -871,4 +885,4 @@ if (process.argv[2] && process.argv[3] === '--old-vs-new') {
 }
 
 /* Offline on fixed inputs, so the floor IS the fixed count. §9 prints and adds none. */
-process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 445 }));
+process.exit(reportVerdict({ label: 'channel detector', comparisons: t.comparisons, failures: t.failures, minComparisons: 456 }));

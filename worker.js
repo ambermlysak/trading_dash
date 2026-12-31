@@ -2917,23 +2917,27 @@ function channelRead(bars, livePrice, ctx = {}, params = null) {
 
   // Reward:risk is taken from the PRINTED levels, so a reader can reproduce it. It is
   // information: it grades nothing.
+  /* A `near` row ships the same plan as an at_rail row on that side (2026-12-31). Its
+     `side` can be 'mid' (no recent rail close), so the direction comes from `near`. */
+  const planDir = atRail ? dir : near === 'lower' ? 1 : near === 'upper' ? -1 : 0;
   let plan = null;
-  if (atRail) {
-    const a = level(-dir * P.bandZ), b = level(-dir * P.railZ);
-    const voidClose = level(-dir * P.voidZ), targetMid = level(0), targetFar = level(dir * P.bandZ);
-    const risk = (livePrice - voidClose) * dir;
-    const rr = t => risk > 0 ? r2((t - livePrice) * dir / risk) : null;
+  if (planDir) {
+    const a = level(-planDir * P.bandZ), b = level(-planDir * P.railZ);
+    const voidClose = level(-planDir * P.voidZ), targetMid = level(0), targetFar = level(planDir * P.bandZ);
+    const risk = (livePrice - voidClose) * planDir;
+    const rr = t => risk > 0 ? r2((t - livePrice) * planDir / risk) : null;
     plan = { entryLow: Math.min(a, b), entryHigh: Math.max(a, b), targetMid, targetFar, voidClose,
       rrMid: rr(targetMid), rrFar: rr(targetFar),
       rrReason: risk > 0 ? null : `the live price is at or beyond the void level ${voidClose}`,
-      // Back through the rail already: how far past the entry zone's inner edge.
+      // Back through the rail already: how far past the entry zone's inner edge. On a
+      // `near` row it is always true: the price is inside the rail, reached or not.
       extended: !priceAtRail,
       /* Buying the lower rail of a falling channel, or selling the upper rail of a
          rising one, is a trade against the line itself: the midline target moves
          away by targetMidDriftPerBar every bar it takes to get there. */
-      againstTilt: tilt === (dir > 0 ? 'falling' : 'rising'),
+      againstTilt: tilt === (planDir > 0 ? 'falling' : 'rising'),
       targetMidDriftPerBar: slopePerBar };
-    if (plan.extended) plan.extendedPct = r2((livePrice - b) * dir / livePrice * 100);
+    if (plan.extended) plan.extendedPct = r2((livePrice - b) * planDir / livePrice * 100);
   }
 
   const call = state === 'turn_confirmed' ? (dir > 0 ? 'BUY' : 'SELL') : null;
