@@ -18226,7 +18226,7 @@ async function generateDailySnapshot(env, { force = false } = {}) {
   // Dedup: skip only if a *complete* snapshot was generated in the last 2 hours.
   // A previously-cached empty fallback (Claude failed) must NOT block a retry,
   // otherwise one 6am hiccup leaves the briefing blank until tomorrow.
-  let existingSnapshot = null;
+  let existingSnapshot = null, existingUnreadable = false;
   try {
     existingSnapshot = await env?.REC_LOG?.get('daily:snapshot', 'json');
     const isComplete = existingSnapshot &&
@@ -18235,7 +18235,7 @@ async function generateDailySnapshot(env, { force = false } = {}) {
       console.log('[cron] snapshot fresh, skipping');
       return 'fresh';
     }
-  } catch (_) {}
+  } catch (_) { existingUnreadable = true; }   // unreadable is not absent: no placeholder over it
 
   // NOTE: yesterday's EOD and midday pulse are cleared AFTER the new snapshot is
   // safely written, not here. This block used to delete them up front, before it
@@ -18389,13 +18389,17 @@ Return ONLY valid JSON, no markdown fences.`;
        `dailySlotPtDate`. A slot is now cleared only when it demonstrably belongs
        to an earlier PT day, so a same-day re-run replaces its OWN slot and leaves
        the siblings byte-identical. */
-    await purgeStaleDailySlots(env, todayPt);
+    /* AND ONLY FOR A NEW TRADING DAY (2026-12-31). On a Saturday or a holiday
+       nothing later in the day rewrites the other three, so clearing Friday's left
+       them blank until Monday. A forced closed-day run replaces its own slot only. */
+    if (tradingDayStatus(todayPt, isoDow(todayPt)).open) await purgeStaleDailySlots(env, todayPt);
+    else console.log(`[cron] daily slots ${todayPt} · not a trading day, nothing cleared`);
     return 'written';
   } else {
     const existingComplete = existingSnapshot &&
       ((existingSnapshot.newsCards?.length || 0) > 0 || existingSnapshot.opportunity);
-    if (existingComplete) {
-      console.warn('[cron] headline generation failed — keeping prior complete snapshot');
+    if (existingComplete || existingUnreadable) {
+      console.warn('[cron] headline generation failed — keeping the stored snapshot');
       return 'kept-prior';
     } else {
       // Nothing usable anywhere: write a minimal headline so the page isn't broken,
@@ -18438,20 +18442,23 @@ async function refreshWatchlistAnalyses(env) {
 }
 
 /* ── Cron: end-of-day summary (1:15pm PT, ~15 min after market close) ──
-   ONE Claude call, `daily:eod` only. Returns 'fresh' | 'written' | 'placeholder'. */
+   ONE Claude call, `daily:eod` only. Returns 'fresh' | 'written' | 'kept-prior' |
+   'placeholder'. */
 async function generateEODSummary(env, { force = false } = {}) {
   const mark = instrMark();
   // FRED supplies the statistical-release dates; FOMC comes from the hardcoded table.
   const fredEvents = (await getEconReleases(env)).events;
+  let keepStored = false;   // a complete (or unreadable) record a failure must not replace
   try {
     const existing = await env?.REC_LOG?.get('daily:eod', 'json');
+    keepStored = Boolean(existing?.complete);
     // `complete` is the content term. Without it a placeholder written on a Claude
     // failure satisfied this check for two hours and killed the retry.
     if (!force && existing && existing.complete && Date.now() - existing.ts < BRIEF_FRESH_MS) {
       console.log('[cron] eod fresh, skipping');
       return 'fresh';
     }
-  } catch (_) {}
+  } catch (_) { keepStored = true; }
 
   // Current market snapshot
   let marketLines = '';
@@ -18522,6 +18529,10 @@ If you reference an FOMC meeting or CPI release, use ONLY the macro calendar abo
     console.error('[cron] eod parse failed:', e.message);
     eod = { headline: `Market closed ${dateStr}`, body: 'Market data unavailable.' };
     generated = false;
+  }
+  if (!generated && keepStored) {
+    console.warn('[cron] eod generation FAILED — keeping the stored recap');
+    return 'kept-prior';
   }
 
   /* TWO INDEPENDENT GUARDS, copied from generateDailySnapshot — a placeholder must

@@ -818,8 +818,48 @@ console.log('\n== 13. MANUAL ROUTES - token, closed days, one call each ========
   claudeFails = false;
 }
 
+console.log('\n== 14. A REGENERATION DELETES NOBODY ELSE\'S RECORD ===========================\n');
+{
+  const FRI = '2027-01-08', MON = '2027-01-11';
+  const post = (kv, path) => hit(kv, `/admin/${path}`, { method: 'POST', headers: { Authorization: 'Bearer tok' } });
+  const left = kv => ['daily:postopen', 'daily:midday', 'daily:eod'].filter(k => k in kv.raw).join(',');
+  const ALL = 'daily:postopen,daily:midday,daily:eod';
+
+  // The case that lost Friday's records, by the only route that still reaches it.
+  NOW = at('2027-01-09T09:00:00-08:00');
+  let kv = memKV({ ...base(), ...fullDay(FRI) });
+  let r = await post(kv, 'refresh-daily?force=1');
+  row('forced Saturday briefing: written', r.body.outcome, 'written');
+  row('...Friday\'s three records survive', left(kv), ALL);
+
+  // A new TRADING day still clears them, and only once its own briefing is written.
+  kv = memKV({ ...base(), ...fullDay(FRI) }); claudeFails = true;
+  await tick(kv, `${MON}T06:00:00-08:00`);
+  row('Monday 06:00, briefing failed: nothing cleared', left(kv), ALL);
+  claudeFails = false;
+  await tick(kv, `${MON}T06:15:00-08:00`);
+  row('Monday 06:15, briefing written: Friday cleared', left(kv), '');
+
+  // A failed re-run may not replace a real record with a placeholder.
+  NOW = at(`${FRI}T16:00:00-08:00`);
+  kv = memKV({ ...base(), ...fullDay(FRI) }); claudeFails = true;
+  const was = kv.raw['daily:eod'];
+  r = await post(kv, 'refresh-eod');
+  row('failed close recap re-run: outcome', r.body.outcome, 'kept-prior');
+  row('...the real recap is byte-identical', kv.raw['daily:eod'] === was, true);
+  claudeFails = false;
+
+  // An unreadable briefing is not an absent one: no placeholder over it.
+  kv = memKV({ ...base(), ...fullDay(FRI) }); claudeFails = true;
+  const brief = kv.raw['daily:snapshot'];
+  kv.failGet.add('daily:snapshot'); kv.failGet.add('daily:eod');
+  await post(kv, 'refresh-daily'); await post(kv, 'refresh-eod');
+  row('unreadable records, failed runs: both survive', `${kv.raw['daily:snapshot'] === brief}/${kv.raw['daily:eod'] === was}`, 'true/true');
+  claudeFails = false;
+}
+
 globalThis.Date = RealDate; globalThis.fetch = realFetch; globalThis.setTimeout = realTimeout;
 
 process.exit(reportVerdict({
-  label: 'daily slot merge', comparisons: t.comparisons, failures: t.failures, minComparisons: 235,
+  label: 'daily slot merge', comparisons: t.comparisons, failures: t.failures, minComparisons: 242,
 }));
