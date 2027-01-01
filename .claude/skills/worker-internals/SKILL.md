@@ -65,11 +65,20 @@ GET  /api/daily                   Daily Claude synthesis (served from KV). FOUR 
                                   time from four independent keys: the top-level headline +
                                   `open{}` (`daily:snapshot`, 6:00am PT), `postOpen{}`
                                   (`daily:postopen`, 7:15am PT), `midday{}` (11:30am) and
-                                  `eod{}` (1:15pm). No request-path self-heal for postOpen or
-                                  midday — both are meaningful only inside their own window
+                                  `eod{}` (1:15pm). A READ (2026-12-31): never generates, never
+                                  writes. `snapshotStale` = older than 12h, null if none stored
 GET  /api/market/mood             Market Mood — candlestick emotion board (KV read only, capCost 1)
-GET  /api/market/sectors          Sector summaries + top opportunity/avoid per sector (4h KV cache)
-GET  /api/market/scanner?preset=  Day-trading momentum scanner (5 Pillars, 90s KV cache)
+GET  /api/market/sectors          Sector summaries + top opportunity/avoid per sector. KV read with
+                                  `stale` (4h) and `ageSeconds`, or `empty` + `reason`; generates
+                                  only on ?refresh=1 behind aiGuard
+GET  /api/market/week-ahead       Friday week preview, same contract (stale 18h). NO scheduled writer
+GET  /api/market/scanner?preset=  Day-trading momentum scanner (5 Pillars, 90s KV cache). Catalyst
+                                  tags only on ?refresh=1 (maySpend); `catalystsTagged` says which
+POST /api/admin/refresh-daily     admin:token bearer, one Claude call each, nothing deleted first.
+POST /api/admin/refresh-eod       ?force=1 on a closed day (or a recap before 13:00 PT), else 409.
+POST /api/admin/refresh-midday    refresh-daily?full=1 adds every verdict + sectors (2 + N calls).
+                                  429 whole if it would pass the 60/day cap. Reply: callsStarted
+GET  /api/admin/claude-tally      admin:token. ?date= PT day. Scheduled calls by job + on-demand count
 GET  /api/market/golden-cross     Names set up for a golden cross, EMA + SMA gaps (1h KV cache)
 GET  /api/market/econ-calendar    Next FOMC / CPI events from the official schedule
 GET  /api/earnings/:ticker        Last report: numbers, price reaction, call coverage (12h KV)
@@ -707,7 +716,9 @@ differs from its retention, both are given and the reason is in the notes.
 | `daily:postopen` | 2d (`POSTOPEN_TTL`) | **THE 7:15am PT POST-OPEN READ, schema 1** — a SECOND reading of the morning, written 45 minutes after the 06:30 cash open, not a replacement for the 6:00am briefing. It READS `daily:snapshot` and MUST NEVER WRITE IT. Fields: `body` (the narrative) · `ts` (write time) · `dataAsOf` (the freshest CASH-index `regularMarketTime` — **cash only**, because futures quote overnight and a futures stamp would mask a dead cash feed) · `complete` · `baseline` (`'06:00'` \| `'none'`) · `ptDate` · `reason` · `inputs` · `_instr`.<br><br>**`ts` IS ALWAYS THE REAL WRITE TIME, NEVER A `ts: 0` SENTINEL.** The dedup carries a CONTENT term instead (`complete === true && ptDate === today`), so a refusal is both a servable record and a retryable one — the EOD placeholder solved the same problem the other way and this slot does not need its sentinel.<br><br>**THREE REFUSALS, each storing a record with its reason rather than dropping one.** (1) no cash-index print at all; (2) **`dataAsOf` before 06:30 PT** — a pre-open price narrated as a post-open reading is wrong about which SESSION it describes, not merely imprecise, and this fires BEFORE the Claude call so it costs nothing; (3) `stopReason === 'max_tokens'`, where the truncated paragraph is DISCARDED rather than stored, because a cut-off answer in a prose slot renders as a finished one. A DOWN source is different again: it is NAMED in the body with `complete: false` and never replaced by a fallback.<br><br>`baseline: 'none'` means today's briefing record was absent and the body must say so — it may NOT fall back to yesterday's. `inputs.baselineParts` is `['prose']` / `['levels']` / both, so a consumer can tell which half existed. **capCost 12–13 at N=40 (live 2026-11-16: 12), 13–14 at the 60-name cap**, 1 Claude call, no crumb.<br><br>**`detail{}` — ADDITIVE, 2026-11-16, schema still 1**: `movers[{ticker,changePct}]` · `levels[{ticker,price,z,state}]` (`at-through-lower`/`approaching-lower`/`approaching-upper`/`at-through-upper`) · `plan[{id,kind,item,claim,verdict,evidence}]` (verdict `null` = not scored, never a defaulted `untested`). Absent only on the two no-data refusals. `inputs.movers`/`inputs.atLevel` equal the array lengths. New `inputs` keys: `namedTickers`, `planItems`, `reconcile`, and on a generated body `bodyChars`, `bodySentences`, `unsourcedNumbers`, `planUnsourcedNumbers`, `style`, `foldCheck`, `planCheck` — ALL RECORD-ONLY, none changes `complete` or `phase` |
 | `daily:midday` | 2d | 11:30am PT midday pulse (narrative, topics, tomorrow, trades, bigMovers). Carries `ptDate` |
 | `daily:eod` | 2d | 1:15pm PT end-of-day summary. Carries `ptDate`, on the placeholder too |
-| `market:week-ahead` | 18h | Friday-only week-ahead preview |
+| `briefrun:{briefing\|eod}:{PT-DATE}` | 3d (`BRIEF_RUN_TTL`) | Which scheduled attempts ran: `attempts[{tick, startedTs}]`, `fanoutStartedTs`. Written before the work; unreadable or unwritable means nothing starts |
+| `claudetally:{PT-DATE}:{job}` | 30d (`CLAUDE_TALLY_TTL`) | Claude calls a scheduled job started: `{calls, firstTs, lastTs}`. Blocks nothing; absent means no call. Approximate: KV has no increment |
+| `market:week-ahead` | 18h | Friday-only week-ahead preview. Written only by `?refresh=1` |
 | `analysis:{TICKER}` | 2d | Per-ticker Claude verdict, ONE canonical shape from TWO writers (`refreshTickerAnalysis` and `POST /api/ai/synthesis`). Read only through `readAnalysisRecord()` |
 | `plan:{TICKER}` | **90d** (`PLAN_TTL`), refreshed on every write | The code-computed plan: state (`none`/`open`/`stopped`/`closed`/`unknown`), side, stop and its basis, the breach, `stopHistory`, `checkedThrough`, `issuedInSession`, plus `lastCall` / `prevCall`. `PLAN_SCHEMA` 1, strict equality. Written by the two `analysis:` writers only, one read and one write per ticker; **nothing purges it** and no POST/DELETE route reaches it. Read by `/api/watchlist/batch` (one per row) and `GET /api/analysis/:ticker` through `planWire()`. Full shape and state machine: ARCHITECTURE.md *"The plan record"* |
 | `iv:{TICKER}:{DATE}` | **400d** | One daily front-expiry ATM IV sample — the series `ivRank` is built from. `atmIv`/`spot`/`dte` are duplicated into **KV metadata** so `ivHistory()` rebuilds the series from one paged `list()` instead of 400 `get()`s. Metadata caps at 1024 bytes; keep it to those three flat numbers. |
@@ -737,7 +748,7 @@ differs from its retention, both are given and the reason is in the notes.
 | `earnings:{TICKER}` | 2d | Earnings analysis for the last report |
 | `fund:{TICKER}` | 6h | Yahoo fundamentals cache |
 | `market:ipos` | 12h | IPO calendar |
-| `market:sectors` | 4h | Sector summaries + opportunity/avoid picks. **Also source (b) of `/api/radar`** — its `opportunity` tickers are gate-filtered as radar candidates |
+| `market:sectors` | **2d retention / 4h freshness** (`SECTORS_RETENTION_S` / `SECTORS_TTL`) | Sector summaries + opportunity/avoid picks. Retention was 4h until 2026-12-31, when a bare GET stopped rebuilding it. **Also source (b) of `/api/radar`**, which ignores it past 4h — its `opportunity` tickers are gate-filtered as radar candidates |
 | `radar:{PT-DATE}` | **36h** (`RADAR_TTL`) | One PT day's off-watchlist radar: the ≤5 candidates, the `sources` verdicts, the `funnel` counts and the full elimination `trail`. Keyed on the PT date, so there is no freshness question — retention outlives the day it names so a late-evening read still finds the answer instead of paying for a rebuild after the close. `RADAR_SCHEMA` 1, checked by **strict equality**; any other value reads as ABSENT and the next request rebuilds. An **incomplete** build (a source was down) is cached like any other so cost stays bounded, but is re-built rather than re-served once `RADAR_RETRY_MS` (10 min) has passed — a source that was down at 6am must not define discovery for the whole day. A **refusal is never written**, because it is a fact about our own config rather than about the day. |
 | `top3:{PT-DATE}` | **7d** (`TOP3_TTL`) | One PT day's top-3 options ranking: the ≤3 entries with full contract identity, every score input and **every component subscore**, the verdict rating and its as-of, the declared `gates`, the `pool` counts and gate funnel, the `sweep` counts and wall time, and the capped `excluded[]` with `excludedTotal` beside it. Keyed on the PT date, so there is no freshness question; retention outlives the day it names. `TOP3_SCHEMA` 1, **strict equality** — any other value reads as ABSENT. **`entries: []` and an ABSENT key are DIFFERENT STATES**: `[]` means the gates ran and nothing survived, which is a valid published result; absent means the job has not run, or refused. A partial run (an infrastructure failure on some names) still WRITES — a ranking over the readable names is a finding — but does not stamp. A run where **every** ticker failed writes nothing. Written by the 1:15pm PT `collectTop3`; read by `/api/long/batch` and nothing else. **~15 KB** measured at N=11.<br><br>**RETENTION WAS 36h UNTIL 2026-08-31 AND THAT EVICTED THE FEATURE'S MOST USEFUL RECORD.** The writer runs at 13:15 PT on TRADING days only, so a Friday record expired ~01:15 PT Sunday and **every Monday morning — and every morning after a market holiday — had no servable record at all.** `readTop3`'s walk-back cannot recover an evicted key: the walk probes for keys that exist and the TTL decides which ones do, so `back=3` — the Monday-finds-Friday hop — was the exact probe depth `top3.check.mjs` §10g was already printing as unreachable. 7d covers a three-day holiday weekend plus one missed cron with margin; the TTL is NOT removed, because bounded growth is still worth keeping and the record's own `ptDate` (not eviction) is what dates it. The precedent for serving an aged record under its own label rather than blanking it is `macro:state` on the very same envelope: 90d retention against a 26h freshness window. |
 | `top3sweep:last` | **7d** (`TOP3_SWEEP_STAMP_TTL` = `TOP3_TTL`) | PT date of the last **complete** top-3 build, for dedup. **Outside the `top3:` prefix**, the same rule as `ivsweep:last` / `movesweep:last` / `macrosweep:last` / `moodsweep:last`. Stamped LAST, and only when zero tickers hit an infrastructure failure — a name with nothing screenable (`no-options` / `no-iv` / `no-expiries`) is a complete outcome and must not block it forever.<br><br>**The TTL was a bare `172800` (2d) literal at the put site and now names `TOP3_SWEEP_STAMP_TTL`, which is `TOP3_TTL`.** Expiring over a weekend is harmless for the dedup itself — an absent stamp merely PERMITS a run — but the stamp and the record are read together as a diagnostic, and "the stamp expired while the record did not" is a third state that means nothing and has to be reasoned away every time. Tying the two keeps that reading coherent and removes the literal. |
@@ -827,6 +838,11 @@ the badge. They are now **`CRUMB_TTL`, `SCAN_TTL`, `GOLDEN_TTL`, `IPO_TTL`**. An
 new local cache window needs its own name.
 
 **Cron trigger:** a single `*/15 12-22 * * *` UTC cron (the hour range widened from `13-22` on 2026-09-01 so the 05:30 PT print-tape BMO pass, which is 12:30 UTC under PDT, is covered in both regimes — rule #2) — every day, because the expression is a coarse wakeup and carries no calendar logic (rule #2). `scheduled()` first gates on the Pacific trading day (weekends and `NYSE_HOLIDAYS` are skipped, with the decision logged either way), then dispatches by Pacific wall-clock time to the morning briefing (6am PT), the **`morning-rows`** branch (**7:00am PT — added 2026-08-31**: one job, `collectMorningRows`, running the same sequential watchlist sweep the 1:15pm top-3 job runs so every name has a fresh `long:{TICKER}` row for the trading morning, plus the `open` slot of the sweep archive. **It RANKS NOTHING** — no `collectTop3`, no `top3:{PT-date}`, no `top3sweep:last`, because that dedup is a PT-date compare and a 7am stamp would make the 1:15pm firing skip and replace the day's post-close ranking with one priced off opening spreads. Own key `morningrows:last`; **`m < 45` admits three firings — 7:00, 7:15 and 7:30**, widened from `m < 30` on 2026-09-02 after both firings of the two-firing window burned on one transient crumb outage. That is a change to `scheduled()`, not to the cron expression, and it is **no longer the same width as the 1:15pm window** (`m >= 15 && m < 45`: 30 min, two firings). **One job on the branch, so its `_instr` IS a measurement.** ~20 capCost a name all-cold, ~800 at N≈40, zero Claude calls. 14:00 UTC on PDT / 15:00 UTC on PST — inside the trigger window in both regimes), midday pulse (11:30am PT), the **`eod+iv-sweep+macro`** branch (1:15pm PT — EOD summary, IV sample sweep, the macro-regime collection, **and, dispatched after the macro bank, the daily top-3 options ranking**), the **`forward-returns+moves+mood`** branch (2pm PT — the forward-return fill, the move-series sweep, *and* the Market Mood collection), and a 13F slice (10am PT). The premium screen is deliberately **not** here — it loads on demand.
+
+**THE BRIEF RETRIES, 2026-12-31.** `runScheduledBrief` runs the briefing at 06:00, 06:15 and 06:30
+and the close recap at 13:15, 13:30 and 13:45. Attempts 2 and 3 act only while no complete record
+from the last 2h is stored, and write the brief only unless no earlier attempt reached the verdicts.
+06:30 and 13:45 are `branch=idle + brief-retry={slot}` on the `[cron]` line.
 
 **THE 7:15am PT POST-OPEN READ — `daily:postopen`, added 2026-11-13.** Dispatched **OUTSIDE the
 if/else chain**, on its own `postOpenDueAt(h, m)` predicate, for the print-tape reason and not as a
@@ -1010,24 +1026,21 @@ C of them carried; E = B + C):
 
 **SCHEMA 3 CHANGES THE FORMULAE IN TWO PLACES** (2026-09-03, re-derived in `printtape.check.mjs`
 §18): the prior-day index append now fires on **`S > 0`** rather than `C > 0`, and each **RELEASE
-READ costs 6** — 4 external (`gatherEarningsFacts` issues one quoteSummary and one v8 chart
-concurrently plus ONE news request, then one Anthropic call) and 2 bindings (`cronMaySpend`'s get and
-put). Nothing else: the figure is folded into the record the pass was going to write anyway. A 5th
+READ costs 4 external** (`gatherEarningsFacts` issues one quoteSummary and one v8 chart
+concurrently plus ONE news request, then one Anthropic call). Since 2026-12-31 it pays no bindings of
+its own; a pass that made any call pays 2, once, for the Claude tally. Nothing else: the figure is folded into the record the pass was going to write anyway. A 5th
 external appears only when Alpaca returns an EMPTY window and the Yahoo fallback fires.
 
-So the formulae are **`ceil(N/20) + 4E + (S−C) + 5 + (S>0 ? 2 : 0) + 6R`** for a BMO pass,
-**`ceil(N/20) + 4E + 4 + 6R`** for an AMC pass, and **`ceil(N/20) + 3E' + 4`** for the pre-bank,
+So the formulae are **`ceil(N/20) + 4E + (S−C) + 5 + (S>0 ? 2 : 0) + 4R + (R>0 ? 2 : 0)`** for a BMO pass,
+**`ceil(N/20) + 4E + 4 + 4R + (R>0 ? 2 : 0)`** for an AMC pass, and **`ceil(N/20) + 3E' + 4`** for the pre-bank,
 which can never reach a candidate stage and so has no release term. R is the number of names that
 took a release read on that pass.
 
 **THE HEAVY MORNING, RECOUNTED.** E=10, S=12, C=8 with no candidate is still **53**; with 2
-candidates **65**; with all ten a candidate — the worst case — **113**, which is **1.13%** of this
-invocation's **10,000** (rule #1). A whole worst-case day across all five passes is 354, but each
-pass is its own invocation and none of them sees the sum. **THE CLAUDE CEILING BINDS FIRST AND BY A
-WIDE MARGIN**: `AI_RATE_GLOBAL_DAY` is **60 CALLS** a day across every path, request and cron alike,
-so twenty release reads is a third of the day's budget — rule #5's "ceilings are denominated in
-Claude calls, not requests" is the constraint here, not the subrequest cap. A refused call degrades
-the record (the gate-1 candidacy stands, only the release read is skipped) and never blocks it. The
+candidates **63**; with all ten a candidate — the worst case — **95**, which is **0.95%** of this
+invocation's **10,000** (rule #1). A whole worst-case day across all five passes is 318, but each
+pass is its own invocation and none of them sees the sum. **No Claude ceiling applies** (2026-12-31):
+`AI_RATE_GLOBAL_DAY` covers on-demand calls only. What bounds these is one call per ticker per report. The
 one figure that MOVED with no release read at all: a morning that screens names and carries none went
 from **14 to 16**, the +2 being the prior-day append that makes "the carry-over ran and found
 everything answered" falsifiable.
@@ -1047,9 +1060,8 @@ passes exist for.
 **Zero Claude calls unless a name reaches GATE 1 — a `candidate` or a `divergent` (schema 3; it was
 `divergent` alone before, which the measured evidence says was almost never reachable, since the
 revenue actual Yahoo needs days to publish was the very input the verdict was waiting on).** One call
-per ticker per report, against the same `AI_RATE_GLOBAL_DAY` bucket the request paths use
-(`cronMaySpend`, which REFUSES on a KV failure where `aiGuard` proceeds — a cron has no second
-control). It costs nothing extra to run it on candidates: it is the SAME call, and a candidate the
+per ticker per report, tallied under the pass's job name and charged to no ceiling (`cronMaySpend`,
+which charged the on-demand bucket, was removed 2026-12-31). It costs nothing extra to run it on candidates: it is the SAME call, and a candidate the
 call turns into a divergent has spent one in total, not two. **The release read is the only path that
 can satisfy gate 2 inside the window**, so refusing it to a candidate would leave the feature unable
 to answer its own question.
@@ -1315,7 +1327,8 @@ any other run on the same PT day. Measured from the decision_dash side on
 eod 13:13) at 17:56 PT and a re-run at 18:11 rewrote it wholesale — open and eod
 restamped 18:11, **midday gone**.
 
-The trigger was `handleDailyGet`'s own request-path self-heal, not a cron firing:
+*(Every request-path self-heal described below was removed on 2026-12-31, and the purge now also
+requires a trading day.)* The trigger was `handleDailyGet`'s own request-path self-heal, not a cron firing:
 `isStale = Date.now() - snapshot.ts > 43_200_000`, so a 06:02 briefing went stale
 at **18:02** and the next page poll regenerated it. The delete then took both
 siblings; `handleDailyGet` rebuilt `daily:eod` seconds later through its
@@ -1345,13 +1358,12 @@ write across KV's eventual consistency (measured elsewhere in this repo: 404 at
 +60ms, 200 at +839ms after a POST). If a sibling were written within that window
 the purge could read the *previous* value and clear a current slot. It does not
 bite in practice — the 6:00am briefing and the 11:30am/1:15pm siblings are hours
-apart, and the request-path snapshot self-heal only fires >12h after the briefing
-— and the failure mode is a wasted regeneration rather than permanent loss,
+apart, and nothing else but an admin route rewrites the briefing — and the failure mode is a wasted regeneration rather than permanent loss,
 because the deleted slot's own generator retries. **Making it race-free would need
 a single key or a Durable Object**; neither is warranted for a window nothing
 currently writes into.
 
-Covered by `node daily-slots.check.mjs` (63 comparisons), which asserts sibling
+Covered by `node daily-slots.check.mjs` (256 comparisons), which asserts sibling
 survival on **raw stored bytes** rather than on a parsed object — a re-serialised
 record that compared deep-equal would still be a rewrite, and the incident was
 about restamping as much as deletion.

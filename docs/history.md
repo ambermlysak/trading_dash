@@ -26,7 +26,8 @@ Where to look for the other halves of the record:
 
 ## Contents
 
-- [What the Channels board needs on every reading — 2026-12-31](#what-the-channels-board-needs-on-every-reading-2026-12-31) *(newest, placed first)*
+- [A page load never starts a Claude call — 2026-12-31](#a-page-load-never-starts-a-claude-call-2026-12-31) *(newest, placed first)*
+- [What the Channels board needs on every reading — 2026-12-31](#what-the-channels-board-needs-on-every-reading-2026-12-31)
 - [The channel scan reads the whole universe — the cap 200 → 1000, 2026-12-28](#the-channel-scan-reads-the-whole-universe-the-cap-200-1000-2026-12-28)
 - [The watchlist a browser kept pushing back — SMR, 2026-12-28](#the-watchlist-a-browser-kept-pushing-back-smr-2026-12-28)
 - [The off-watchlist channel scan — design decisions, 2026-12-19](#the-off-watchlist-channel-scan-design-decisions-2026-12-19)
@@ -68,6 +69,47 @@ Where to look for the other halves of the record:
 - [Appendix — the pre-compaction wording of the rules that stayed](#appendix-the-pre-compaction-wording-of-the-rules-that-stayed)
 
 ---
+
+## A page load never starts a Claude call — 2026-12-31
+
+**Decision (Amber, 2026-12-31):** briefs are written by scheduled runs and by explicit manual routes
+only. A page load that finds a brief missing, stale or incomplete serves what is stored and says so;
+it never generates. Worker only, built and not deployed that day.
+
+**How the load path came to spend**, one reasonable step at a time:
+
+| Date | Commit | Change |
+|---|---|---|
+| 2026-05-12 | `523e603` | Generate when the briefing is missing |
+| 2026-05-12 | `1da4a6a` | Close recap trigger |
+| 2026-06-05 | `929d48a` | 12-hour rule, "when cron misses" |
+| 2026-06-22 | `d7f137c` | Retry when incomplete; sector read added to the briefing job |
+| 2026-07-24 | `3a8659d` | Midday trigger removed after it "burned Anthropic credits" |
+| 2026-08-20 | `254d10e` | Spend gate on the close recap; same-day deletes fixed |
+
+**What was wrong by the end.** The briefing trigger called the whole 6:00am job, so one page load on a
+12h-old briefing started 2 + N calls and was charged as 1. It ran at weekends. Reproduced offline
+against `224f15f` with a 3-name list: a Saturday load started 5 calls and deleted Friday's post-open,
+midday and close records. A bare `GET /api/market/sectors`, which `dashboard.html` sends on every load,
+had no gate at all. The docs said every path was gated.
+
+**What changed.** `/api/daily`, `/market/sectors` and `/market/week-ahead` are KV reads unless asked to
+refresh; the scanner's tags need `refresh=1`. Three scheduled attempts per brief replace the self-heal.
+The admin routes write one brief each and delete nothing first. The rollover purge needs a trading day.
+Scheduled calls are tallied per job and never capped; the 60 and 40 caps did not change.
+
+**One briefing run, started / tallied / charged to the on-demand counter** (real `scheduled()`, stubbed
+network): **42 / 42 / 0** at 40 names, **62 / 62 / 0** at 60. Before, 42 or 62 started, none tallied, 0
+charged from the cron and 1 charged from a page load.
+
+**Accepted costs.** If all three attempts fail the slot stays empty until someone runs the admin route.
+Nothing scheduled writes week-ahead and neither page has a button for it. Until the old dashboard
+changes, it still polls `/api/daily` every 30 seconds while a briefing is missing; each poll is now
+only KV reads.
+
+**The fixture incident.** The first run of `daily-slots` §11 hung: `secFetch` sleeps until the clock
+passes its last call, and the fixture set the clock back between cases. Timers are instant in those
+sections.
 
 ## What the Channels board needs on every reading — 2026-12-31
 

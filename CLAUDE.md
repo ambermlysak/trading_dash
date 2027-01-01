@@ -151,13 +151,24 @@ only a *task* and a *ticker* — `POST /api/ai/:type/:ticker`, types in `AI_TASK
 The ticker is regex-constrained because it is the only caller-controlled value reaching
 the prompt. **If a task needs caller input, constrain it to an enum in the Worker.**
 
-**Seven request paths could reach `workerClaude()`, and all are gated.**
+**A PAGE LOAD NEVER GENERATES A BRIEF (my decision, 2026-12-31).** Briefs are written by
+scheduled runs and by explicit manual routes only; a load that finds one missing, stale or
+incomplete serves what is stored and says so. **Never add a generate-on-read to any GET.**
+This file used to say every Claude path was gated: a bare `GET /api/market/sectors` was not,
+and `/api/daily` charged 1 for a run of 2 + N calls. **Everything that can start a call:**
 
-| gate | paths |
+| starts a call | control |
 |---|---|
-| `aiGuard` — **reject** | `POST /api/ai/:type/:ticker` · `GET /api/earnings/:ticker` · `GET /api/market/week-ahead` · `GET /api/market/sectors?refresh=1` (a warm read stays ungated so the tab still paints) |
-| `maySpend` — **degrade** | `GET /api/market/scanner` · `GET /api/daily` (**BOTH** regeneration paths) · `GET /api/watchlist/batch` |
-| `requireSecret` — KV writes | `POST`/`DELETE /api/analysis/:ticker` · `POST /api/watchlist/save` · `POST /api/log-rec` |
+| scheduled jobs | trading-day gate, per-job stamps; **tallied, never capped** |
+| `POST /api/admin/refresh-daily` · `-eod` · `-midday` | `admin:token` bearer; charged per call started |
+| `POST /api/ai/:type/:ticker` (the ticker page) · `GET /api/earnings/:ticker` (the earnings button) | `aiGuard`, **rejects** |
+| `GET /api/market/sectors?refresh=1` · `/market/week-ahead?refresh=1` | `aiGuard`, **rejects**; without `refresh=1` both are KV reads |
+| `GET /api/market/scanner?refresh=1` (catalyst tags) | `maySpend`, **degrades**; the bare list has no tags and says `catalystsTagged: false` |
+| `GET /api/watchlist/batch` — **the one GET sent on load that can**: a name with no stored verdict | `maySpend`, **degrades** |
+
+`requireSecret` guards the KV writes: `POST`/`DELETE /api/analysis/:ticker` ·
+`POST /api/watchlist/save` · `POST /api/log-rec`. **A GET added to either page's load path
+joins the `LOAD` list in `daily-slots.check.mjs` §11 in the same commit.**
 
 The `maySpend` paths degrade rather than reject **on purpose**: their *data* must reach
 the page regardless. **The gate FAILS CLOSED** — with `AI_GATE_SECRET` unset every AI
@@ -169,6 +180,10 @@ bill**, since rotating IPs defeats the per-IP one. `aiGuard` takes a `cost`;
 `/api/watchlist/batch` passes the number of analyses it will queue, and a request whose
 cost would breach a ceiling is refused **entirely**. **`maySpend()` INCREMENTS**, so call
 it only once the handler knows it will spend. **None of this is authentication.**
+**The caps are for on-demand calls only**: scheduled work is never charged or blocked by
+them (`cronMaySpend` is gone) and is counted per job in `claudetally:{PT-DATE}:{job}`, read
+at `GET /api/admin/claude-tally`. One briefing run is 42 calls at 40 names, 62 at 60. The
+admin routes respect the daily cap but not the per-IP one.
 
 ```bash
 # generate one, then set it on the Worker
@@ -214,7 +229,9 @@ managers. Fan-out goes through `allSettledCounted(promises, label)`. **When addi
 scheduled job or a fan-out: give it a branch name in the log line and a counted
 `allSettled`.**
 
-**Every cron job goes through `dispatchJob(ctx, name, () => job(env))`**, which catches
+**Every cron job goes through `dispatchJob(ctx, name, env => job(env))`** (never
+`() => job(env)`: that misses the job's own metered `env` and its Claude calls go
+uncounted), which catches
 and logs `!! JOB-FAILED !!` naming the job — **never write a bare
 `ctx.waitUntil(job(env))` in `scheduled()`.** The cost: **invocation status and
 `errors: 0` are NOT evidence that any cron job succeeded**, only that nothing escaped
@@ -325,10 +342,10 @@ default export**, which is the ES-module parse `node --check` cannot perform.
 of saved Yahoo chart responses it also prints each one's full block.
 
 Floors (each script's `minComparisons`): **138 / 31 / 28 / 35 / 13 / 30 / 70 / 36 / 75 /
-144 / 287 / 87 / 113 / 139 / 116 / 235 / 246 / 862 / 234 / 763 / 511 / 153** for moves / long-fixtures /
+144 / 287 / 87 / 113 / 256 / 116 / 235 / 246 / 862 / 234 / 763 / 511 / 153** for moves / long-fixtures /
 cron-gate / instr-bindings / bs-delta / nd2 / lane-e / lane-f / sweep-universe / macro /
 mood / swing / earnings-timing / daily-slots / analysis-shape / top3 / longarch /
-printtape / postopen / plan / channel / chanscan — **4,346** (channel 348 → 511 and chanscan 146 → 153 on 2026-12-31 with the Channels board's fields, §10–§15 and the stored rows, offline; chanscan 131 → 146 on 2026-12-28 with the cap raised to 1000: the main world sits at CAP + 320 and every cap figure is read from `CHANSCAN_MAX_NAMES` in worker.js's source, plus §14, a 760-name universe below the cap, one exactly at it and one past it; sweep-universe 67 → 75 on 2026-12-28, §6–§7 rewritten for the server-first watchlist bootstrap, offline, so its floor IS its fixed count; channel 307 → 312 on 2026-12-24 with BARFIX `dropReasons` on the no-close cases, → 348 with §9, BARFIX through the real batch handler; chanscan 122 → 131 with §13, BARFIX in the scan; plan → 641 on 2026-12-23 with the null-session gap rule (b8da174, which left this list at 603) → 712 on 2026-12-24 with the BARFIX helper, §31, and → 763 the same day with the plan engine on a rebuilt bar, §32; chanscan 83 new on 2026-12-19, → 86 the same day with the 4-day walk-back, → 95 with the first-run evidence fields, → 115 with the manual run and → 122 when its cutoff moved to 2:00pm PT, offline on a fixed clock, so its floor IS its fixed count; channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
+printtape / postopen / plan / channel / chanscan — **4,463** (daily-slots 139 → 256 on 2026-12-31: §11–§15 import the default export and drive the page-load GETs, the brief retries, the admin routes and the call tally on a fixed clock, offline, so its floor IS its fixed count; channel 348 → 511 and chanscan 146 → 153 on 2026-12-31 with the Channels board's fields, §10–§15 and the stored rows, offline; chanscan 131 → 146 on 2026-12-28 with the cap raised to 1000: the main world sits at CAP + 320 and every cap figure is read from `CHANSCAN_MAX_NAMES` in worker.js's source, plus §14, a 760-name universe below the cap, one exactly at it and one past it; sweep-universe 67 → 75 on 2026-12-28, §6–§7 rewritten for the server-first watchlist bootstrap, offline, so its floor IS its fixed count; channel 307 → 312 on 2026-12-24 with BARFIX `dropReasons` on the no-close cases, → 348 with §9, BARFIX through the real batch handler; chanscan 122 → 131 with §13, BARFIX in the scan; plan → 641 on 2026-12-23 with the null-session gap rule (b8da174, which left this list at 603) → 712 on 2026-12-24 with the BARFIX helper, §31, and → 763 the same day with the plan engine on a rebuilt bar, §32; chanscan 83 new on 2026-12-19, → 86 the same day with the 4-day walk-back, → 95 with the first-run evidence fields, → 115 with the manual run and → 122 when its cutoff moved to 2:00pm PT, offline on a fixed clock, so its floor IS its fixed count; channel 177 → 227 on 2026-12-17 and → 274 on 2026-12-18 with `droppedNoClose` (0b83033, which left this list at 227), then → 307 the same day with the chart indicator settings, offline, so its floor IS its fixed count; plan 219 new on 2026-12-15 and 219 → 281 → 359 → 387 → 432 → 490 → 496 → 533 → 603 on
 2026-12-16, offline on fixed clocks so its floor IS its fixed count; analysis-shape
 80 → 108 → 111 → 113 → 116 the same day, its new §8 importing the default export to drive the real batch
 and analysis handlers; the last full run that day observed 3,584 with 3 failing, all
@@ -445,6 +462,18 @@ endpoints, the KV key/TTL table and the cron schedule are in `worker-internals`.
   PURGE'S KEY ARRAY IN THE SAME COMMIT THAT CREATES IT** — a slot the rollover does not
   know about renders yesterday's reading under today's date, which is the failure the
   purge exists to prevent, reintroduced by omission
+- **The purge runs only for a new TRADING day, after that day's briefing is written**
+  (2026-12-31): a forced Saturday run deleted Friday's three other records. Neither brief
+  writer puts a placeholder over a complete or unreadable record
+- **`GET /api/daily` is a READ**: no Claude call, no KV write, no `waitUntil`.
+  `snapshotStale` is the 12h rule, `null` with no briefing stored; the other slots are served
+  either way
+- **SCHEDULED BRIEFS GET THREE ATTEMPTS** (`BRIEF_TICKS`: 06:00/06:15/06:30 and
+  13:15/13:30/13:45 PT), stamped in `briefrun:{slot}:{PT-DATE}` **before** the work. **A retry
+  writes the brief only**; the verdicts and sector read run again only if no earlier attempt
+  reached them (`fanoutStartedTs`). The third ticks are dispatched beside the branch chain
+- **`market:sectors` is kept 2d and stale at 4h**, so a reader that needs a fresh record tests
+  the age itself: Radar does (4h), the post-open read tests the PT date
 - **`daily:postopen` — the 7:15am PT post-open read (schema 1, 2d).** A SECOND READING
   of the morning, never a replacement: it READS `daily:snapshot` and must never write
   it. `body · ts · dataAsOf · complete · baseline · ptDate · reason · inputs · _instr`.

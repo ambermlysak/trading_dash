@@ -76,7 +76,7 @@ moved into the Worker and shipped in the payload (`volRegime`, gate thresholds).
 | Midday | 11:30am PT pulse: session narrative, topics, next-day events, short-term ideas, big movers | `daily:midday` via `/api/daily` |
 | Scanner | Momentum / HOD · Pre-Market Gappers · All Movers · **Golden Cross Setup** | first three `/api/market/scanner`; golden cross has its own endpoint and renderer |
 | Watchlist | 15 columns, sortable, expandable rows, one consolidated Recommendation, and the **Swing** regression-channel read | `/api/watchlist/batch` |
-| Sectors | 11 SPDR sectors, ETF change + Claude opportunity/avoid per sector | `/api/market/sectors`, 4h KV |
+| Sectors | 11 SPDR sectors, ETF change + Claude opportunity/avoid per sector | `/api/market/sectors`, a KV read: kept 2d, stale at 4h, rebuilt only by the briefing job or its Refresh button |
 | **Long** | **The only options screen.** Six lanes — LEAPS / swing / debit verticals / calendars / straddle+strangle / defined-risk credit spreads. Collapsed rows, expand to fetch. Carries the **macro chip** in its header — one per screen, display only | `/api/long/batch` (KV only) + `/api/long/:ticker` on expand |
 
 **There is no Premium tab.** It existed from 2026-08 until **2026-08-10**, when it
@@ -1335,16 +1335,17 @@ GET  /api/track/:ticker            Rating history + calibration
 GET  /api/daily                    Morning briefing + post-open + midday + EOD, MERGED at read
                                    time from FOUR keys (daily:snapshot / daily:postopen /
                                    daily:midday / daily:eod). Each writer touches only its own
-                                   key; a sibling is cleared ONLY on a PT-date rollover
+                                   key; a sibling is cleared ONLY by a new trading day's briefing.
+                                   A read: never generates (2026-12-31). snapshotStale = over 12h
 GET  /api/market/snapshot          Index / futures / commodities strip
 GET  /api/market/movers            Pre-market and day movers (≥ ±10%)
 GET  /api/market/ipos              Upcoming IPO calendar
 GET  /api/market/mood              Market Mood — KV read only, 0 fetches, no Claude
-GET  /api/market/sectors           11 SPDR sectors + Claude picks   (?cached=1)
-GET  /api/market/scanner?preset=   Momentum scanner, 5 Pillars      (?cached=1)
+GET  /api/market/sectors           11 SPDR sectors + Claude picks   (?refresh=1 generates, gated)
+GET  /api/market/scanner?preset=   Momentum scanner, 5 Pillars      (?cached=1; ?refresh=1 tags catalysts)
 GET  /api/market/golden-cross      Golden-cross setups, EMA + SMA   (?cached=1)
 GET  /api/market/econ-calendar     FOMC + FRED release dates
-GET  /api/market/week-ahead        Friday-only week preview
+GET  /api/market/week-ahead        Friday-only week preview         (?refresh=1 generates, gated)
 GET  /api/radar                    Off-watchlist discovery — <=5 quality names, no Claude call
                                      (?trail=1 emits the elimination trail, ?refresh=1 rebuilds)
 GET  /api/income/list              The saved income sleeve (income:tickers), origin-gated
@@ -1366,8 +1367,11 @@ GET  /api/watchlist/auction        Closing-auction block trades
 POST /api/watchlist/save           Persist the watchlist for the cron jobs
 GET|POST|DELETE /api/analysis/:t   Per-ticker Claude verdict cache. GET normalises through
                                    readAnalysisRecord() and 404s an unusable record
-POST /api/admin/refresh-daily      Bearer-token gated (admin:token in KV)
-POST /api/admin/refresh-midday     Bearer-token gated
+POST /api/admin/refresh-daily      Bearer-token gated (admin:token in KV). One Claude call; ?full=1 adds
+                                   every verdict + the sector read; ?force=1 on a closed day
+POST /api/admin/refresh-eod        Bearer-token gated. One call; ?force=1 as above, or before 13:00 PT
+POST /api/admin/refresh-midday     Bearer-token gated. One call; ?force=1 as above
+GET  /api/admin/claude-tally       Bearer-token gated. Scheduled calls by job, and the on-demand count
 POST /api/admin/channel-scan       Bearer-token gated; manual run of the 2:00pm channel scan, deduped
                                    by chanscansweep:last, 409 on a trading day before 2:00pm PT (the window start)
 ```
@@ -2227,7 +2231,9 @@ secure.
   because one batch request fans out to 30. Any new endpoint that makes more than
   one Claude call per request must pass its own `cost`, or it silently reopens the
   same 30× gap.
-- **Cron spend is on top of the ceiling, not inside it** — see below.
+- **Cron spend is on top of the ceiling, not inside it** — see below. Since 2026-12-31 that
+  holds for every job (the print-tape release read used to be charged), and the calls are
+  counted per job in `claudetally:{PT-DATE}:{job}`.
 - **Rate limiting is approximate.** KV has no atomic increment, so the counter is
   read-modify-write and concurrent requests undercount. A burst can overshoot the
   ceiling before the count catches up. It is a ceiling, not a valve.
