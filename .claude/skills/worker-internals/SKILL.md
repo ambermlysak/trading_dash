@@ -56,7 +56,16 @@ POST /api/ai/:type/:ticker        Structured AI task; prompt built server-side
 POST /api/claude                  REMOVED — returns 410. Was an open LLM proxy.
 POST /api/log-rec                 Append BUY/HOLD/SELL rating to KV
 GET  /api/track/:ticker           Read rating history from KV
-GET  /api/market/snapshot         Index + futures + commodities strip
+GET  /api/market/snapshot         Index + futures + commodities strip: 11 v8 chart requests, no KV, 30s
+                                  edge cache. `sectors[]` (2027-01-01) adds ONE v7 spark request for
+                                  the eleven SECTOR_ETFS (range=5d, same cache): symbol, name, price,
+                                  changePct, marketTime (ms), sessionDate (ET), sessionState, reason.
+                                  current = trading now; closed = today's, after 16:00 ET; previous =
+                                  an earlier day's. changePct is against the close of the trading day
+                                  before sessionDate, else null + reason; a quote with no time or not
+                                  stamped in a regular session keeps its price, null percent and state.
+                                  Request failed: eleven nulls + reason. About 1.8 KB. `_meta` covers
+                                  both halves (its note still counts the 11 index symbols)
 GET  /api/market/movers           Pre-market / day gainers + losers (≥±10%)
 GET  /api/market/ipos             Upcoming IPO calendar (12h KV cache)
 GET  /api/watchlist               The saved list (read path for the adopt-on-empty bootstrap)
@@ -450,7 +459,7 @@ capCost ≈ 133–140** across all of them:
 | `/market/sectors` (revalidate, cold cache) | **~47** |
 | `/premium/batch` (22 symbols) | 22 |
 | `/long/batch` (22 symbols) | 22 |
-| `/market/snapshot` | 12 |
+| `/market/snapshot` (one more since 2027-01-01, the sector spark) | 12 |
 | `/market/movers` | 8 |
 | `/daily` | 4 |
 | `/market/ipos`, `/market/sectors?cached=1`, `/market/scanner` ×2 | 2 each |
@@ -1363,7 +1372,7 @@ because the deleted slot's own generator retries. **Making it race-free would ne
 a single key or a Durable Object**; neither is warranted for a window nothing
 currently writes into.
 
-Covered by `node daily-slots.check.mjs` (256 comparisons), which asserts sibling
+Covered by `node daily-slots.check.mjs` (303 comparisons), which asserts sibling
 survival on **raw stored bytes** rather than on a parsed object — a re-serialised
 record that compared deep-equal would still be a rewrite, and the incident was
 about restamping as much as deletion.

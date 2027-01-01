@@ -1337,7 +1337,9 @@ GET  /api/daily                    Morning briefing + post-open + midday + EOD, 
                                    daily:midday / daily:eod). Each writer touches only its own
                                    key; a sibling is cleared ONLY by a new trading day's briefing.
                                    A read: never generates (2026-12-31). snapshotStale = over 12h
-GET  /api/market/snapshot          Index / futures / commodities strip
+GET  /api/market/snapshot          Index / futures / commodities strip, plus sectors[]: the eleven SPDR
+                                   funds' moves with their session. The ONLY source for sector percents;
+                                   /market/sectors is written commentary
 GET  /api/market/movers            Pre-market and day movers (≥ ±10%)
 GET  /api/market/ipos              Upcoming IPO calendar
 GET  /api/market/mood              Market Mood — KV read only, 0 fetches, no Claude

@@ -26,7 +26,8 @@ Where to look for the other halves of the record:
 
 ## Contents
 
-- [A page load never starts a Claude call — 2026-12-31](#a-page-load-never-starts-a-claude-call-2026-12-31) *(newest, placed first)*
+- [The sector percents were a day old — 2027-01-01](#the-sector-percents-were-a-day-old-2027-01-01) *(newest, placed first)*
+- [A page load never starts a Claude call — 2026-12-31](#a-page-load-never-starts-a-claude-call-2026-12-31)
 - [What the Channels board needs on every reading — 2026-12-31](#what-the-channels-board-needs-on-every-reading-2026-12-31)
 - [The channel scan reads the whole universe — the cap 200 → 1000, 2026-12-28](#the-channel-scan-reads-the-whole-universe-the-cap-200-1000-2026-12-28)
 - [The watchlist a browser kept pushing back — SMR, 2026-12-28](#the-watchlist-a-browser-kept-pushing-back-smr-2026-12-28)
@@ -69,6 +70,28 @@ Where to look for the other halves of the record:
 - [Appendix — the pre-compaction wording of the rules that stayed](#appendix-the-pre-compaction-wording-of-the-rules-that-stayed)
 
 ---
+
+## The sector percents were a day old — 2027-01-01
+
+Worker only, built and not deployed that day. The pages took sector percents from `market:sectors`,
+which the briefing job writes at 06:00 PT, before the open. At that hour a fund's latest move is the
+previous session's, so the heatmap showed yesterday's all session.
+
+**What changed.** `/api/market/snapshot` gained `sectors`, eleven entries of price data. The generated
+read is untouched and is commentary only. No Claude call was added.
+
+**Why one spark request (Amber's decision).** The index strip costs one v8 chart request per symbol, so
+there was no shared request to join. Eleven more charts would have taken a poll from 11 requests to 22;
+one batched v7 spark takes it to 12. The cost of the choice: a failed request blanks all eleven at once,
+each with the reason.
+
+**Why the session label was new.** The index entries carry no quote time and no session, so there was no
+rule to reuse. The labels are on the sector entries only; the index payload is unchanged byte for byte.
+
+**Two traps.** On a ranged spark `chartPreviousClose` is the close before the range. And the spark reader
+drops a bar with no close, so taking the one before the last can reach back two sessions without saying
+so. The prior close is looked up by the trading day's date; when it is missing the percent is null with
+the reason. `daily-slots.check.mjs` §16 drives both.
 
 ## A page load never starts a Claude call — 2026-12-31
 
