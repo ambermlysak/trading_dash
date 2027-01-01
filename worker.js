@@ -3166,9 +3166,13 @@ async function yahooSparkCloses(symbols, range = '3y', concurrency = 4, { withTi
  * on 2026-09-02 — which matters, because the post-open read runs in that same
  * 7am hour.
  *
+ * `cf` is passed through to fetch (the snapshot's 30s edge cache). `errors`, when
+ * given, collects each failed chunk's message: the settle below only logs it, and
+ * a caller that has to say WHY a quote is missing needs it.
+ *
  * @returns {Promise<Map<string, {price, changePct, prevClose, marketTime, pairs}>>}
  */
-async function yahooSparkQuotes(symbols, range = '3mo', concurrency = 4) {
+async function yahooSparkQuotes(symbols, range = '3mo', concurrency = 4, { cf = null, errors = null } = {}) {
   const out = new Map();
   const chunks = [];
   for (let i = 0; i < symbols.length; i += 20) chunks.push(symbols.slice(i, i + 20));
@@ -3177,9 +3181,12 @@ async function yahooSparkQuotes(symbols, range = '3mo', concurrency = 4) {
     await allSettledCounted(chunks.slice(i, i + concurrency).map(async (chunk) => {
       const url = 'https://query1.finance.yahoo.com/v7/finance/spark'
                 + `?symbols=${chunk.map(encodeURIComponent).join(',')}&range=${range}&interval=1d`;
-      const r = await fetch(url, { headers: YAHOO_HEADERS });
-      if (!r.ok) throw new Error(`spark ${r.status}`);
-      const d = await r.json();
+      let d;
+      try {
+        const r = await fetch(url, { headers: YAHOO_HEADERS, ...(cf ? { cf } : {}) });
+        if (!r.ok) throw new Error(`spark ${r.status}`);
+        d = await r.json();
+      } catch (e) { errors?.push(e?.message || String(e)); throw e; }
       for (const item of (d?.spark?.result || [])) {
         const resp   = item?.response?.[0];
         const meta   = resp?.meta || {};
@@ -14162,11 +14169,73 @@ function handleCalendarHolidays(params, origin) {
 
 /* ── New route handlers ── */
 
+/* ── THE SNAPSHOT'S SECTOR MOVES (2027-01-01) ────────────────────────────────
+   PRICE DATA, and the only place a page may take a sector percent from. The
+   percents inside `market:sectors` were read by the 06:00 PT job before the open,
+   so all session they are the PREVIOUS session's; that record is commentary.
+
+   ONE batched spark request for all eleven (the indexes cost one chart request
+   each). `range=5d` because the percent needs the close BEFORE the quote's own
+   session, and on a ranged spark `meta.chartPreviousClose` is not that.
+
+   That close is looked up BY DATE, never by position: `pairs` drops a bar with no
+   close, so "the one before" could silently be two sessions back. No such bar
+   means a null percent and the reason. */
+const SNAPSHOT_SECTOR_RANGE = '5d';
+const ET_OPEN_MIN = 570, ET_CLOSE_MIN = 960;   // 09:30 / 16:00 ET; early closes are not modelled
+
+/** Which session a quote's move belongs to, against the clock `nowMs`.
+ *  `current` = that session is trading · `closed` = it was today's and has closed ·
+ *  `previous` = an earlier day's, which includes a quote still on yesterday's
+ *  session while today's is trading. `state: null` = not stamped inside a session. */
+function sectorSession(marketTime, nowMs) {
+  const date = postOpenEtIso(marketTime);
+  if (!date) return { date: null, state: null };
+  if (!tradingDayStatus(date, isoDow(date)).open || etMinutesOfDay(marketTime) < ET_OPEN_MIN) return { date, state: null };
+  if (date !== postOpenEtIso(nowMs)) return { date, state: 'previous' };
+  return { date, state: etMinutesOfDay(nowMs) < ET_CLOSE_MIN ? 'current' : 'closed' };
+}
+
+/** One entry from one spark quote. A fund with no quote is nulls and a reason. */
+function snapshotSectorEntry(symbol, q, nowMs, failure = null) {
+  const entry = { symbol, name: SECTOR_ETFS[symbol], price: null, changePct: null,
+                  marketTime: null, sessionDate: null, sessionState: null, reason: null };
+  if (!q || !Number.isFinite(q.price)) {
+    return { ...entry, reason: failure ? `the sector quote request failed: ${failure}` : `Yahoo returned no quote for ${symbol}` };
+  }
+  entry.price = Math.round(q.price * 100) / 100;
+  const s = sectorSession(q.marketTime, nowMs);
+  Object.assign(entry, { marketTime: q.marketTime ?? null, sessionDate: s.date, sessionState: s.state });
+  if (!s.state) {
+    return { ...entry, reason: s.date ? 'the quote is not stamped inside a regular session' : 'the quote carries no time, so its session is unknown' };
+  }
+  const prevDate = prevTradingDay(s.date);
+  const prev = q.pairs.findLast(p => p.iso === prevDate)?.close;
+  if (!(prev > 0)) return { ...entry, reason: `Yahoo returned no close for ${prevDate}, the session before ${s.date}` };
+  return { ...entry, changePct: Math.round((q.price - prev) / prev * 10000) / 100 };
+}
+
+/** All eleven entries, always. Never throws, so a failure here cannot fail the
+ *  indexes. */
+async function snapshotSectors() {
+  const symbols = Object.keys(SECTOR_ETFS), errors = [];
+  let quotes = new Map();
+  try {
+    quotes = await yahooSparkQuotes(symbols, SNAPSHOT_SECTOR_RANGE, 1,
+      { cf: { cacheTtl: 30, cacheEverything: true }, errors });
+  } catch (e) { errors.push(e.message); }
+  const nowMs = Date.now();
+  return symbols.map(s => snapshotSectorEntry(s, quotes.get(s), nowMs, errors[0]));
+}
+
 async function handleMarketSnapshot(origin, env) {
   const tickers = Object.keys(SNAPSHOT_SYMBOLS);
-  const results = await Promise.allSettled(
-    tickers.map(t => yahoo(`/v8/finance/chart/${encodeURIComponent(t)}`, '?range=1d&interval=1d')),
-  );
+  const [results, sectors] = await Promise.all([
+    Promise.allSettled(
+      tickers.map(t => yahoo(`/v8/finance/chart/${encodeURIComponent(t)}`, '?range=1d&interval=1d')),
+    ),
+    snapshotSectors(),
+  ]);
 
   const snapshot = tickers.map((ticker, i) => {
     if (results[i].status !== 'fulfilled') {
@@ -14191,6 +14260,7 @@ async function handleMarketSnapshot(origin, env) {
     _meta: srcMeta('Yahoo Finance', {
       delayed: true, ttlSeconds: TTL.quote, note: `${snapshot.length} symbols · ${YAHOO_DELAY_NOTE}`,
     }),
+    sectors,
   }, 200, origin);
 }
 

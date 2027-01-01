@@ -561,8 +561,11 @@ globalThis.Date = class extends RealDate {
   constructor(...a) { if (a.length) super(...a); else super(NOW); }
   static now() { return NOW; }
 };
-globalThis.fetch = async (u) => {
+let market = null;   // §16 answers Yahoo's market data itself
+globalThis.fetch = async (u, init) => {
   const url = String(u?.url || u);
+  const mine = market?.(url, init);
+  if (mine) return mine;
   if (url.includes('api.anthropic.com')) {
     claude++;
     return claudeFails ? new Response('{"error":"stub"}', { status: 400 })
@@ -907,8 +910,121 @@ console.log('\n== 15. SCHEDULED CALLS - tallied by job, never charged or blocked
   row('...all of them pass env => job(env)', (sched.match(/dispatchJob\([^;]*?env => /g) || []).length, sites);
 }
 
+console.log('\n== 16. THE SNAPSHOT\'S SECTOR MOVES ==========================================\n');
+{
+  const NAMES = { XLK: 'Technology', XLF: 'Financials', XLE: 'Energy', XLV: 'Health Care', XLY: 'Consumer Discretionary',
+    XLP: 'Consumer Staples', XLI: 'Industrials', XLB: 'Materials', XLRE: 'Real Estate', XLC: 'Communication Services', XLU: 'Utilities' };
+  const FUNDS = Object.keys(NAMES);
+  const sec = iso => at(iso) / 1000;
+  /* Closes by date, every fund on the same series. The session moves all differ, so
+     a percent read against the wrong day's close cannot match by luck. */
+  const CLOSES = { '2026-08-18': 80, '2026-08-19': 82, '2026-12-29': 90, '2026-12-30': 100, '2026-12-31': 103,
+    '2027-01-04': 101, '2027-01-05': 104, '2027-01-06': 100, '2027-01-07': 102, '2027-01-08': 105 };
+  const pct = (d, p) => Math.round((CLOSES[d] - CLOSES[p]) / CLOSES[p] * 10000) / 100;
+  /** Spark for a quote stamped `quoteIso`: bars up to its own session. */
+  const spark = (quoteIso, edit = null) => url => {
+    const day = quoteIso.slice(0, 10), days = Object.keys(CLOSES).filter(d => d <= day).slice(-5);
+    const syms = new URL(url).searchParams.get('symbols').split(',');
+    let result = syms.map(symbol => ({ symbol, response: [{
+      meta: { regularMarketPrice: CLOSES[day], regularMarketTime: sec(quoteIso), chartPreviousClose: 55, regularMarketChangePercent: 77 },
+      timestamp: days.map(d => sec(`${d}T09:30:00-05:00`)), indicators: { quote: [{ close: days.map(d => CLOSES[d]) }] } }] }));
+    if (edit) result = edit(result) ?? result;
+    return new Response(JSON.stringify({ spark: { result } }));
+  };
+  const IDX = ['^GSPC', '^IXIC', '^DJI', '^RUT', 'ES=F', 'NQ=F', 'GC=F', 'SI=F', 'CL=F', '^TNX', '^VIX'];
+  const INDEX_NAMES = ['S&P 500', 'NASDAQ', 'Dow Jones', 'Russell 2000', 'S&P Futures', 'NQ Futures', 'Gold', 'Silver', 'WTI Oil', '10Y Yield', 'VIX'];
+  let seen = [];
+  const world = (sp, charts = true) => (url, init) => {
+    if (!/finance\/(spark|chart)/.test(url)) return null;
+    seen.push({ url, init });
+    if (url.includes('/spark')) return sp(url);
+    if (!charts) return new Response('{}', { status: 404 });
+    const i = IDX.indexOf(decodeURIComponent(url.match(/chart\/([^?]+)/)[1]));
+    return new Response(JSON.stringify({ chart: { result: [{ meta: { regularMarketPrice: 101.25 + i, chartPreviousClose: 100 } }] } }));
+  };
+  const snap = async (clock, quoteIso, edit, kv = memKV(base())) => {
+    NOW = at(clock); seen = []; market = world(spark(quoteIso, edit));
+    return hit(kv, '/market/snapshot');
+  };
+  const of = (r, s = 'XLK') => r.body.sectors.find(e => e.symbol === s);
+  const say = e => `${e.sessionDate} ${e.sessionState} ${e.changePct}`;
+
+  console.log('     shape, cost, and the index half');
+  const kv = memKV({ ...base(), 'market:sectors': JSON.stringify({ sectors: [{ etf: 'XLK', changePct: -9 }], ts: 1 }) });
+  const stored = j(kv.raw);
+  let r = await snap('2027-01-08T11:00:00-05:00', '2027-01-08T10:45:00-05:00', null, kv);
+  row('eleven entries, names and order', j(r.body.sectors.map(e => [e.symbol, e.name])), j(Object.entries(NAMES)));
+  const job = src.match(/const SECTOR_ETFS = \{([\s\S]*?)\n\};/)[1];
+  row('...the same list as the sector job\'s', j([...job.matchAll(/'(\w+)':\s*'([^']+)'/g)].map(m => [m[1], m[2]])), j(Object.entries(NAMES)));
+  row('one whole entry', j(of(r)), j({ symbol: 'XLK', name: 'Technology', price: 105, changePct: pct('2027-01-08', '2027-01-07'),
+    marketTime: at('2027-01-08T10:45:00-05:00'), sessionDate: '2027-01-08', sessionState: 'current', reason: null }));
+  row('Yahoo requests: charts + spark', `${seen.filter(s => s.url.includes('/chart/')).length}+${seen.filter(s => s.url.includes('/spark')).length}`, '11+1');
+  const sp = seen.find(s => s.url.includes('/spark')), q = new URL(sp.url).searchParams;
+  row('the one spark asks for all eleven, five days', `${q.get('symbols')} ${q.get('range')}`, `${FUNDS.join(',')} 5d`);
+  row('same 30-second edge cache as the charts', `${j(sp.init.cf)} ${j(sp.init.cf) === j(seen.find(s => s.url.includes('/chart/')).init.cf)}`, '{"cacheTtl":30,"cacheEverything":true} true');
+  row('Claude calls', r.calls, 0);
+  row('stored records, market:sectors included, unchanged', j(kv.raw), stored);
+  const strip = b => { const c = { ...b }; delete c.sectors; return JSON.stringify(c); };
+  row('key stripped: the index payload, byte for byte', strip(r.body), JSON.stringify({
+    snapshot: IDX.map((ticker, i) => ({ ticker, name: INDEX_NAMES[i], price: 101.25 + i, changePct: 1.25 + i })),
+    ts: NOW,
+    _meta: { source: 'Yahoo Finance', ok: true, delayed: true, note: '11 symbols · 15-min delayed', asOf: null, ttlSeconds: 60, fetchedAt: new Date().toISOString() } }));
+  const bytes = Buffer.byteLength(JSON.stringify(r.body)) - Buffer.byteLength(strip(r.body));
+  console.log(`     added bytes, uncompressed: ${bytes}`);
+  row('added bytes under 2,500', bytes > 0 && bytes < 2500, true);
+
+  console.log('\n     which session a move belongs to');
+  for (const [label, clock, quote, day, prior, state] of [
+    ['pre-open, Friday 08:00 ET',           '2027-01-08T08:00:00-05:00', '2027-01-07T16:00:00-05:00', '2027-01-07', '2027-01-06', 'previous'],
+    ['09:40, feed still on Thursday',       '2027-01-08T09:40:00-05:00', '2027-01-07T16:00:00-05:00', '2027-01-07', '2027-01-06', 'previous'],
+    ['a quote stamped at the bell',         '2027-01-08T09:46:00-05:00', '2027-01-08T09:30:00-05:00', '2027-01-08', '2027-01-07', 'current'],
+    ['intraday 15:59',                      '2027-01-08T15:59:00-05:00', '2027-01-08T15:44:00-05:00', '2027-01-08', '2027-01-07', 'current'],
+    ['16:00, the close',                    '2027-01-08T16:00:00-05:00', '2027-01-08T15:45:00-05:00', '2027-01-08', '2027-01-07', 'closed'],
+    ['after hours 18:00',                   '2027-01-08T18:00:00-05:00', '2027-01-08T16:00:00-05:00', '2027-01-08', '2027-01-07', 'closed'],
+    ['Saturday',                            '2027-01-09T12:00:00-05:00', '2027-01-08T16:00:00-05:00', '2027-01-08', '2027-01-07', 'previous'],
+    ['holiday, Friday 2027-01-01',          '2027-01-01T14:00:00-05:00', '2026-12-31T16:00:00-05:00', '2026-12-31', '2026-12-30', 'previous'],
+    ['Monday after it: Thursday is before', '2027-01-04T11:00:00-05:00', '2027-01-04T10:45:00-05:00', '2027-01-04', '2026-12-31', 'current'],
+    ['EDT, 15:59',                          '2026-08-19T15:59:00-04:00', '2026-08-19T15:44:00-04:00', '2026-08-19', '2026-08-18', 'current'],
+  ]) {
+    r = await snap(clock, quote);
+    const want = `${day} ${state} ${pct(day, prior)}`;
+    row(label, say(of(r)), want);
+    row('  ...all eleven alike / Claude calls', `${r.body.sectors.filter(e => say(e) === want && !e.reason).length}/${r.calls}`, '11/0');
+  }
+
+  console.log('\n     what is missing is named, never omitted');
+  const noon = ['2027-01-08T12:00:00-05:00', '2027-01-08T11:45:00-05:00'];
+  const xle = fn => res => { fn(res.find(x => x.symbol === 'XLE').response[0]); };
+  const gap = e => `${e.price}/${e.changePct}/${e.sessionState}/${e.reason}`;
+  for (const [label, edit, want] of [
+    ['fund absent from the answer', res => res.filter(x => x.symbol !== 'XLE'), 'null/null/null/Yahoo returned no quote for XLE'],
+    ['fund with no price',          xle(x => { x.meta.regularMarketPrice = null; }), 'null/null/null/Yahoo returned no quote for XLE'],
+    ['prior close empty: not two sessions back', xle(x => { x.indicators.quote[0].close[3] = null; }), '105/null/current/Yahoo returned no close for 2027-01-07, the session before 2027-01-08'],
+    ['quote with no time',          xle(x => { delete x.meta.regularMarketTime; }), '105/null/null/the quote carries no time, so its session is unknown'],
+    ['quote stamped before the open', xle(x => { x.meta.regularMarketTime = sec('2027-01-08T08:00:00-05:00'); }), '105/null/null/the quote is not stamped inside a regular session'],
+  ]) {
+    r = await snap(...noon, edit);
+    row(label, gap(of(r, 'XLE')), want);
+    row('  ...eleven entries, the other ten whole', `${r.body.sectors.length}/${r.body.sectors.filter(e => e.changePct != null).length}`, '11/10');
+  }
+  for (const [label, fn, why] of [
+    ['spark answers 503',  () => new Response('{}', { status: 503 }), /^the sector quote request failed: spark 503$/],
+    ['spark throws',       () => { throw new Error('network down'); }, /^the sector quote request failed: network down$/],
+    ['spark answers HTML', () => new Response('<html>'), /^the sector quote request failed: ./],
+  ]) {
+    NOW = at(noon[0]); market = world(fn);
+    r = await hit(memKV(base()), '/market/snapshot');
+    row(`${label}: eleven nulls with the reason`, r.body.sectors.filter(e => e.price === null && e.changePct === null && why.test(e.reason)).length, 11);
+    row('  ...HTTP status, and the indexes intact', `${r.status}/${r.body.snapshot.filter(s => s.changePct != null).length}`, '200/11');
+  }
+  market = world(spark(noon[1]), false);
+  r = await hit(memKV(base()), '/market/snapshot');
+  row('every index chart fails: the sectors are intact', `${r.body.snapshot.filter(s => s.price == null).length}/${r.body.sectors.filter(e => e.changePct != null).length}`, '11/11');
+  market = null;
+}
+
 globalThis.Date = RealDate; globalThis.fetch = realFetch; globalThis.setTimeout = realTimeout;
 
 process.exit(reportVerdict({
-  label: 'daily slot merge', comparisons: t.comparisons, failures: t.failures, minComparisons: 256,
+  label: 'daily slot merge', comparisons: t.comparisons, failures: t.failures, minComparisons: 303,
 }));
