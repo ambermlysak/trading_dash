@@ -41,8 +41,8 @@
  *   8. UNREADABLE KV: the purge must not delete on a failed read, and must not
  *      throw. Deleting on a read error would destroy the exact slot it could not
  *      verify — the same class as instrumentation taking out what it measures.
- *   9. /api/daily request-path spend is gated — a source assertion that the
- *      `maySpend` control is WIRED on both regeneration branches.
+ *   9. /api/daily starts nothing — a source assertion that the handler holds no
+ *      generator, no `waitUntil`, no spend gate and no KV write (2026-12-31).
  *  10. THE POST-OPEN SLOT: its clock (07:15 and 07:30, dispatched outside the
  *      if/else chain because its window is a SUBSET of morning-rows'), the
  *      06:30 PT staleness refusal in both DST regimes, the level band DERIVED
@@ -378,30 +378,17 @@ console.log('\n== 8. UNREADABLE KV - must not delete what it could not verify ==
   row('no binding: eod absent',    out2?.['daily:eod'], 'absent');
 }
 
-console.log('\n== 9. /api/daily request-path spend is gated ================================\n');
+console.log('\n== 9. /api/daily starts NOTHING - a source assertion =========================\n');
 {
-  /* Rule #5's table lists `GET /api/daily` as `maySpend` — degrade. That described
-     the SNAPSHOT regeneration and silently overstated its coverage: the EOD
-     self-heal fired `generateEODSummary` from an ordinary page load with no gate
-     at all. Bounded in practice by that job's own 2h dedup, which is a blast
-     radius, not an authorisation. Gated 2026-08-20.
-
-     This is a source assertion because the branch needs a full request context —
-     headers, KV rate-limit buckets, a live `aiGuard` — that a stub cannot supply
-     honestly. Stated rather than papered over: it proves the gate is WIRED, not
-     that it counts correctly. `aiGuard`'s counting is covered where it is tested. */
+  /* Until 2026-12-31 this section pinned that the two request-path self-heals were
+     GATED. They are gone: a page load never generates. §11 drives the real handler;
+     this pins that the means to start work are not in it at all, which a fixture
+     that happens not to trip a branch cannot show. */
   const handler = grab('handleDailyGet');
-  const eodBranch = handler.slice(handler.indexOf('let eodLoading'), handler.indexOf('// No fetch-path self-heal'));
-  console.log('     EOD self-heal branch:');
-  for (const line of eodBranch.trim().split('\n')) console.log(`       ${line.trim()}`);
-
-  row('EOD self-heal calls generateEODSummary', /generateEODSummary\(env\)/.test(eodBranch), true);
-  row('EOD self-heal is behind maySpend',       /await maySpend\(request, env\)/.test(eodBranch), true);
-  row('maySpend precedes the waitUntil',
-      eodBranch.indexOf('maySpend') < eodBranch.indexOf('ctx.waitUntil'), true);
-  row('snapshot regeneration still gated too',
-      /\(isStale \|\| !isComplete\) && await maySpend\(request, env\)/.test(handler), true);
-  row('handleDailyGet receives request',        /function handleDailyGet\(origin, env, ctx, request\)/.test(src), true);
+  for (const word of ['generate', 'waitUntil', 'maySpend', '.put(', '.delete(']) {
+    row(`handleDailyGet contains no ${word}`, handler.includes(word), false);
+  }
+  row('handleDailyGet takes neither ctx nor request', /function handleDailyGet\(origin, env\) \{/.test(src), true);
 }
 
 console.log('\n== 10. THE POST-OPEN SLOT - its clock, its gates, its refusals ===============\n');
@@ -545,7 +532,7 @@ console.log('\n== 10. THE POST-OPEN SLOT - its clock, its gates, its refusals ==
   //     five hours gone.
   const handler = grab('handleDailyGet');
   row('10g /api/daily reads the slot',      /get\(POSTOPEN_KEY, 'json'\)/.test(handler), true);
-  row('10g ...and merges it as postOpen',   /postOpen: postOpen \|\| null/.test(handler), true);
+  row('10g ...and merges it as postOpen',   /postOpen: postOpen \|\| null/.test(handler) && /\.\.\.slots/.test(handler), true);
   row('10g NO request-path self-heal for it', /generatePostOpenRead\(env\)/.test(handler), false);
   row('10g the slot is read in the same allSettled as its siblings',
       /postOpenRes\] = await Promise\.allSettled/.test(handler), true);

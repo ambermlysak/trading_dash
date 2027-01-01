@@ -17116,7 +17116,21 @@ async function handleWatchlistAuction(symbols, origin, env, ctx) {
   return json(result, 200, origin);
 }
 
-async function handleDailyGet(origin, env, ctx, request) {
+/* A PAGE LOAD NEVER GENERATES A BRIEF (Amber, 2026-12-31). This handler is a READ:
+ * no Claude call, no KV write, no `waitUntil`, whatever it finds. It used to start
+ * `generateDailySnapshot` on a missing, >12h-old or incomplete briefing and
+ * `generateEODSummary` on a missing recap, each charged as ONE call, while the
+ * first also re-ran every watchlist verdict and the sector read (2 + N calls), on
+ * any day of the week. Briefs are written by `scheduled()` (`runScheduledBrief`)
+ * and by the admin routes (`handleAdminBrief`), and from nowhere else.
+ *
+ * It takes neither `ctx` nor `request` on purpose: without them there is nothing
+ * here to start background work with, and nothing to authorise a spend against. */
+const SNAPSHOT_STALE_MS = 43_200_000;   // 12h — the age past which `snapshotStale` is true
+
+async function handleDailyGet(origin, env) {
+  let snapshotRead = true;
+  let slots = { eod: null, eodLoading: false, midday: null, middayLoading: false, postOpen: null };
   try {
     const [snapshotRes, eodRes, middayRes, postOpenRes] = await Promise.allSettled([
       env?.REC_LOG?.get('daily:snapshot', 'json'),
@@ -17124,84 +17138,53 @@ async function handleDailyGet(origin, env, ctx, request) {
       env?.REC_LOG?.get('daily:midday', 'json'),
       env?.REC_LOG?.get(POSTOPEN_KEY, 'json'),
     ]);
-    const snapshot = snapshotRes.status === 'fulfilled' ? snapshotRes.value : null;
+    snapshotRead   = snapshotRes.status === 'fulfilled';
+    const snapshot = snapshotRead ? snapshotRes.value : null;
     const eod      = eodRes.status === 'fulfilled' ? eodRes.value : null;
     const midday   = middayRes.status === 'fulfilled' ? middayRes.value : null;
     /* THE FOURTH SLOT. Read alongside the other three and merged into the same
        envelope — one more binding op on a path that already costs three.
-       NO REQUEST-PATH SELF-HEAL, deliberately, and for the midday pulse's
-       reason rather than the EOD one: this job spends a Claude call and is
-       meaningful only inside its own 45-minute window, so a page load at 2pm
-       triggering it would buy a billed call to describe an open five hours gone.
-       The 07:30 PT firing is the only retry it gets. */
+       It never had a request-path self-heal; from 2026-12-31 no slot has one. */
     const postOpen = postOpenRes.status === 'fulfilled' ? postOpenRes.value : null;
 
     const ptNow     = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }));
     const isWeekday = ptNow.getDay() >= 1 && ptNow.getDay() <= 5;
     const minsPT    = ptNow.getHours() * 60 + ptNow.getMinutes();
 
-    /* Auto-trigger EOD generation if the market is closed, the data is missing,
-       and we have API access.
-
-       GATED ON `maySpend`, 2026-08-20. It was not, and rule #5's own table said
-       `/api/daily` was — the table described the SNAPSHOT regeneration below and
-       silently overstated its coverage of this branch. This is a Claude call
-       fired from an ordinary page load, so it belongs behind the same ceiling as
-       every other request-path spend. `maySpend` DEGRADES rather than rejects:
-       the cached briefing and every other slot still paint, and `eodLoading`
-       simply stays false, which is already the "no recap yet" state the card
-       renders. `generateEODSummary`'s own 2h dedup bounded the blast radius
-       before this and still does; it was never the authorisation.
-
-       Ordering, per the note at the `maySpend` call site below: it INCREMENTS, so
-       it is asked last — only once this branch knows it would actually spend. */
-    let eodLoading = false;
-    if (!eod && ctx && env?.ANTHROPIC_API_KEY && isWeekday && minsPT >= 780
-        && await maySpend(request, env)) {
-      // Market closes at 1pm PT; allow generation from 1pm through midnight
-      ctx.waitUntil(generateEODSummary(env));
-      eodLoading = true;
-    }
-
-    // No fetch-path self-heal for the midday pulse: the pipeline (~50s) outruns
-    // the ~30s fetch-context waitUntil budget, so a trigger here can never
-    // complete — it only burns Yahoo quota and a billed Claude call per page
-    // poll. The cron retries every 15 min from 11:30am to 1pm PT instead, and
-    // POST /api/admin/refresh-midday covers manual regeneration. middayLoading
-    // just tells the UI a cron run is still expected shortly.
-    const middayLoading = !midday && isWeekday && minsPT >= 690 && minsPT < 800;
+    // `eodLoading` meant "this request started a recap". No request does any more,
+    // so it is always false; the key stays because both pages read it.
+    // `middayLoading` only ever said a cron run is still expected shortly.
+    slots = {
+      eod: eod || null, eodLoading: false,
+      midday: midday || null, middayLoading: !midday && isWeekday && minsPT >= 690 && minsPT < 800,
+      postOpen: postOpen || null,
+    };
 
     if (snapshot) {
       const isComplete = (snapshot.newsCards?.length || 0) > 0 || snapshot.opportunity;
-      const isStale    = Date.now() - (snapshot.ts || 0) > 43_200_000;
-      // Regenerate in background if the cron missed (stale) OR left an empty/failed
-      // snapshot (incomplete) — the latter recovers a blank briefing on first visit.
-      // The cached briefing is served to anyone; only the REGENERATION is gated.
-      if (ctx && env?.ANTHROPIC_API_KEY && (isStale || !isComplete) && await maySpend(request, env)) {
-        ctx.waitUntil(generateDailySnapshot(env));
-      }
-      // Signal "still preparing" when there's nothing useful yet, so the UI shows a
-      // friendly loading state instead of an empty briefing.
-      const loading = !isComplete;
+      const isStale    = Date.now() - (snapshot.ts || 0) > SNAPSHOT_STALE_MS;
+      const loading = !isComplete;   // incomplete: there is nothing useful to show yet
       return json({
-        ...snapshot, eod: eod || null, eodLoading, midday: midday || null, middayLoading,
-        postOpen: postOpen || null, loading,
+        ...snapshot, ...slots, loading, snapshotStale: isStale,
         _meta: srcMeta('Claude synthesis', {
           ok: isComplete, ttlSeconds: TTL.daily,
           asOf: snapshot.ts ? new Date(snapshot.ts).toISOString() : null,
-          note: '6am PT briefing' + (isStale ? ' · regenerating' : ''),
+          note: '6am PT briefing' + (isStale ? ' · older than 12h' : ''),
         }),
       }, 200, origin);
     }
   } catch (_) {}
 
-  // No morning snapshot — kick off generation, if this caller is allowed to spend.
-  if (ctx && env?.ANTHROPIC_API_KEY && await maySpend(request, env)) {
-    ctx.waitUntil(generateDailySnapshot(env));
-  }
+  /* NO BRIEFING STORED. The other slots are served anyway: nothing on this path
+     repairs the briefing now, so dropping them would hide a real post-open read,
+     pulse or recap for the rest of the day. `snapshotStale` is null, not false —
+     there is no record to have an age. A failed read is not "not written". */
   return json({
-    loading: true, ts: Date.now(),
-    _meta: srcMeta('Claude synthesis', { ok: false, ttlSeconds: TTL.daily, note: 'generating' }),
+    ...slots, loading: true, snapshotStale: null, ts: Date.now(),
+    _meta: srcMeta('Claude synthesis', { ok: false, ttlSeconds: TTL.daily,
+      note: snapshotRead
+        ? 'no briefing stored — the scheduled runs write it, a page load never does'
+        : 'the stored briefing could not be read' }),
   }, 200, origin);
 }
 
@@ -19923,7 +19906,7 @@ export default {
           if (g) return g;
           return await handleEarningsAnalysis(sub, url.searchParams, origin, env, ctx);
         }
-        case 'daily':    return await handleDailyGet(origin, env, ctx, request);
+        case 'daily':    return await handleDailyGet(origin, env);
         /* Print vs tape. A read-only KV assembly — zero fetches, zero writes and
            no Claude call anywhere on the path — so it takes `requireSecret`
            (the same `x-dash-key`) rather than `aiGuard`. Both check the same
