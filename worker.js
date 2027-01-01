@@ -18029,8 +18029,105 @@ async function purgeStaleDailySlots(env, today = ptDate()) {
   return outcome;
 }
 
-/* ── Cron: daily snapshot ── */
-async function generateDailySnapshot(env) {
+/* ═══════════════════════════════════════════════════════════════════════════
+   SCHEDULED BRIEFS: three attempts each, 15 minutes apart (Amber, 2026-12-31)
+
+   No page load repairs a brief any more, so the cron has to. Both slots get the
+   same rule: on a trading day, try at the first tick, and again at the next two
+   only while there is no complete record from this window.
+
+   A RETRY WRITES THE BRIEF ONLY. The briefing job also refreshes every watchlist
+   verdict and the sector read (N + 1 Claude calls), and a failed headline used to
+   re-buy all of them at 06:15. `fanoutStartedTs` is written just BEFORE the
+   verdicts start, so a later attempt runs them only if no earlier one got there.
+
+   `briefrun:{slot}:{PT-DATE}` — { attempts: [{ tick, startedTs }], fanoutStartedTs }.
+   The stamp is written BEFORE the work: a tick delivered twice finds its own entry
+   and stops. If the stamp cannot be read or written, nothing starts. KV has no
+   compare-and-set, so two deliveries in the same instant can still both pass.
+
+   06:30 PT is 13:30/14:30 UTC and 13:45 PT is 20:45/21:45 UTC: inside the 12-22
+   window in both regimes (rule #2).
+   ═══════════════════════════════════════════════════════════════════════════ */
+const BRIEF_TICKS = {
+  briefing: ['06:00', '06:15', '06:30'],
+  eod:      ['13:15', '13:30', '13:45'],
+};
+const BRIEF_FRESH_MS = 7_200_000;   // 2h: a complete record this young satisfies the window
+const BRIEF_RUN_TTL  = 259_200;     // 3 days, for reading back what each tick did
+
+/** Which brief attempt a PT clock time is, or null. `late` marks the third tick,
+ *  which falls outside the if/else branch windows in scheduled(). */
+function briefDueAt(h, m) {
+  const p2 = n => String(n).padStart(2, '0');
+  const tick = `${p2(h)}:${p2(Math.floor(m / 15) * 15)}`;
+  for (const slot of Object.keys(BRIEF_TICKS)) {
+    const i = BRIEF_TICKS[slot].indexOf(tick);
+    if (i >= 0) return { slot, tick, late: i === BRIEF_TICKS[slot].length - 1 };
+  }
+  return null;
+}
+
+/** Does the stored record satisfy its slot for this window? */
+function briefIsFresh(slot, rec, todayPt) {
+  if (!rec || dailySlotPtDate(rec) !== todayPt || !(Date.now() - rec.ts < BRIEF_FRESH_MS)) return false;
+  return slot === 'eod' ? rec.complete === true : Boolean((rec.newsCards?.length || 0) > 0 || rec.opportunity);
+}
+
+/** One scheduled attempt. Returns what it did, for the log and the checks. */
+async function runScheduledBrief(env, slot, tick, todayPt) {
+  const kv = env?.REC_LOG;
+  const key = `briefrun:${slot}:${todayPt}`;
+  const done = (did, why) => { console.log(`[cron] brief ${slot} ${todayPt} ${tick} · ${did}${why ? ` · ${why}` : ''}`); return { did, why }; };
+
+  let run, rec;
+  try {
+    run = (await kv.get(key, 'json')) || { attempts: [], fanoutStartedTs: null };
+    rec = await kv.get(slot === 'eod' ? 'daily:eod' : 'daily:snapshot', 'json');
+  } catch (e) { return done('not-started', `the run stamp or the stored record could not be read: ${e.message}`); }
+
+  const needBrief  = !briefIsFresh(slot, rec, todayPt);
+  const needFanout = slot === 'briefing' && !run.fanoutStartedTs;
+  if (run.attempts.some(a => a.tick === tick))             return done('skipped', 'this tick already ran');
+  if (run.attempts.length >= BRIEF_TICKS[slot].length)     return done('skipped', 'attempts used up');
+  if (!needBrief && !needFanout)                           return done('skipped', 'a complete record is stored');
+
+  const save = () => kv.put(key, JSON.stringify(run), { expirationTtl: BRIEF_RUN_TTL });
+  run.attempts.push({ tick, startedTs: Date.now() });
+  try { await save(); } catch (e) { return done('not-started', `the run stamp could not be written: ${e.message}`); }
+
+  const mark = instrMark();
+  const did = [];
+  if (needBrief) did.push(`brief:${slot === 'eod' ? await generateEODSummary(env) : await generateDailySnapshot(env)}`);
+  if (needFanout) {
+    run.fanoutStartedTs = Date.now();
+    try { await save(); } catch (e) { return done(did.join('+') || 'nothing', `verdicts not started, the stamp could not be written: ${e.message}`); }
+    await refreshBriefingFanout(env);
+    did.push('verdicts+sectors');
+    /* Re-stamp with the WHOLE job's cost: the `_instr` written with the briefing
+       covers only the briefing. A stored payload still reading phase `briefing`
+       means the fan-out never finished. */
+    await stampInstr(env, 'daily:snapshot', mark, 'complete', 172800);
+  }
+  return done(did.join('+'));
+}
+
+/** The briefing job's other half: every watchlist verdict, then the sector read.
+ *  Started by the scheduled briefing and by `refresh-daily?full=1`, nothing else. */
+async function refreshBriefingFanout(env) {
+  await refreshWatchlistAnalyses(env);
+  try {
+    const sectors = await generateSectors(env);
+    console.log(sectors ? '[cron] sectors pre-warmed' : '[cron] sectors pre-warm failed');
+  } catch (e) {
+    console.error('[cron] sectors pre-warm error:', e.message);
+  }
+}
+
+/* ── The morning briefing: ONE Claude call, `daily:snapshot` only ──
+   Returns 'fresh' | 'written' | 'kept-prior' | 'placeholder'. `force` (the admin
+   route) skips the 2h dedup. */
+async function generateDailySnapshot(env, { force = false } = {}) {
   const mark = instrMark();
   // FRED supplies the statistical-release dates; FOMC comes from the hardcoded table.
   const fredEvents = (await getEconReleases(env)).events;
@@ -18042,9 +18139,9 @@ async function generateDailySnapshot(env) {
     existingSnapshot = await env?.REC_LOG?.get('daily:snapshot', 'json');
     const isComplete = existingSnapshot &&
       ((existingSnapshot.newsCards?.length || 0) > 0 || existingSnapshot.opportunity);
-    if (existingSnapshot && isComplete && Date.now() - existingSnapshot.ts < 7_200_000) {
+    if (!force && existingSnapshot && isComplete && Date.now() - existingSnapshot.ts < BRIEF_FRESH_MS) {
       console.log('[cron] snapshot fresh, skipping');
-      return;
+      return 'fresh';
     }
   } catch (_) {}
 
@@ -18177,8 +18274,9 @@ Return ONLY valid JSON, no markdown fences.`;
 
   // Cache the headline snapshot only if it has content. On failure, preserve any
   // existing complete snapshot rather than overwriting it with an empty shell
-  // (and leave the cache "incomplete" so handleDailyGet retries on next visit).
-  // NOTE: a headline failure must NOT abort the watchlist/sector refresh below.
+  // (and leave it incomplete so the next scheduled attempt retries).
+  // NOTE: a headline failure returns, it does not throw: the caller still runs the
+  // watchlist/sector refresh.
   const hasContent = snapshot && ((snapshot.newsCards?.length || 0) > 0 || snapshot.opportunity);
   if (hasContent) {
     await env?.REC_LOG?.put(
@@ -18200,14 +18298,16 @@ Return ONLY valid JSON, no markdown fences.`;
        to an earlier PT day, so a same-day re-run replaces its OWN slot and leaves
        the siblings byte-identical. */
     await purgeStaleDailySlots(env, todayPt);
+    return 'written';
   } else {
     const existingComplete = existingSnapshot &&
       ((existingSnapshot.newsCards?.length || 0) > 0 || existingSnapshot.opportunity);
     if (existingComplete) {
       console.warn('[cron] headline generation failed — keeping prior complete snapshot');
+      return 'kept-prior';
     } else {
       // Nothing usable anywhere: write a minimal headline so the page isn't broken,
-      // but with ts=0 so handleDailyGet treats it as stale and keeps retrying.
+      // but with ts=0 so the next scheduled attempt does not read it as fresh.
       await env?.REC_LOG?.put(
         'daily:snapshot',
         /* The levels ride on the placeholder too. A Claude failure and a Yahoo
@@ -18220,27 +18320,9 @@ Return ONLY valid JSON, no markdown fences.`;
         { expirationTtl: 172800 },
       );
       console.warn('[cron] headline generation failed and no prior snapshot — wrote stale placeholder');
+      return 'placeholder';
     }
   }
-
-  // Refresh the consolidated recommendation for every Watchlist-tab ticker so the
-  // columns are current each morning without the user clicking into each stock.
-  await refreshWatchlistAnalyses(env);
-
-  // Pre-warm sector intelligence so the Market tab loads instantly in the morning
-  // instead of forcing the first visitor through a ~50s cold-cache regeneration.
-  try {
-    const sectors = await generateSectors(env);
-    console.log(sectors ? '[cron] sectors pre-warmed' : '[cron] sectors pre-warm failed');
-  } catch (e) {
-    console.error('[cron] sectors pre-warm error:', e.message);
-  }
-
-  // Re-stamp with the WHOLE job's cost. The inline `_instr` above only covers the
-  // briefing itself, because that write happens before the watchlist and sector
-  // fan-out. `phase` is the tell: a stored payload still reading `briefing` means
-  // this function never reached the end.
-  await stampInstr(env, 'daily:snapshot', mark, 'complete', 172800);
 }
 
 /* ── Cron: refresh per-ticker watchlist analysis ──
@@ -18262,8 +18344,9 @@ async function refreshWatchlistAnalyses(env) {
   console.log(`[cron] ${tickers.length} watchlist analyses refreshed`);
 }
 
-/* ── Cron: end-of-day summary (1:15pm PT, ~15 min after market close) ── */
-async function generateEODSummary(env) {
+/* ── Cron: end-of-day summary (1:15pm PT, ~15 min after market close) ──
+   ONE Claude call, `daily:eod` only. Returns 'fresh' | 'written' | 'placeholder'. */
+async function generateEODSummary(env, { force = false } = {}) {
   const mark = instrMark();
   // FRED supplies the statistical-release dates; FOMC comes from the hardcoded table.
   const fredEvents = (await getEconReleases(env)).events;
@@ -18271,9 +18354,9 @@ async function generateEODSummary(env) {
     const existing = await env?.REC_LOG?.get('daily:eod', 'json');
     // `complete` is the content term. Without it a placeholder written on a Claude
     // failure satisfied this check for two hours and killed the retry.
-    if (existing && existing.complete && Date.now() - existing.ts < 7_200_000) {
+    if (!force && existing && existing.complete && Date.now() - existing.ts < BRIEF_FRESH_MS) {
       console.log('[cron] eod fresh, skipping');
-      return;
+      return 'fresh';
     }
   } catch (_) {}
 
@@ -18377,6 +18460,7 @@ If you reference an FOMC meeting or CPI release, use ONLY the macro calendar abo
   console.log(generated
     ? '[cron] eod summary saved'
     : '[cron] eod generation FAILED — wrote placeholder with ts:0 so the next firing retries');
+  return generated ? 'written' : 'placeholder';
 }
 
 /* ── Cron: midday market pulse (11:30am PT) ──
@@ -20259,10 +20343,20 @@ export default {
     const chanScanDue = chanScanDueAt(h, m);
     if (chanScanDue) dispatchJob(ctx, 'channel-scan', () => collectChannelScan(env, { nowMs: event.scheduledTime, todayPt: iso }));
 
+    /* ── THE THIRD BRIEF ATTEMPT (06:30 and 13:45 PT) — beside the chain ──────
+       The first two ticks of each slot sit inside branches that already own them;
+       the third falls outside both windows, and widening either branch would widen
+       its other jobs too. The log line names it. */
+    const briefDue = briefDueAt(h, m);
+    if (briefDue?.late) {
+      dispatchJob(ctx, briefDue.slot === 'eod' ? 'eod-summary' : 'morning-briefing',
+        () => runScheduledBrief(env, briefDue.slot, briefDue.tick, iso));
+    }
+
     let branch = 'idle';                        // in-window wakeup with no job due
     if (h === 6 && m < 30) {
       branch = 'morning-briefing';
-      dispatchJob(ctx, 'morning-briefing', () => generateDailySnapshot(env));   // 6:00am PT
+      dispatchJob(ctx, 'morning-briefing', () => runScheduledBrief(env, 'briefing', briefDue.tick, iso));   // 6:00am PT, retry 6:15
     } else if (h === 7 && m < 45) {
       /* 7:00am PT — SWEEP ONLY. Writes a fresh `long:{TICKER}` row for every
          watchlist name and banks the `open` slot of the sweep archive. It
@@ -20301,7 +20395,7 @@ export default {
       dispatchJob(ctx, 'midday-pulse', () => generateMiddaySnapshot(env));      // 11:30am PT (retries to 1pm; KV dedup skips once complete)
     } else if (h === 13 && m >= 15 && m < 45) {
       branch = 'eod+iv-sweep+macro';
-      dispatchJob(ctx, 'eod-summary', () => generateEODSummary(env));           // 1:15pm PT
+      dispatchJob(ctx, 'eod-summary', () => runScheduledBrief(env, 'eod', briefDue.tick, iso));   // 1:15pm PT, retry 1:30
       dispatchJob(ctx, 'iv-sweep', () => recordWatchlistIv(env));               // 1:15pm PT one IV sample per watchlist name
       /* 1:15pm PT, NOT the 2:00pm branch. `collectMoveSeries` runs at 2:00pm, so
          a macro record written here is 45 minutes old when the move sweep could
@@ -20352,6 +20446,7 @@ export default {
 
     console.log(
       `[cron] ${at} · ${via} · trading day · branch=${branch}`
+      + (briefDue?.late ? ` + brief-retry=${briefDue.slot}` : '')
       + (ptLabel ? ` + print-tape=${ptLabel}` : '')
       + (postOpenDue ? ' + post-open-read' : '')
       + (chanScanDue ? ' + channel-scan' : '') +

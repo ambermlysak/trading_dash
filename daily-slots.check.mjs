@@ -545,6 +545,233 @@ console.log('\n== 10. THE POST-OPEN SLOT - its clock, its gates, its refusals ==
   row('10h the log line names it when due',  /\+ \(postOpenDue \? ' \+ post-open-read' : ''\)/.test(src), true);
 }
 
+/* ── §11 on drive the REAL default export: fetch() and scheduled() ─────────────
+   Offline: one fetch stub, one fixed clock, one Map-backed KV. Yahoo answers 404
+   everywhere except one screener row, so what a route does AFTER good market data
+   is not exercised; the positive controls are what show a spend branch is reachable
+   under this stub at all. */
+const RealDate = Date, realFetch = globalThis.fetch;
+const con = { log: console.log, warn: console.warn, error: console.error };
+let NOW = RealDate.parse('2027-01-08T09:00:00-08:00');
+let claude = 0, claudeFails = false;
+const ANSWER = JSON.stringify({ headline: 'H', body: 'B', open: { headline: 'o', body: 'b' },
+  newsCards: [{ title: 't', body: 'b', tag: 'Macro' }], opportunity: null, avoid: null, narrative: 'N' });
+globalThis.Date = class extends RealDate {
+  constructor(...a) { if (a.length) super(...a); else super(NOW); }
+  static now() { return NOW; }
+};
+globalThis.fetch = async (u) => {
+  const url = String(u?.url || u);
+  if (url.includes('api.anthropic.com')) {
+    claude++;
+    return claudeFails ? new Response('{"error":"stub"}', { status: 400 })
+      : new Response(JSON.stringify({ content: [{ type: 'text', text: ANSWER }], stop_reason: 'end_turn' }));
+  }
+  if (url.includes('scrIds=day_gainers')) {
+    return new Response(JSON.stringify({ finance: { result: [{ quotes: [{ symbol: 'GAIN', shortName: 'Gain', exchange: 'NMS',
+      quoteType: 'EQUITY', regularMarketPrice: 10, regularMarketChangePercent: 12, regularMarketVolume: 5e6, averageDailyVolume10Day: 1e6 }] }] } }));
+  }
+  return new Response('{}', { status: 404 });
+};
+/* TIMERS ARE INSTANT. The SEC reader sleeps until the clock passes its last call,
+   and this clock is set backwards between cases: real timers hung for hours. */
+const realTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, _ms, ...a) => realTimeout(fn, 0, ...a);
+const W = await import('./worker.js');
+
+const quiet = async (fn) => {
+  const lines = [];
+  console.log = console.warn = console.error = (...a) => lines.push(a.join(' '));
+  try { return { out: await fn(), lines }; } finally { Object.assign(console, con); }
+};
+function memKV(raw) {
+  const failPut = new Set(), failGet = new Set();
+  return { raw, failPut, failGet,
+    async get(k, ty) { if (failGet.has(k)) throw new Error('KV down'); return k in raw ? (ty === 'json' ? JSON.parse(raw[k]) : raw[k]) : null; },
+    async put(k, v) { if (failPut.has(k)) throw new Error('KV down'); raw[k] = v; },
+    async delete(k) { delete raw[k]; },
+    async list({ prefix = '' } = {}) { return { keys: Object.keys(raw).filter(k => k.startsWith(prefix)).map(name => ({ name })), list_complete: true }; } };
+}
+const envOf = kv => ({ REC_LOG: kv, AI_GATE_SECRET: 's', ANTHROPIC_API_KEY: 'k' });
+/** One request through fetch(), background work included. */
+async function hit(kv, path, init = {}) {
+  const was = claude, jobs = [];
+  const { out, lines } = await quiet(async () => {
+    const r = await W.default.fetch(new Request('https://w.dev/api' + path, { ...init,
+      headers: { Origin: 'http://localhost', 'x-dash-key': 's', ...(init.headers || {}) } }), envOf(kv), { waitUntil: p => jobs.push(p) });
+    await Promise.allSettled(jobs);
+    return { status: r.status, body: await r.json().catch(() => null) };
+  });
+  return { ...out, lines, calls: claude - was };
+}
+/** One cron firing at a PT wall-clock instant, all dispatched work included. */
+async function tick(kv, iso) {
+  NOW = RealDate.parse(iso);
+  const was = claude, jobs = [];
+  const { lines } = await quiet(async () => {
+    await W.default.scheduled({ scheduledTime: NOW, cron: '*/15 12-22 * * *' }, envOf(kv), { waitUntil: p => jobs.push(p) });
+    await Promise.allSettled(jobs);
+  });
+  return { calls: claude - was, lines, cron: lines.find(l => l.includes('branch=')) || '' };
+}
+const LIST = ['AAPL', 'NVDA', 'SMR'];
+const at = iso => RealDate.parse(iso);
+const daily = (day, clock, x) => JSON.stringify({ ...x, ptDate: day, ts: at(`${day}T${clock}-08:00`) });
+const base = () => ({ 'watchlist:tickers': JSON.stringify(LIST), 'admin:token': 'tok' });
+const verdicts = () => Object.fromEntries(LIST.map(s => [`analysis:${s}`, JSON.stringify({ rating: 'HOLD', confidence: 60,
+  recommendation: 'r', drivers: ['d'], summary: 's', changedSince: 'c', basisAfterStop: 'not_applicable', ts: NOW })]));
+const fullDay = day => ({
+  'daily:snapshot': daily(day, '06:01:00', { headline: 'brief', newsCards: [{ title: 't' }] }),
+  'daily:postopen': daily(day, '07:16:00', { body: 'post-open', complete: true }),
+  'daily:midday':   daily(day, '11:31:00', { narrative: 'pulse' }),
+  'daily:eod':      daily(day, '13:16:00', { body: 'recap', complete: true }) });
+const without = (o, k) => { const c = { ...o }; delete c[k]; return c; };
+
+console.log('\n== 11. NO GET A PAGE SENDS ON LOAD STARTS A CLAUDE CALL =====================\n');
+{
+  /* Listed from the two dashboards' load paths, 2026-12-31: decision_dash
+     index.html (main view, Channels view, ticker page) and dashboard.html (every
+     tab it primes). Hand-kept: a GET added to either page must be added here. */
+  const SYMS = LIST.join(',');
+  const LOAD = [
+    '/watchlist', `/watchlist/batch?symbols=${SYMS}`, `/long/batch?symbols=${SYMS}`, '/calendar/holidays',
+    '/printtape?date=2027-01-08', '/market/snapshot', '/market/econ-calendar?limit=12', '/daily',
+    '/market/sectors?cached=1', '/radar', '/income/list', '/income/batch?symbols=KO', '/channel/scan',
+    '/analysis/AAPL', '/chart/AAPL?range=1y&interval=1d', '/quote/AAPL', '/short/AAPL', '/insider/AAPL', '/13f/AAPL',
+    '/track/AAPL', '/news/AAPL',
+    '/market/mood', '/market/movers', '/market/ipos', '/market/week-ahead', '/market/sectors',
+    '/market/scanner?preset=momentum&cached=1', '/market/scanner?preset=momentum', '/market/golden-cross',
+    `/watchlist/auction?symbols=${SYMS}`,
+  ];
+  console.log(`     ${LOAD.length} GETs per load`);
+  const D = '2027-01-08';   // a Friday
+  const CASES = [
+    ['briefing missing',                    `${D}T09:00:00-08:00`, () => without(fullDay(D), 'daily:snapshot')],
+    ['briefing 13 hours old',               `${D}T19:01:00-08:00`, () => fullDay(D)],
+    ['briefing incomplete',                 `${D}T09:00:00-08:00`, () => ({ ...fullDay(D), 'daily:snapshot': JSON.stringify({ headline: 'x', newsCards: [], opportunity: null, ts: 0, ptDate: D }) })],
+    ['close recap missing, weekday 14:00',  `${D}T14:00:00-08:00`, () => without(fullDay(D), 'daily:eod')],
+    ['Saturday, Friday\'s records',         '2027-01-09T09:00:00-08:00', () => fullDay(D)],
+    ['2027-01-01, a holiday Friday',        '2027-01-01T14:00:00-08:00', () => fullDay('2026-12-31')],
+  ];
+  for (const [label, iso, seed] of CASES) {
+    NOW = at(iso);
+    const kv = memKV({ ...base(), ...seed(), ...verdicts() });
+    const before = { ...kv.raw };
+    const spent = [];
+    let answered = 0;
+    for (const p of LOAD) { const r = await hit(kv, p); if (r.body != null) answered++; if (r.calls) spent.push(`${p}:${r.calls}`); }
+    row(`${label}: Claude calls`, spent.join(' '), '');
+    row('  ...every GET answered JSON', answered, LOAD.length);
+    row('  ...stored records changed', Object.keys(before).filter(k => kv.raw[k] !== before[k]).join(','), '');
+    row('  ...no spend counter was charged', Object.keys(kv.raw).some(k => k.startsWith('ratelimit:ai')), false);
+  }
+
+  NOW = at(`${D}T14:00:00-08:00`);
+  console.log('\n     positive controls: the same stub, the paths that MAY spend');
+  row('scanner?refresh=1',             (await hit(memKV(base()), '/market/scanner?preset=momentum&refresh=1')).calls, 1);
+  row('sectors?refresh=1',             (await hit(memKV(base()), '/market/sectors?refresh=1')).calls, 1);
+  row('week-ahead?refresh=1',          (await hit(memKV(base()), '/market/week-ahead?refresh=1')).calls, 1);
+  row('batch, 3 names with no verdict', (await hit(memKV(base()), `/watchlist/batch?symbols=${SYMS}`)).calls, 3);
+  for (const p of ['/market/sectors?refresh=1', '/market/week-ahead?refresh=1']) {
+    const r = await hit(memKV(base()), p, { headers: { 'x-dash-key': 'wrong' } });
+    row(`${p} with a wrong key`, `${r.status}/${r.calls}`, '401/0');
+  }
+  row('scanner?refresh=1 with a wrong key', (await hit(memKV(base()), '/market/scanner?preset=momentum&refresh=1', { headers: { 'x-dash-key': 'wrong' } })).calls, 0);
+
+  console.log('\n     what the reads say');
+  let r = await hit(memKV(base()), '/market/sectors');
+  row('sectors, nothing stored', `${r.status}/${r.calls}/${r.body.empty}/${/no sector read is stored/.test(r.body.reason)}`, '200/0/true/true');
+  const sect = h => JSON.stringify({ sectors: [{ sector: 'Tech', etf: 'XLK' }], ts: NOW - h * 3_600_000 });
+  r = await hit(memKV({ ...base(), 'market:sectors': sect(5) }), '/market/sectors');
+  row('sectors, 5 hours old', `${r.calls}/${r.body.stale}/${r.body.ageSeconds}/${r.body.sectors.length}`, '0/true/18000/1');
+  r = await hit(memKV({ ...base(), 'market:sectors': sect(3) }), '/market/sectors');
+  row('sectors, 3 hours old', `${r.calls}/${r.body.stale}`, '0/false');
+  const broken = memKV(base()); broken.failGet.add('market:sectors');
+  r = await hit(broken, '/market/sectors');
+  row('sectors, KV read failed: named, not "none stored"', r.body.reason, 'the stored copy could not be read: KV down');
+  r = await hit(memKV(base()), '/market/week-ahead');
+  row('week-ahead, nothing stored', `${r.body.empty}/${r.body.events.length}/${/^Not written/.test(r.body.overview)}`, 'true/0/true');
+  r = await hit(memKV(base()), '/market/scanner?preset=momentum');
+  row('scanner list without tags', `${r.body.results.length}/${r.body.catalystsTagged}`, '1/false');
+  r = await hit(memKV({ ...base(), ...fullDay(D) }), '/daily');
+  row('daily, 8h old: snapshotStale', r.body.snapshotStale, false);
+  NOW = at(`${D}T19:01:00-08:00`);
+  r = await hit(memKV({ ...base(), ...fullDay(D) }), '/daily');
+  row('daily, 13h old: snapshotStale', r.body.snapshotStale, true);
+  r = await hit(memKV({ ...base(), ...without(fullDay(D), 'daily:snapshot') }), '/daily');
+  row('daily, no briefing: loading / snapshotStale', `${r.body.loading}/${r.body.snapshotStale}`, 'true/null');
+  row('  ...and the other three slots are served', [r.body.eod?.body, r.body.midday?.narrative, r.body.postOpen?.body].join(','), 'recap,pulse,post-open');
+}
+
+console.log('\n== 12. SCHEDULED RETRIES - three attempts, brief only ========================\n');
+{
+  const D = '2027-01-08', stamp = (kv, slot) => JSON.parse(kv.raw[`briefrun:${slot}:${D}`] || 'null');
+  const T = (c) => `${D}T${c}:00-08:00`;
+  const good = { Q: 1 + LIST.length + 1 };   // brief + one per name + sectors
+
+  let kv = memKV(base());
+  row('06:00 clean run: calls', (await tick(kv, T('06:00'))).calls, good.Q);
+  row('06:15 after success: calls', (await tick(kv, T('06:15'))).calls, 0);
+  row('06:30 after success: calls', (await tick(kv, T('06:30'))).calls, 0);
+  row('...attempts stamped', stamp(kv, 'briefing').attempts.map(a => a.tick).join(','), '06:00');
+
+  // Missing after the first run, then present. One HTTP attempt per call (a 400 is not retried).
+  kv = memKV(base()); claudeFails = true;
+  row('06:00 Claude down: calls tried', (await tick(kv, T('06:00'))).calls, good.Q);
+  row('...record is not complete', JSON.parse(kv.raw['daily:snapshot']).newsCards.length, 0);
+  claudeFails = false;
+  row('06:15 retry: the brief only', (await tick(kv, T('06:15'))).calls, 1);
+  row('...record is complete', JSON.parse(kv.raw['daily:snapshot']).newsCards.length, 1);
+  row('06:30: nothing left to do', (await tick(kv, T('06:30'))).calls, 0);
+
+  // Never succeeds: stops at three, and a repeat of any tick adds nothing.
+  kv = memKV(base()); claudeFails = true;
+  const seq = [];
+  for (const c of ['06:00', '06:00', '06:15', '06:15', '06:30', '06:30', '06:45']) seq.push(`${c}=${(await tick(kv, T(c))).calls}`);
+  row('always failing, each tick delivered twice', seq.join(' '), `06:00=${good.Q} 06:00=0 06:15=1 06:15=0 06:30=1 06:30=0 06:45=0`);
+  row('...attempts stamped', stamp(kv, 'briefing').attempts.length, 3);
+
+  // The first run died before the verdicts: the retry does both halves.
+  claudeFails = false;
+  kv = memKV({ ...base(), [`briefrun:briefing:${D}`]: JSON.stringify({ attempts: [{ tick: '06:00', startedTs: 1 }], fanoutStartedTs: null }) });
+  row('first run never reached the verdicts: 06:15', (await tick(kv, T('06:15'))).calls, good.Q);
+
+  // The close recap.
+  const eodSeed = { ...base(), ...without(fullDay(D), 'daily:eod') };
+  kv = memKV({ ...eodSeed }); claudeFails = true;
+  row('13:15 recap fails: calls', (await tick(kv, T('13:15'))).calls, 1);
+  row('...stored as a placeholder', JSON.parse(kv.raw['daily:eod']).complete, false);
+  claudeFails = false;
+  row('13:30 retry: calls', (await tick(kv, T('13:30'))).calls, 1);
+  row('...now complete', JSON.parse(kv.raw['daily:eod']).complete, true);
+  let f = await tick(kv, T('13:45'));
+  row('13:45 after success: calls', f.calls, 0);
+  row('...branch idle, the retry named on the line', /branch=idle \+ brief-retry=eod/.test(f.cron), true);
+  kv = memKV({ ...eodSeed }); claudeFails = true;
+  const es = [];
+  for (const c of ['13:15', '13:30', '13:45', '14:45']) es.push(`${c}=${(await tick(kv, T(c))).calls}`);
+  row('recap always failing', es.join(' '), '13:15=1 13:30=1 13:45=1 14:45=0');
+  claudeFails = false;
+
+  // Closed days, and a stamp that cannot be written.
+  for (const [label, day] of [['2027-01-01 holiday', '2027-01-01'], ['Saturday', '2027-01-09']]) {
+    kv = memKV(base()); let n = 0;
+    for (const c of ['06:00', '06:15', '06:30', '13:15', '13:30', '13:45']) n += (await tick(kv, `${day}T${c}:00-08:00`)).calls;
+    row(`${label}: calls across all six ticks`, n, 0);
+    row('  ...no stamp written', Object.keys(kv.raw).some(k => k.startsWith('briefrun:')), false);
+  }
+  kv = memKV(base()); kv.failPut.add(`briefrun:briefing:${D}`);
+  row('stamp unwritable: nothing starts', (await tick(kv, T('06:00'))).calls, 0);
+
+  // Both late ticks are inside the cron's UTC hours in both regimes (rule #2).
+  const hrs = fs.readFileSync('wrangler.toml', 'utf8').match(/\*\/15 (\d+)-(\d+) \* \* \*/);
+  const utc = ['2026-09-02T06:30:00-07:00', '2027-01-08T06:30:00-08:00', '2026-09-02T13:45:00-07:00', '2027-01-08T13:45:00-08:00'].map(s => new RealDate(s).getUTCHours());
+  row('UTC hours of 06:30 / 13:45 under PDT, PST', utc.join(','), '13,14,20,21');
+  row('...all inside the window', utc.every(h => h >= +hrs[1] && h <= +hrs[2]), true);
+}
+
+globalThis.Date = RealDate; globalThis.fetch = realFetch; globalThis.setTimeout = realTimeout;
+
 process.exit(reportVerdict({
-  label: 'daily slot merge', comparisons: t.comparisons, failures: t.failures, minComparisons: 139,
+  label: 'daily slot merge', comparisons: t.comparisons, failures: t.failures, minComparisons: 207,
 }));
