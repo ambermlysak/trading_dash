@@ -1038,6 +1038,36 @@ async function aiGuard(request, env, origin, { cost = 1 } = {}) {
   return null;
 }
 
+/* ── THE CLAUDE-CALL METER (2026-12-31) ───────────────────────────────────────
+   Counts calls that STARTED, for the work that has no request-time `cost` to
+   charge: the admin routes (into the on-demand day counter). `workerClaude` bumps
+   `started` once per logical call, not per HTTP retry.
+
+   `env` is copied, so one job's meter cannot count another's calls. Long fan-outs
+   flush as they go, so a killed run loses a chunk at most. Nothing is written when
+   no call started, and a failed write is logged, never thrown: a counter may not
+   break the job it counts. KV has no increment, so overlapping writers to one key
+   can undercount. */
+function withClaudeMeter(env, save) {
+  const meter = {
+    started: 0, saved: 0,
+    async flush() {
+      const n = this.started - this.saved;
+      if (n <= 0) return;
+      this.saved += n;
+      try { await save(n); } catch (e) { this.saved -= n; console.warn(`[claude-meter] ${n} call(s) not recorded: ${e.message}`); }
+    },
+  };
+  return { ...env, CLAUDE_METER: meter };
+}
+
+/** Add to the on-demand UTC-day counter `aiGuard` enforces. */
+async function chargeOnDemandDay(env, n) {
+  const key = `ratelimit:ai:global:${utcDayBucket()}`;
+  const used = Number(await env.REC_LOG.get(key)) || 0;
+  await env.REC_LOG.put(key, String(used + n), { expirationTtl: 90_000 });
+}
+
 /* `Access-Control-Allow-Origin` echoes the caller's origin when it is allowlisted.
    It used to fall back to ALLOWED_ORIGINS[0] otherwise, which told an unallowed
    caller which origin IS allowed — pointless, since the browser blocks on the
@@ -3157,6 +3187,7 @@ async function yahooSparkQuotes(symbols, range = '3mo', concurrency = 4) {
  * whole. Every existing caller keeps the string return by omitting the flag. */
 async function workerClaude(prompt, env, maxTokens = 400, schema = null, { raw = false } = {}) {
   if (!env?.ANTHROPIC_API_KEY) throw new Error('ANTHROPIC_API_KEY not set');
+  if (env.CLAUDE_METER) env.CLAUDE_METER.started++;   // see withClaudeMeter
 
   const MAX_ATTEMPTS = 4;
   let lastErr = 'unknown';
@@ -18124,6 +18155,67 @@ async function refreshBriefingFanout(env) {
   }
 }
 
+/* ── THE MANUAL ROUTES: POST /api/admin/refresh-{daily,eod,midday} ────────────
+   Behind the `admin:token` bearer. Each regenerates its own slot with ONE Claude
+   call and DELETES NOTHING FIRST: the old record stands unless a new one is written.
+
+     ?force=1   run on a closed day, or a close recap before the 13:00 PT bell
+     ?full=1    refresh-daily only: also every watchlist verdict and the sector
+                read (2 + N calls)
+
+   REFUSED WHOLE (409/429, nothing started) rather than half run. The 60-a-day
+   on-demand ceiling applies and the calls that actually start are charged to it.
+   The per-IP hourly cap does not: it is 40, and a full rerun is 42 at 40 names. */
+const ADMIN_BRIEFS = {
+  'refresh-daily':  { key: 'daily:snapshot', run: (env) => generateDailySnapshot(env, { force: true }) },
+  'refresh-eod':    { key: 'daily:eod',      run: (env) => generateEODSummary(env, { force: true }) },
+  'refresh-midday': { key: 'daily:midday',   run: (env) => generateMiddaySnapshot(env, { force: true }) },
+};
+const MARKET_CLOSE_PT_MIN = 780;   // 13:00 PT
+
+async function handleAdminBrief(route, params, env) {
+  const { key, run } = ADMIN_BRIEFS[route];
+  const force = params.get('force') === '1', full = params.get('full') === '1';
+  const pt = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }));
+  const { iso: todayPt, dow } = ptParts(pt);
+  const day = tradingDayStatus(todayPt, dow);
+  const reply = (status, body) => new Response(JSON.stringify({ route, ptDate: todayPt, tradingDay: day.open, ...body }),
+    { status, headers: { 'Content-Type': JSON_CT } });
+  const refuse = (status, reason, extra = {}) => reply(status, { ok: false, refused: true, callsStarted: 0, reason, ...extra });
+
+  if (full && route !== 'refresh-daily') return refuse(400, 'full=1 applies to refresh-daily only');
+  if (!day.open && !force) return refuse(409, `${todayPt} is not a trading day (${day.reason}). Add force=1 to run anyway.`);
+  if (route === 'refresh-eod' && day.open && !force && pt.getHours() * 60 + pt.getMinutes() < MARKET_CLOSE_PT_MIN) {
+    return refuse(409, 'the market has not closed yet, so a close recap would describe an unfinished session. Add force=1 to run anyway.');
+  }
+  if (!env?.ANTHROPIC_API_KEY) return refuse(503, 'ANTHROPIC_API_KEY is not configured on this Worker');
+
+  const names   = full ? (await sweepUniverse(env, 'manual full rerun', 60))?.length || 0 : 0;
+  const planned = full ? 2 + names : 1;
+  let used;
+  try { used = Number(await env.REC_LOG.get(`ratelimit:ai:global:${utcDayBucket()}`)) || 0; }
+  catch (e) { return refuse(503, `the daily call counter could not be read: ${e.message}`); }
+  if (used + planned > AI_RATE_GLOBAL_DAY) {
+    return refuse(429, `this would start ${planned} Claude call(s) and ${used} of ${AI_RATE_GLOBAL_DAY} are used today. Resets at 00:00 UTC.`,
+      { callsPlanned: planned, used, limit: AI_RATE_GLOBAL_DAY });
+  }
+
+  const replaced = dailySlotPtDate(await env.REC_LOG.get(key, 'json').catch(() => null));
+  const menv = withClaudeMeter(env, n => chargeOnDemandDay(env, n));
+  let outcome = null, error = null;
+  // Awaited: these outlast the ~30s a fetch-context waitUntil gets.
+  try {
+    outcome = await run(menv);
+    if (full) await refreshBriefingFanout(menv);
+  } catch (e) { error = e.message; }
+  await menv.CLAUDE_METER.flush();
+  const ok = outcome === 'written' && !error;
+  return reply(ok ? 200 : 502, { ok, refused: false, outcome, error, forced: force, full,
+    callsPlanned: planned, callsStarted: menv.CLAUDE_METER.started,
+    started: full ? ['brief', `${names} watchlist verdicts`, 'sector read'] : ['brief'],
+    previousRecordPtDate: replaced });
+}
+
 /* ── The morning briefing: ONE Claude call, `daily:snapshot` only ──
    Returns 'fresh' | 'written' | 'kept-prior' | 'placeholder'. `force` (the admin
    route) skips the 2h dedup. */
@@ -18340,6 +18432,7 @@ async function refreshWatchlistAnalyses(env) {
     await allSettledCounted(
       tickers.slice(i, i + 5).map(t => refreshTickerAnalysis(t, env)),
     'snapshot:watchlist-analyses');
+    await env?.CLAUDE_METER?.flush();
   }
   console.log(`[cron] ${tickers.length} watchlist analyses refreshed`);
 }
@@ -18468,7 +18561,7 @@ If you reference an FOMC meeting or CPI release, use ONLY the macro calendar abo
    next-trading-day events, trade ideas by style (short-term/swing/options/long-term)
    drawn from the watchlist, and big movers (≥10% + volume) regardless of
    watchlist status. Served via /api/daily as `midday`. */
-async function generateMiddaySnapshot(env) {
+async function generateMiddaySnapshot(env, { force = false } = {}) {
   const mark = instrMark();
   // FRED supplies the statistical-release dates; FOMC comes from the hardcoded table.
   const fredEvents = (await getEconReleases(env)).events;
@@ -18476,9 +18569,9 @@ async function generateMiddaySnapshot(env) {
   // (the DST cron pair means both UTC variants fire ~1h apart).
   try {
     const existing = await env?.REC_LOG?.get('daily:midday', 'json');
-    if (existing && existing.narrative && Date.now() - existing.ts < 7_200_000) {
+    if (!force && existing && existing.narrative && Date.now() - existing.ts < 7_200_000) {
       console.log('[cron] midday fresh, skipping');
-      return;
+      return 'fresh';
     }
   } catch (_) {}
 
@@ -18652,7 +18745,7 @@ Return ONLY valid JSON.`;
     midday = JSON.parse(cleaned);
   } catch (e) {
     console.error('[cron] midday generation failed:', e.message);
-    return;
+    return 'failed';
   }
 
   await env?.REC_LOG?.put(
@@ -18661,6 +18754,7 @@ Return ONLY valid JSON.`;
     { expirationTtl: 86400 },
   );
   console.log('[cron] midday pulse saved');
+  return 'written';
 }
 
 /* ═══════════════════════════════════════════════════════════════════════════
@@ -20175,28 +20269,13 @@ export default {
           if (!sub || sub === 'list') return await handleWatchlistList(origin, env);
           return err('unknown watchlist route', 404, origin);
         case 'admin':
-          if (sub === 'refresh-daily' && request.method === 'POST') {
+          if (Object.hasOwn(ADMIN_BRIEFS, sub || '') && request.method === 'POST') {
             const adminToken = await env?.REC_LOG?.get('admin:token');
             const auth = request.headers.get('Authorization') || '';
             if (!adminToken || auth !== `Bearer ${adminToken}`) {
               return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401, headers: { 'Content-Type': JSON_CT } });
             }
-            try { await env?.REC_LOG?.delete('daily:snapshot'); } catch (_) {}
-            await generateDailySnapshot(env);
-            return new Response(JSON.stringify({ ok: true }), { headers: { 'Content-Type': JSON_CT } });
-          }
-          if (sub === 'refresh-midday' && request.method === 'POST') {
-            const adminToken = await env?.REC_LOG?.get('admin:token');
-            const auth = request.headers.get('Authorization') || '';
-            if (!adminToken || auth !== `Bearer ${adminToken}`) {
-              return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401, headers: { 'Content-Type': JSON_CT } });
-            }
-            // Await synchronously: the pipeline exceeds the ~30s fetch-context
-            // waitUntil budget, so a fire-and-forget refresh would be killed mid-run.
-            try { await env?.REC_LOG?.delete('daily:midday'); } catch (_) {}
-            await generateMiddaySnapshot(env);
-            const saved = await env?.REC_LOG?.get('daily:midday', 'json');
-            return new Response(JSON.stringify({ ok: !!saved }), { headers: { 'Content-Type': JSON_CT } });
+            return await handleAdminBrief(sub, url.searchParams, env);
           }
           if (sub === 'channel-scan' && request.method === 'POST') {
             const adminToken = await env?.REC_LOG?.get('admin:token');

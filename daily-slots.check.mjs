@@ -328,9 +328,10 @@ console.log('\n== 7. STRUCTURAL - every `daily:` mutation site in worker.js ====
       row(`${fn} touches only ${own}`, foreign.map(s => `${s.op} ${s.key}`).join(','), '');
     }
 
-    // The only remaining literal sibling deletes are the two admin refresh routes,
-    // which are operator-triggered and each delete the slot they then regenerate.
+    // None anywhere since 2026-12-31: the admin routes used to delete their slot
+    // before regenerating it, so a failed run left nothing.
     const deletes = sites.filter(s => s.op === 'delete');
+    row('no literal daily: delete in the whole Worker', deletes.length, 0);
     row('literal sibling deletes in generators',
         deletes.filter(s => s.fn in OWNS).map(s => `${s.fn}:${s.key}`).join(','), '');
     row('generateDailySnapshot deletes nothing',
@@ -770,8 +771,55 @@ console.log('\n== 12. SCHEDULED RETRIES - three attempts, brief only ===========
   row('...all inside the window', utc.every(h => h >= +hrs[1] && h <= +hrs[2]), true);
 }
 
+console.log('\n== 13. MANUAL ROUTES - token, closed days, one call each =====================\n');
+{
+  const D = '2027-01-08', HOL = '2027-01-01';
+  const post = (kv, path, tok = 'tok') => hit(kv, `/admin/${path}`, { method: 'POST', headers: { Authorization: `Bearer ${tok}` } });
+  const spent = kv => Number(Object.entries(kv.raw).find(([k]) => k.startsWith('ratelimit:ai:global:'))?.[1] || 0);
+  let kv, r;
+  for (const [route, key] of [['refresh-daily', 'daily:snapshot'], ['refresh-eod', 'daily:eod'], ['refresh-midday', 'daily:midday']]) {
+    NOW = at(`${D}T14:00:00-08:00`);
+    kv = memKV({ ...base(), ...fullDay(D) });
+    const before = { ...kv.raw };
+    r = await post(kv, route, 'nope');
+    row(`${route}, wrong token`, `${r.status}/${r.calls}`, '401/0');
+    r = await post(kv, route);
+    row(`${route}, trading day`, `${r.status}/${r.calls}/${r.body.callsStarted}/${r.body.outcome}`, '200/1/1/written');
+    row('  ...only its own slot changed', ['daily:snapshot', 'daily:postopen', 'daily:midday', 'daily:eod'].filter(k => kv.raw[k] !== before[k]).join(','), key);
+    row('  ...on-demand counter charged', spent(kv), 1);
+    NOW = at(`${HOL}T14:00:00-08:00`);
+    kv = memKV({ ...base(), ...fullDay('2026-12-31') });
+    const b2 = { ...kv.raw };
+    r = await post(kv, route);
+    row(`${route}, holiday`, `${r.status}/${r.calls}/${r.body.refused}`, '409/0/true');
+    row('  ...nothing changed', j(kv.raw) === j(b2), true);
+    r = await post(kv, `${route}?force=1`);
+    row(`${route}, holiday, force`, `${r.status}/${r.calls}`, '200/1');
+  }
+  NOW = at(`${D}T10:00:00-08:00`);
+  kv = memKV({ ...base(), ...fullDay(D) });
+  r = await post(kv, 'refresh-eod');
+  row('close recap at 10:00 PT', `${r.status}/${r.calls}`, '409/0');
+  r = await post(kv, 'refresh-daily?full=1');
+  row('full rerun: calls = 2 + N, stated and charged', `${r.calls}/${r.body.callsStarted}/${spent(kv)}`, '5/5/5');
+  r = await post(kv, 'refresh-eod?full=1');
+  row('full=1 on another slot', `${r.status}/${r.calls}`, '400/0');
+  const dayKey = `ratelimit:ai:global:${new Date().toISOString().slice(0, 10)}`;
+  kv = memKV({ ...base(), [dayKey]: '56' });
+  r = await post(kv, 'refresh-daily?full=1');
+  row('full rerun over the daily cap: refused whole', `${r.status}/${r.calls}/${r.body.used}`, '429/0/56');
+  r = await post(kv, 'refresh-daily');
+  row('...a single brief still fits', `${r.status}/${r.calls}/${kv.raw[dayKey]}`, '200/1/57');
+  // A failure keeps what was there, and says so.
+  kv = memKV({ ...base(), ...fullDay(D) }); claudeFails = true;
+  const keep = kv.raw['daily:snapshot'];
+  r = await post(kv, 'refresh-daily');
+  row('Claude down: reported, old briefing kept', `${r.status}/${r.body.ok}/${r.body.outcome}/${kv.raw['daily:snapshot'] === keep}`, '502/false/kept-prior/true');
+  claudeFails = false;
+}
+
 globalThis.Date = RealDate; globalThis.fetch = realFetch; globalThis.setTimeout = realTimeout;
 
 process.exit(reportVerdict({
-  label: 'daily slot merge', comparisons: t.comparisons, failures: t.failures, minComparisons: 207,
+  label: 'daily slot merge', comparisons: t.comparisons, failures: t.failures, minComparisons: 235,
 }));
