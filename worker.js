@@ -884,13 +884,17 @@ function isAllowedOrigin(origin) {
    that forwarded arbitrary `messages` — but it was never the only one. These all
    spend on the request path:
 
-     POST /api/ai/:type/:ticker      synthesis (replaces /api/claude)
-     GET  /api/earnings/:ticker      ~1800 answer tokens on a cache miss
-     GET  /api/market/sectors        ~3500, on ?refresh=1 or a cold cache
-     GET  /api/market/week-ahead     ~2000 on a cold cache
-     GET  /api/market/scanner        ~500 for catalyst tagging
-     GET  /api/daily                 ~2500 when the snapshot is stale/incomplete
-     GET  /api/watchlist/batch       ~700 PER UNCACHED TICKER, up to 30 a request
+     POST /api/ai/:type/:ticker              synthesis (replaces /api/claude)
+     GET  /api/earnings/:ticker              ~1800 answer tokens on a cache miss
+     GET  /api/market/sectors?refresh=1      ~3500
+     GET  /api/market/week-ahead?refresh=1   ~2000
+     GET  /api/market/scanner?refresh=1      ~500 for catalyst tagging
+     GET  /api/watchlist/batch               ~700 PER UNCACHED TICKER, up to 30 a request
+     POST /api/admin/refresh-*               bearer-gated, see `handleAdminBrief`
+
+   NO OTHER GET SPENDS (2026-12-31). Sectors, week-ahead and the scanner are reads
+   without `refresh=1`, and GET /api/daily never generates. The batch is the one GET
+   a page sends on load that still can: a first verdict for a name with none.
 
    That last one was the second-worst hole: 30 arbitrary symbols in one
    unauthenticated GET fans out to 30 Claude calls.
@@ -970,8 +974,8 @@ function requireSecret(request, env, origin) {
 }
 
 /** Boolean form of the gate, for opportunistic background spends inside handlers
- *  whose *data* must still be served to everyone. `/api/daily` and
- *  `/api/watchlist/batch` both return a useful payload from cache regardless;
+ *  whose *data* must still be served to everyone. `/api/market/scanner` and
+ *  `/api/watchlist/batch` both return a useful payload regardless;
  *  what they must not do for an unauthenticated caller is kick off generation.
  *  Rejecting the whole endpoint would break the page for no security gain. */
 async function maySpend(request, env, cost = 1) {
@@ -14398,8 +14402,16 @@ async function handleScanner(searchParams, origin, env, ctx, request) {
     return json(cached ? { ...cached, cached: true } : { preset, results: [], ...emptySnapshot('Yahoo screener', TTL.scanner) }, 200, origin);
   }
 
+  /* CATALYST TAGS ONLY ON `?refresh=1` (2026-12-31). dashboard.html sends the bare
+     form on every load, and past 90s each one bought a Claude call. A bare GET still
+     rebuilds the LIST from Yahoo; `catalystsTagged: false` says an empty catalyst was
+     not looked for, which is not the same as none found. A refresh must skip the
+     cache, or it would serve back the untagged list it was pressed to replace. */
+  const wantTags = searchParams.get('refresh') === '1';
+  let catalystsTagged = false;
+
   // Serve fresh KV cache
-  if (cached && Date.now() - (cached.ts || 0) < SCAN_TTL) {
+  if (!wantTags && cached && Date.now() - (cached.ts || 0) < SCAN_TTL) {
     return json({ ...cached, cached: true }, 200, origin);
   }
 
@@ -14460,7 +14472,7 @@ async function handleScanner(searchParams, origin, env, ctx, request) {
   // ── Stage 2b: AI-tag catalysts (one batched Claude call) ──
   // Gated: the scan itself is free, the catalyst tagging is not. An ungated
   // caller still gets the full ranked list, just without catalyst strings.
-  if (candidates.length && env?.ANTHROPIC_API_KEY && await maySpend(request, env)) {
+  if (wantTags && candidates.length && env?.ANTHROPIC_API_KEY && await maySpend(request, env)) {
     try {
       // Pull a headline for each candidate in parallel
       const heads = await Promise.allSettled(candidates.map(async (c) => {
@@ -14498,6 +14510,7 @@ async function handleScanner(searchParams, origin, env, ctx, request) {
               const t = tags[c.ticker];
               if (t && typeof t === 'string' && t.toLowerCase() !== 'null') c.catalyst = t;
             }
+            catalystsTagged = true;
           }
         }
       }
@@ -14530,7 +14543,7 @@ async function handleScanner(searchParams, origin, env, ctx, request) {
   }).sort((a, b) => b.score - a.score);
 
   const payload = {
-    preset, count: scored.length, results: scored, ts: Date.now(),
+    preset, count: scored.length, results: scored, catalystsTagged, ts: Date.now(),
     _meta: srcMeta('Yahoo screener', {
       delayed: true, ttlSeconds: TTL.scanner,
       note: `${preset} · ${scored.length} names · ${YAHOO_DELAY_NOTE}`,
@@ -15046,9 +15059,13 @@ async function radarBuild(env) {
   try { sectorRec = await env?.REC_LOG?.get(SECTORS_KV_KEY, 'json'); }
   catch (e) { bReason = `KV read failed — ${e.message}`; }
   if (!bReason) {
-    if (!sectorRec) {
-      bReason = 'no market:sectors snapshot is banked (the 4h cache has expired, or the Sectors tab '
-              + 'has never been built on this Worker)';
+    /* THE 4h LIMIT IS TESTED HERE (2026-12-31). It used to be the key's own expiry;
+       the key is now kept 2 days, and without this line Radar would take its
+       candidates from yesterday's picks. */
+    if (!sectorRec || !(Date.now() - sectorRec.ts < SECTORS_TTL)) {
+      bReason = sectorRec
+        ? 'the banked market:sectors snapshot is more than 4h old, so its picks are not used'
+        : 'no market:sectors snapshot is banked (the 6:00am PT briefing job writes one)';
     } else if (!Array.isArray(sectorRec.sectors) || !sectorRec.sectors.length) {
       bReason = 'the banked market:sectors record carries no sectors array';
     } else {
@@ -17791,12 +17808,20 @@ CRITICAL RULES:
   return json(payload, 200, origin);
 }
 
-/* ── Week Ahead (Friday only, 18h KV cache) ── */
-async function handleWeekAhead(origin, env) {
-  try {
-    const cached = await env?.REC_LOG?.get('market:week-ahead', 'json');
-    if (cached && Date.now() - cached.ts < 64_800_000) return json(cached, 200, origin);
-  } catch (_) {}
+/* ── Week Ahead (Friday only, 18h KV cache) ──
+   A READ UNLESS `?refresh=1`, which the router puts behind `aiGuard` (2026-12-31).
+   dashboard.html sends the bare form on every Friday load. NO SCHEDULED RUN WRITES
+   THIS, by decision, and neither page has a button for it, so the stored copy is
+   usually absent. `overview` carries the reason because that is the line the card
+   prints; `empty: true` says it is not a preview. */
+async function handleWeekAhead(origin, env, params) {
+  if (params?.get('refresh') !== '1') {
+    let cached = null, readError = null;
+    try { cached = await env?.REC_LOG?.get('market:week-ahead', 'json'); } catch (e) { readError = e.message; }
+    const out = storedOrEmpty(cached, { freshMs: 64_800_000, source: 'Claude synthesis', ttlSeconds: 64_800, readError,
+      absent: 'no week-ahead preview is stored — one is written only by an explicit refresh' });
+    return json(cached ? out : { ...out, weekOf: null, overview: `Not written: ${out.reason}.`, events: [] }, 200, origin);
+  }
 
   // --- Date range: next Mon–Fri in PT ---
   const now    = new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Los_Angeles' }));
@@ -19672,19 +19697,36 @@ export { postOpenQuote, postOpenPct, postOpenPlanItems, postOpenBuildPayload, po
 
 /* ── Sector Updates ── */
 const SECTORS_KV_KEY = 'market:sectors';
-const SECTORS_TTL    = 14_400_000; // 4 hours
+const SECTORS_TTL    = 14_400_000; // 4 hours — FRESHNESS: past it the record is `stale`
+/* RETENTION, a different question. The record used to expire at the 4h freshness
+   limit, which only worked because a bare GET rebuilt it. No GET does any more, so
+   at 4h the board would vanish by 10:00 PT every day. Any reader that wants a FRESH
+   record must test the age itself (Radar does; the post-open read tests the PT date). */
+const SECTORS_RETENTION_S = 172_800; // 2 days
 
-async function handleMarketSectors(origin, env, ctx, params) {
-  const force = params?.get('refresh') === '1';
+/** A stored record plus its age, or an explicit empty state naming why there is
+ *  none. Shared by the two Claude-written GETs that are reads unless refreshed. */
+function storedOrEmpty(rec, { freshMs, source, ttlSeconds, readError = null, absent }) {
+  if (rec) {
+    const ageMs = Number.isFinite(rec.ts) && rec.ts > 0 ? Date.now() - rec.ts : null;
+    return { ...rec, stale: ageMs == null || ageMs > freshMs,
+             ageSeconds: ageMs == null ? null : Math.round(ageMs / 1000) };
+  }
+  const reason = readError ? `the stored copy could not be read: ${readError}` : absent;
+  return { empty: true, ts: null, stale: null, ageSeconds: null, reason,
+           _meta: srcMeta(source, { ok: false, ttlSeconds, note: reason }) };
+}
 
-  let cached = null;
-  try { cached = await env?.REC_LOG?.get(SECTORS_KV_KEY, 'json'); } catch (_) {}
-
-  // Stale-while-revalidate: paint whatever is banked, however old, then let the
-  // caller refresh behind it. No tab should sit on "click to load".
-  if (params?.get('cached') === '1') return json(cached || emptySnapshot('Claude synthesis', TTL.sectors), 200, origin);
-
-  if (!force && cached && Date.now() - cached.ts < SECTORS_TTL) return json(cached, 200, origin);
+/* A READ UNLESS `?refresh=1`, which the router puts behind `aiGuard` (2026-12-31).
+   A bare GET used to rebuild on an empty or 4h-old cache with NO gate at all, and
+   dashboard.html sends one on every load. `?cached=1` is now the same read. */
+async function handleMarketSectors(origin, env, params) {
+  if (params?.get('refresh') !== '1') {
+    let cached = null, readError = null;
+    try { cached = await env?.REC_LOG?.get(SECTORS_KV_KEY, 'json'); } catch (e) { readError = e.message; }
+    return json(storedOrEmpty(cached, { freshMs: SECTORS_TTL, source: 'Claude synthesis', ttlSeconds: TTL.sectors,
+      readError, absent: 'no sector read is stored — the 6:00am PT briefing job writes one, or press refresh' }), 200, origin);
+  }
 
   const result = await generateSectors(env);
   if (!result) return err('sector generation failed', 500, origin);
@@ -19692,7 +19734,7 @@ async function handleMarketSectors(origin, env, ctx, params) {
 }
 
 // Builds sector intelligence, writes it to KV, and returns the result object
-// (or null on failure). Used by the lazy request path and the morning cron warm-up.
+// (or null on failure). Used by the gated `?refresh=1` and the briefing job's fan-out.
 async function generateSectors(env) {
   const etfTickers   = Object.keys(SECTOR_ETFS);
   const stockTickers = [...new Set(Object.values(SECTOR_STOCKS).flat())];
@@ -19808,7 +19850,7 @@ Include all 11 sectors in order: Technology, Financials, Energy, Health Care, Co
       note: `11 SPDR sectors · ${YAHOO_DELAY_NOTE} · picks from Claude`,
     }),
   };
-  await env?.REC_LOG?.put(SECTORS_KV_KEY, JSON.stringify(result), { expirationTtl: 14400 }).catch(() => {});
+  await env?.REC_LOG?.put(SECTORS_KV_KEY, JSON.stringify(result), { expirationTtl: SECTORS_RETENTION_S }).catch(() => {});
   return result;
 }
 
@@ -19964,18 +20006,20 @@ export default {
           if (sub === 'movers')      return await handleMarketMovers(origin, env);
           if (sub === 'ipos')        return await handleMarketIPOs(origin, env);
           if (sub === 'week-ahead') {
-            const g = await aiGuard(request, env, origin);
-            if (g) return g;
-            return await handleWeekAhead(origin, env);
-          }
-          if (sub === 'sectors') {
-            // Only ?refresh=1 forces a regenerate; a warm read is free and ungated
-            // so the tab still paints for anyone the gate would reject.
             if (url.searchParams.get('refresh') === '1') {
               const g = await aiGuard(request, env, origin);
               if (g) return g;
             }
-            return await handleMarketSectors(origin, env, ctx, url.searchParams);
+            return await handleWeekAhead(origin, env, url.searchParams);
+          }
+          if (sub === 'sectors') {
+            // Only ?refresh=1 generates. Every other form is a KV read, ungated so
+            // the tab still paints for anyone the gate would reject.
+            if (url.searchParams.get('refresh') === '1') {
+              const g = await aiGuard(request, env, origin);
+              if (g) return g;
+            }
+            return await handleMarketSectors(origin, env, url.searchParams);
           }
           // KV read only — zero outbound fetches and no Claude call, so it is
           // origin-gated like the other market reads and NOT behind aiGuard.
