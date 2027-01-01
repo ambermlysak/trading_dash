@@ -301,11 +301,16 @@ async function allSettledCounted(promises, label) {
  * `!! SLICE-FAILED !!`, and the EOD placeholder's `ts: 0`. So the claim is true
  * again, but it is true because of THOSE guards and not because of this function.
  * Do not restate it as a property of `dispatchJob`.
+ *
+ * THE JOB RECEIVES ITS OWN `env` (2026-12-31), carrying the Claude-call meter that
+ * is tallied under this job's name. Write `env => job(env)`, never `() => job(env)`:
+ * the second closes over scheduled()'s env and its calls go uncounted.
  */
 function dispatchJob(ctx, name, run) {
   let p;
+  const jobEnv = ctx.jobEnv?.(name);
   try {
-    p = run();
+    p = run(jobEnv);
   } catch (e) {
     console.error(`[cron] !! JOB-DISPATCH-THREW !! ${name} threw synchronously at dispatch — `
       + `${e?.message || e}. Every other job on this branch is unaffected and still runs.`);
@@ -315,7 +320,7 @@ function dispatchJob(ctx, name, run) {
     ctx.waitUntil(Promise.resolve(p).catch((e) => {
       console.error(`[cron] !! JOB-FAILED !! ${name} — ${e?.message || e}. Every other job on this `
         + 'branch is unaffected. No dedup key was stamped by this job, so the next firing retries it.');
-    }));
+    }).then(() => jobEnv?.CLAUDE_METER?.flush()));
   } catch (e) {
     console.error(`[cron] !! JOB-WAITUNTIL-THREW !! ${name} — ${e?.message || e}`);
   }
@@ -913,9 +918,10 @@ function isAllowedOrigin(origin) {
    handling in aiGuard: one /api/watchlist/batch can queue 30 analyses, so a
    request-denominated ceiling would authorise ~30× what it appeared to.
 
-   Cron spend does NOT count against these. The scheduled jobs call workerClaude
-   directly, having no request to authenticate, so the crons' ~30 calls/day are
-   on top of whatever the ceiling permits. These bound REQUEST-PATH spend only.
+   Cron spend does NOT count against these and is never blocked by them: it is on
+   top of whatever the ceiling permits. One briefing run alone is 2 + N calls (42
+   at 40 names, 62 at the 60-name sweep cap). Scheduled calls are tallied per job,
+   see `tallyScheduledClaude`. These bound REQUEST-PATH spend, admin routes included.
 
    Sizing: interactive use is roughly one synthesis per ticker opened, plus the
    occasional earnings click and sectors refresh. A heavy session is ~15 tickers.
@@ -1040,8 +1046,9 @@ async function aiGuard(request, env, origin, { cost = 1 } = {}) {
 
 /* ── THE CLAUDE-CALL METER (2026-12-31) ───────────────────────────────────────
    Counts calls that STARTED, for the work that has no request-time `cost` to
-   charge: the admin routes (into the on-demand day counter). `workerClaude` bumps
-   `started` once per logical call, not per HTTP retry.
+   charge: the admin routes (into the on-demand day counter) and the scheduled jobs
+   (into `claudetally:`, which blocks nothing). `workerClaude` bumps `started` once
+   per logical call, not per HTTP retry.
 
    `env` is copied, so one job's meter cannot count another's calls. Long fan-outs
    flush as they go, so a killed run loses a chunk at most. Nothing is written when
@@ -1059,6 +1066,35 @@ function withClaudeMeter(env, save) {
     },
   };
   return { ...env, CLAUDE_METER: meter };
+}
+
+/* SCHEDULED CALLS ARE COUNTED, NEVER CAPPED (Amber, 2026-12-31). One key per job
+   per PT day, `claudetally:{PT-DATE}:{job}` = { calls, firstTs, lastTs }, so jobs
+   sharing a firing do not overwrite each other. Read it at
+   GET /api/admin/claude-tally. Nothing reads it back as control flow. Each flush
+   is 1 KV get + 1 put, outside the job's own `_instr`. */
+const CLAUDE_TALLY_PREFIX = 'claudetally:';
+const CLAUDE_TALLY_TTL    = 2_592_000;   // 30 days
+
+async function tallyScheduledClaude(env, day, job, n) {
+  const key = `${CLAUDE_TALLY_PREFIX}${day}:${job}`;
+  const cur = await env.REC_LOG.get(key, 'json');
+  await env.REC_LOG.put(key, JSON.stringify({ calls: (cur?.calls || 0) + n, firstTs: cur?.firstTs ?? Date.now(), lastTs: Date.now() }),
+    { expirationTtl: CLAUDE_TALLY_TTL });
+}
+
+/** Both counts for one day. The tally is per PT day and the on-demand counter per
+ *  UTC day, so the two figures do not cover the same 24 hours; each names its own. */
+async function handleAdminClaudeTally(params, env) {
+  const day = params.get('date') || ptDate();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return new Response(JSON.stringify({ error: 'date must be YYYY-MM-DD' }), { status: 400, headers: { 'Content-Type': JSON_CT } });
+  const prefix = `${CLAUDE_TALLY_PREFIX}${day}:`;
+  const jobs = {};
+  for (const { name } of (await env.REC_LOG.list({ prefix })).keys) jobs[name.slice(prefix.length)] = await env.REC_LOG.get(name, 'json');
+  return new Response(JSON.stringify({
+    scheduled: { ptDate: day, calls: Object.values(jobs).reduce((a, x) => a + (x?.calls || 0), 0), jobs, capped: false },
+    onDemand:  { utcDate: utcDayBucket(), calls: Number(await env.REC_LOG.get(`ratelimit:ai:global:${utcDayBucket()}`)) || 0, limit: AI_RATE_GLOBAL_DAY },
+  }), { headers: { 'Content-Type': JSON_CT } });
 }
 
 /** Add to the on-demand UTC-day counter `aiGuard` enforces. */
@@ -12787,8 +12823,8 @@ function printTapeStage(session, print, tape) {
    asked for one would have to invent it — this is the same rule as "the quote
    must appear verbatim in the block above", applied to the citation.
 
-   The CEILING is the same `AI_RATE_GLOBAL_DAY` bucket every request-path spend
-   counts against — see `cronMaySpend`. */
+   NO CEILING APPLIES (2026-12-31): this is scheduled work, which is tallied and
+   never blocked. What bounds it is one call per ticker per report. */
 const PRINTTAPE_RELEASE_SCHEMA = {
   type: 'object',
   properties: {
@@ -12830,44 +12866,12 @@ function printTapeParseMoney(text) {
   return n;
 }
 
-/** The daily AI ceiling, applied from a cron where there is no `Request`.
- *
- *  `aiGuard` cannot be reused: it reads a secret header off a request object and
- *  a scheduled invocation has none. What matters for the BILL is the global
- *  day bucket, so this increments the SAME key `aiGuard` does rather than
- *  keeping a second ceiling that would let the two drift. The per-IP bucket is
- *  meaningless for a cron and is not touched.
- *
- *  A KV failure REFUSES here, which is the opposite of `aiGuard`'s choice and
- *  deliberately so: `aiGuard` has already checked a secret and is serving a user,
- *  while this has no second control at all, so an unenforceable ceiling must not
- *  become an unbounded one. */
-async function cronMaySpend(env, cost, job) {
-  const kv = env?.REC_LOG;
-  if (!kv) return false;
-  const dayKey = `ratelimit:ai:global:${utcDayBucket()}`;
-  try {
-    const dayN = Number(await kv.get(dayKey)) || 0;
-    if (dayN + cost > AI_RATE_GLOBAL_DAY) {
-      console.warn(`[cron] ${job}: global daily AI ceiling reached (${dayN} + ${cost} > ${AI_RATE_GLOBAL_DAY}) `
-        + '— skipping the call, not queueing it');
-      return false;
-    }
-    await kv.put(dayKey, String(dayN + cost), { expirationTtl: 90_000 });
-    return true;
-  } catch (e) {
-    console.warn(`[cron] ${job}: AI ceiling bookkeeping failed (${e.message}) — REFUSING to spend, because a `
-      + 'cron has no second control and an unenforceable ceiling must not become an unbounded one');
-    return false;
-  }
-}
-
 /** ONE call, BOTH halves. Returns `{ guidance, revenue, answered }`, where each
  *  half is independently a measurement or a refusal and `answered` says whether
  *  the model replied at all.
  *
  *  `answered` is what the once-per-ticker-per-report rule is built on: a call
- *  that never reached Anthropic (no key, ceiling refused, gather threw, response
+ *  that never reached Anthropic (no key, gather threw, response
  *  truncated) must be retryable on a later pass, and a call that DID answer must
  *  not be asked again even when both halves came back empty. Both halves get the
  *  same refusal object in the non-answered cases, because the reason is the same
@@ -12879,10 +12883,6 @@ async function printTapeReadRelease(sym, env, print) {
     revenue:  { status: 'not-computed', reason } });
 
   if (!env?.ANTHROPIC_API_KEY) return bail('ANTHROPIC_API_KEY is not configured on this Worker');
-  if (!await cronMaySpend(env, 1, `print-tape release read ${sym}`)) {
-    return bail(`the ${AI_RATE_GLOBAL_DAY}/day global AI ceiling refused this call — the gate-1 candidacy `
-      + 'stands, only the release read was skipped');
-  }
 
   let facts;
   try { facts = await gatherEarningsFacts(sym, env); }
@@ -13874,7 +13874,7 @@ async function collectPrintTape(env, sessionWanted, passNo) {
        a guidance read was the one that could never get one.
 
        `releaseRead` — set only when the model ANSWERED — is what makes "at most
-       one call per ticker per report" structural. A ceiling rejection, a missing
+       one call per ticker per report" structural. A missing
        key or a truncated answer leaves it null and stays retryable; an answer
        that found nothing still stamps it, because asking the same window again
        buys the same nothing. It holds across the carry-over unchanged, because
@@ -20288,6 +20288,13 @@ export default {
             }
             return await handleAdminBrief(sub, url.searchParams, env);
           }
+          if (sub === 'claude-tally' && request.method === 'GET') {
+            const adminToken = await env?.REC_LOG?.get('admin:token');
+            if (!adminToken || (request.headers.get('Authorization') || '') !== `Bearer ${adminToken}`) {
+              return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 401, headers: { 'Content-Type': JSON_CT } });
+            }
+            return await handleAdminClaudeTally(url.searchParams, env);
+          }
           if (sub === 'channel-scan' && request.method === 'POST') {
             const adminToken = await env?.REC_LOG?.get('admin:token');
             const auth = request.headers.get('Authorization') || '';
@@ -20334,6 +20341,13 @@ export default {
     const { iso, dow } = ptParts(pt);           // same Date object — one time basis
     const h = pt.getHours(), m = pt.getMinutes();
     const day = tradingDayStatus(iso, dow);
+
+    // dispatchJob hands each job its own metered env, tallied under this PT date.
+    const cronCtx = ctx, cronEnv = env;
+    ctx = {
+      waitUntil: p => cronCtx.waitUntil(p),
+      jobEnv: name => withClaudeMeter(cronEnv, n => tallyScheduledClaude(cronEnv, iso, name, n)),
+    };
 
     const dowName = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][dow];
     const at = `${iso} ${dowName} ${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')} PT`;
@@ -20384,10 +20398,10 @@ export default {
            reporters, a whole session before the report, so the earningsTrend
            roll-forward can no longer take the revenue consensus with it. It
            measures nothing and writes no verdict. */
-        dispatchJob(ctx, 'print-tape-prebank', () => collectPrintTapePreBank(env));
+        dispatchJob(ctx, 'print-tape-prebank', env => collectPrintTapePreBank(env));
       } else {
         dispatchJob(ctx, `print-tape-${ptPass.session}-${ptPass.pass}`,
-          () => collectPrintTape(env, ptPass.session, ptPass.pass));
+          env => collectPrintTape(env, ptPass.session, ptPass.pass));
       }
     }
 
@@ -20417,7 +20431,7 @@ export default {
        07:15 PT is inside the trigger's UTC window under BOTH regimes — 14:15
        UTC on PDT, 15:15 UTC on PST (rule #2). */
     const postOpenDue = postOpenDueAt(h, m);
-    if (postOpenDue) dispatchJob(ctx, 'post-open-read', () => generatePostOpenRead(env));
+    if (postOpenDue) dispatchJob(ctx, 'post-open-read', env => generatePostOpenRead(env));
 
     /* ── CHANNEL SCAN — the settled-bar window, dispatched BESIDE the chain ───
        It belongs to the 2:00pm PT settled-bar branch (the bell rang at 1:00pm PT,
@@ -20431,7 +20445,7 @@ export default {
        14:00 PT is 21:00 UTC under PDT and 22:00 under PST, 14:15 is 21:15 /
        22:15: inside the 12-22 window in both regimes (rule #2). */
     const chanScanDue = chanScanDueAt(h, m);
-    if (chanScanDue) dispatchJob(ctx, 'channel-scan', () => collectChannelScan(env, { nowMs: event.scheduledTime, todayPt: iso }));
+    if (chanScanDue) dispatchJob(ctx, 'channel-scan', env => collectChannelScan(env, { nowMs: event.scheduledTime, todayPt: iso }));
 
     /* ── THE THIRD BRIEF ATTEMPT (06:30 and 13:45 PT) — beside the chain ──────
        The first two ticks of each slot sit inside branches that already own them;
@@ -20440,13 +20454,13 @@ export default {
     const briefDue = briefDueAt(h, m);
     if (briefDue?.late) {
       dispatchJob(ctx, briefDue.slot === 'eod' ? 'eod-summary' : 'morning-briefing',
-        () => runScheduledBrief(env, briefDue.slot, briefDue.tick, iso));
+        env => runScheduledBrief(env, briefDue.slot, briefDue.tick, iso));
     }
 
     let branch = 'idle';                        // in-window wakeup with no job due
     if (h === 6 && m < 30) {
       branch = 'morning-briefing';
-      dispatchJob(ctx, 'morning-briefing', () => runScheduledBrief(env, 'briefing', briefDue.tick, iso));   // 6:00am PT, retry 6:15
+      dispatchJob(ctx, 'morning-briefing', env => runScheduledBrief(env, 'briefing', briefDue.tick, iso));   // 6:00am PT, retry 6:15
     } else if (h === 7 && m < 45) {
       /* 7:00am PT — SWEEP ONLY. Writes a fresh `long:{TICKER}` row for every
          watchlist name and banks the `open` slot of the sweep archive. It
@@ -20479,14 +20493,14 @@ export default {
          7:00am PT is inside the trigger's UTC window under BOTH regimes —
          14:00 UTC on PDT, 15:00 UTC on PST (rule #2). */
       branch = 'morning-rows';
-      dispatchJob(ctx, 'morning-rows', () => collectMorningRows(env));           // 7:00am PT long-row sweep, no ranking
+      dispatchJob(ctx, 'morning-rows', env => collectMorningRows(env));           // 7:00am PT long-row sweep, no ranking
     } else if ((h === 11 && m >= 30) || h === 12) {
       branch = 'midday-pulse';
-      dispatchJob(ctx, 'midday-pulse', () => generateMiddaySnapshot(env));      // 11:30am PT (retries to 1pm; KV dedup skips once complete)
+      dispatchJob(ctx, 'midday-pulse', env => generateMiddaySnapshot(env));      // 11:30am PT (retries to 1pm; KV dedup skips once complete)
     } else if (h === 13 && m >= 15 && m < 45) {
       branch = 'eod+iv-sweep+macro';
-      dispatchJob(ctx, 'eod-summary', () => runScheduledBrief(env, 'eod', briefDue.tick, iso));   // 1:15pm PT, retry 1:30
-      dispatchJob(ctx, 'iv-sweep', () => recordWatchlistIv(env));               // 1:15pm PT one IV sample per watchlist name
+      dispatchJob(ctx, 'eod-summary', env => runScheduledBrief(env, 'eod', briefDue.tick, iso));   // 1:15pm PT, retry 1:30
+      dispatchJob(ctx, 'iv-sweep', env => recordWatchlistIv(env));               // 1:15pm PT one IV sample per watchlist name
       /* 1:15pm PT, NOT the 2:00pm branch. `collectMoveSeries` runs at 2:00pm, so
          a macro record written here is 45 minutes old when the move sweep could
          read it, with no request-path race — the same no-race pattern already
@@ -20494,7 +20508,7 @@ export default {
          Costs 1 external fetch (4 symbols, one spark chunk). Shares this
          invocation's subrequest budget with the two jobs above: `ctx.waitUntil`
          does not get its own. */
-      dispatchJob(ctx, 'macro-state', () => collectMacroState(env));            // 1:15pm PT one macro state record
+      dispatchJob(ctx, 'macro-state', env => collectMacroState(env));            // 1:15pm PT one macro state record
       /* 1:15pm PT, dispatched AFTER the macro bank — the daily top-3 options
          ranking. Sweeps every watchlist name through the same path
          `/api/long/:ticker` uses, STRICTLY SEQUENTIALLY (Yahoo crumb
@@ -20510,28 +20524,28 @@ export default {
          Its own dedup key (`top3sweep:last`) skips the 1:30pm repeat once a
          COMPLETE run has landed; a partial run leaves it unstamped and the retry
          reuses the rows this run banked, so it costs only the names that failed. */
-      dispatchJob(ctx, 'top3', () => collectTop3(env));                          // 1:15pm PT daily top-3 ranking
+      dispatchJob(ctx, 'top3', env => collectTop3(env));                          // 1:15pm PT daily top-3 ranking
     } else if (h === 14 && m < 30) {
       branch = 'forward-returns+moves+mood';
-      dispatchJob(ctx, 'forward-returns', () => fillForwardReturns(env));       // 2:00pm PT resolve 5/20-session forward returns
+      dispatchJob(ctx, 'forward-returns', env => fillForwardReturns(env));       // 2:00pm PT resolve 5/20-session forward returns
       // 2:00pm PT bank the historical move distribution. Placed on THIS branch and
       // not the 1:15pm EOD one because the daily bar is settled by now — see the
       // note on collectMoveSeries(). Both jobs share this invocation's subrequest
       // budget: ctx.waitUntil does not get its own.
-      dispatchJob(ctx, 'move-series', () => collectMoveSeries(env));
+      dispatchJob(ctx, 'move-series', env => collectMoveSeries(env));
       /* 2:00pm PT bank the candlestick mood board. On THIS branch for the same
          settlement reason as the move sweep: the bell rang at 1:00pm PT, so the
          bar this reads is final. Costs 15 chart fetches + 1 Anthropic call + 3
          binding ops; the branch now runs THREE jobs sharing one subrequest
          budget, so no per-job `_instr` from here is a measurement — see the cost
          note on collectMarketMood. */
-      dispatchJob(ctx, 'market-mood', () => collectMarketMood(env));
+      dispatchJob(ctx, 'market-mood', env => collectMarketMood(env));
     } else if (h === 10) {
       // Fires on all four firings of the hour: a slice is only 4 managers, so
       // four slices a day completes a 20-manager pass in ~1.3 days. 13F-HR lands
       // 45 days after quarter end, so that is ample.
       branch = '13f-slice';
-      dispatchJob(ctx, '13f-slice', () => refresh13FIndexIfStale(env));         // 10:00am PT 13F index slice
+      dispatchJob(ctx, '13f-slice', env => refresh13FIndexIfStale(env));         // 10:00am PT 13F index slice
     }
 
     console.log(

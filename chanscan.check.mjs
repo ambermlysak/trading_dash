@@ -479,7 +479,7 @@ console.log('\n§11 DISPATCH: the 2:00pm PT settled-bar window');
   row('the branch still tests exactly that window', src.includes('} else if (h === 14 && m < 30) {'), true);
   const sched = src.slice(src.indexOf('async scheduled(event, env, ctx)'));
   row('scheduled() dispatches channel-scan behind chanScanDueAt, with the clock',
-      /if \(chanScanDue\) dispatchJob\(ctx, 'channel-scan', \(\) => collectChannelScan\(env, \{ nowMs: event\.scheduledTime, todayPt: iso \}\)\)/.test(sched), true);
+      /if \(chanScanDue\) dispatchJob\(ctx, 'channel-scan', env => collectChannelScan\(env, \{ nowMs: event\.scheduledTime, todayPt: iso \}\)\)/.test(sched), true);
   row('the [cron] line names it', sched.includes("(chanScanDue ? ' + channel-scan' : '')"), true);
   row('the cron expression is unchanged', /crons = \["\*\/15 12-22 \* \* \*"\]/.test(fs.readFileSync(new URL('./wrangler.toml', import.meta.url), 'utf8')), true);
   const utc = s => new Date(Date.parse(s)).getUTCHours();

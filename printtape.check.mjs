@@ -1303,7 +1303,7 @@ console.log('\n== 11. STRUCTURAL — what no behavioural test can see ==========
   row('11i ...which is the only other key it names',
       (prebank.match(/env\.REC_LOG\.put\(/g) || []).length, 1);
   row('11i it reads the universe through sweepUniverse', /sweepUniverse\(/.test(prebank), true);
-  row('11i it makes no Claude call anywhere', /workerClaude\(|cronMaySpend\(/.test(prebank), false);
+  row('11i it makes no Claude call anywhere', /workerClaude\(/.test(prebank), false);
   row('11i ...and never computes a divergence verdict it could store as true',
       /divergent === true/.test(prebank), false);
   /* Its `tape` is a distinct status: "we looked and Yahoo had nothing" and
@@ -2506,8 +2506,9 @@ console.log('\n== 17. THE RELEASE READ\'S THREE GATES — before a figure is bel
   /* ── 17g. STRUCTURAL — the prompt and the spend guard ─────────────────────*/
   const rel = grab('printTapeReadRelease');
   row('17g one Claude call in the function', (rel.match(/workerClaude\(/g) || []).length, 1);
-  row('17g ...through the cron ceiling first', rel.indexOf('cronMaySpend(') < rel.indexOf('workerClaude('), true);
-  row('17g ...costing exactly one unit', /cronMaySpend\(env, 1,/.test(rel), true);
+  // 2026-12-31: scheduled work is tallied by dispatchJob's meter and never capped.
+  row('17g ...with no spend ceiling in front of it', /MaySpend\(|AI_RATE_/.test(rel), false);
+  row('17g ...and the cron ceiling is gone from the Worker', /cronMaySpend/.test(src), false);
   row('17g a truncated answer is refused, never stored', /stopReason === 'max_tokens'/.test(rel), true);
   row('17g ...and that refusal does NOT count as answered',
       /return bail\('the release answer hit max_tokens/.test(rel), true);
@@ -2549,26 +2550,27 @@ console.log('\n== 18. THE KV BUDGET, RE-DERIVED FOR SCHEMA 3 ===================
 
        (a) the prior-day index append now fires on `S > 0` rather than `C > 0` —
            +2 on a morning that screened names and carried none, 0 otherwise;
-       (b) each RELEASE READ costs 4 external + 2 bindings = 6.
+       (b) each RELEASE READ costs 4 external. Until 2026-12-31 it also paid 2
+           bindings for the cron ceiling; now the PASS pays 2, once, when it made
+           any call at all (the Claude tally's get + put).
 
      THE RELEASE READ, ITEMISED. `gatherEarningsFacts` issues one quoteSummary
      and one v8 chart concurrently, then ONE news request — Alpaca when the keys
      are set, Yahoo search otherwise — so 3 external, plus 1 Anthropic call = 4.
-     `cronMaySpend` is 1 KV get + 1 KV put = 2 bindings. Nothing else is read or
-     written: the figure is folded into the record the pass was going to write
-     anyway. A 5th external appears only when Alpaca returns an EMPTY window and
+     Nothing is read or written for it: the figure is folded into the record the
+     pass was going to write anyway. A 5th external appears only when Alpaca returns an EMPTY window and
      the Yahoo fallback fires, which is a coverage case, not the normal one. */
-  const RELEASE_EXT = 4, RELEASE_BIND = 2, RELEASE = RELEASE_EXT + RELEASE_BIND;
-  row('18a a release read costs 4 external', RELEASE_EXT, 4);
-  row('18a ...and 2 bindings (the ceiling get + put)', RELEASE_BIND, 2);
-  row('18a ...so 6 capCost, one pool', RELEASE, 6);
+  const RELEASE = 4, tally = R => (R > 0 ? 2 : 0);
+  row('18a a release read costs 4 external', RELEASE, 4);
+  row('18a ...a pass that made one pays 2 bindings, once', `${tally(1)}/${tally(10)}`, '2/2');
+  row('18a ...and a pass that made none pays nothing', tally(0), 0);
 
   const ceilN = n => Math.ceil(n / M.PRINTTAPE_QUOTE_CHUNK);
   // AMC pass, unchanged except for the release reads.
-  const amc = (N, E, R) => ceilN(N) + 4 * E + 4 + RELEASE * R;
+  const amc = (N, E, R) => ceilN(N) + 4 * E + 4 + RELEASE * R + tally(R);
   // BMO pass: + the prior-day index read (5 instead of 4), + (S - C) screening
   // reads, + 2 for the prior-day append when anything was SCREENED.
-  const bmo = (N, E, S, C, R) => ceilN(N) + 4 * E + (S - C) + 5 + (S > 0 ? 2 : 0) + RELEASE * R;
+  const bmo = (N, E, S, C, R) => ceilN(N) + 4 * E + (S - C) + 5 + (S > 0 ? 2 : 0) + RELEASE * R + tally(R);
   const prebank = (N, E) => ceilN(N) + 3 * E + 4;
 
   /* 18b. THE SCHEMA-2 FIGURES MUST STILL COME OUT, at R=0 — the two isolated
@@ -2588,39 +2590,38 @@ console.log('\n== 18. THE KV BUDGET, RE-DERIVED FOR SCHEMA 3 ===================
 
   /* 18c. THE HEAVY MORNING, recounted. E=10, S=12, C=8 was 53 at schema 2. */
   row('18c heavy morning E=10 S=12 C=8, no candidate', bmo(40, 10, 12, 8, 0), 53);
-  row('18c ...with 2 candidates taking a release read', bmo(40, 10, 12, 8, 2), 65);
-  row('18c ...with every one of the 10 a candidate (worst case)', bmo(40, 10, 12, 8, 10), 113);
-  row('18c the release reads are the whole difference',
-      bmo(40, 10, 12, 8, 10) - bmo(40, 10, 12, 8, 0), 10 * RELEASE);
+  row('18c ...with 2 candidates taking a release read', bmo(40, 10, 12, 8, 2), 63);
+  row('18c ...with every one of the 10 a candidate (worst case)', bmo(40, 10, 12, 8, 10), 95);
+  row('18c the release reads and one tally write are the whole difference',
+      bmo(40, 10, 12, 8, 10) - bmo(40, 10, 12, 8, 0), 42);
 
-  /* 18d. AGAINST THE CEILINGS. Two different ones bind here and they are
-     denominated differently — rule #1 counts subrequests, rule #5 counts CLAUDE
-     CALLS — so the worst case has to be checked against both. */
+  /* 18d. AGAINST THE SUBREQUEST CEILING, the only one left: rule #5's daily cap on
+     Claude calls applies to on-demand work, not to scheduled work (2026-12-31). */
   const CAP = 10_000;
-  row('18d the worst heavy morning against the 10,000 cap', bmo(40, 10, 12, 8, 10), 113);
-  row('18d ...as a share of it, in percent', +((bmo(40, 10, 12, 8, 10) / CAP) * 100).toFixed(2), 1.13);
+  row('18d the worst heavy morning against the 10,000 cap', bmo(40, 10, 12, 8, 10), 95);
+  row('18d ...as a share of it, in percent', +((bmo(40, 10, 12, 8, 10) / CAP) * 100).toFixed(2), 0.95);
   row('18d ...still under 2%', bmo(40, 10, 12, 8, 10) / CAP < 0.02, true);
   /* ALL FIVE PASSES ON ONE DAY, the worst plausible shape. Each is its own
      invocation, so no invocation ever sees the sum — which is the point of
      printing it beside the per-pass figures rather than instead of them. */
   const day = bmo(40, 10, 12, 8, 10) + bmo(40, 10, 12, 8, 0)
             + amc(40, 10, 10) + amc(40, 10, 0) + prebank(40, 10);
-  row('18d a whole worst-case DAY across all five passes', day, 113 + 53 + 106 + 46 + 36);
-  row('18d ...but no single invocation exceeds', Math.max(bmo(40, 10, 12, 8, 10), amc(40, 10, 10)), 113);
-  row('18d ...which is well under the per-invocation cap', 113 < CAP, true);
-  /* AND THE CLAUDE CEILING BINDS FIRST, by a wide margin. `AI_RATE_GLOBAL_DAY`
-     is 60 calls a day across every path, request and cron alike. */
-  const AI_DAY = 60;
-  row('18d the global Claude ceiling, in CALLS not requests', AI_DAY, 60);
-  row('18d 20 release reads in a day is a third of it', +((20 / AI_DAY) * 100).toFixed(1), 33.3);
-  row('18d ...and a refused call degrades the stage, never the record',
-      /the gate-1 candidacy/.test(grab('printTapeReadRelease')), true);
+  row('18d a whole worst-case DAY across all five passes', day, 95 + 53 + 88 + 46 + 36);
+  row('18d ...but no single invocation exceeds', Math.max(bmo(40, 10, 12, 8, 10), amc(40, 10, 10)), 95);
+  row('18d ...which is well under the per-invocation cap', 95 < CAP, true);
+  /* WHAT BOUNDS THE CLAUDE CALLS NOW is the once-per-ticker-per-report stamp, and
+     that the calls reach the tally: both passes get dispatchJob's metered env. */
+  const collectSrc = grab('collectPrintTape');
+  row('18d the read is gated on the releaseRead stamp', /releaseRead/.test(collectSrc), true);
+  row('18d ...the collector takes the metered env',
+      /`print-tape-\$\{ptPass\.session\}-\$\{ptPass\.pass\}`,\s*env => collectPrintTape\(env,/.test(src), true);
+  row('18d ...and hands that env to the read', /printTapeReadRelease\([^)]*\benv\b/.test(collectSrc), true);
 
   /* 18e. THE FORMULAE THEMSELVES, so a reader can re-derive rather than trust. */
-  console.log('\n     AMC pass     : ceil(N/20) + 4E + 4 + 6R');
-  console.log('     BMO pass     : ceil(N/20) + 4E + (S-C) + 5 + (S>0 ? 2 : 0) + 6R');
+  console.log('\n     AMC pass     : ceil(N/20) + 4E + 4 + 4R + (R>0 ? 2 : 0)');
+  console.log('     BMO pass     : ceil(N/20) + 4E + (S-C) + 5 + (S>0 ? 2 : 0) + 4R + (R>0 ? 2 : 0)');
   console.log('     pre-bank     : ceil(N/20) + 3E\' + 4                (no release read, ever)');
-  console.log('     release read : 3 gather fetches + 1 Anthropic + 2 ceiling bindings = 6\n');
+  console.log('     release read : 3 gather fetches + 1 Anthropic = 4\n');
   row('18e the pre-bank formula has no release term', prebank(40, 3), ceilN(40) + 3 * 3 + 4);
   row('18e ...because the pre-bank cannot reach a candidate stage',
       grab('collectPrintTapePreBank').includes('printTapeReadRelease('), false);

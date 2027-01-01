@@ -540,7 +540,7 @@ console.log('\n== 10. THE POST-OPEN SLOT - its clock, its gates, its refusals ==
 
   // (h) THE DISPATCH is outside the if/else chain, for the print-tape reason.
   row('10h dispatched via dispatchJob, never a bare waitUntil',
-      /dispatchJob\(ctx, 'post-open-read', \(\) => generatePostOpenRead\(env\)\)/.test(src), true);
+      /dispatchJob\(ctx, 'post-open-read', env => generatePostOpenRead\(env\)\)/.test(src), true);
   row('10h ...OUTSIDE the chain (no `else if` introduces it)',
       /\} else if \([^)]*\) \{\s*(?:\/\*[\s\S]*?\*\/\s*)?branch = 'post-open/.test(src), false);
   row('10h the log line names it when due',  /\+ \(postOpenDue \? ' \+ post-open-read' : ''\)/.test(src), true);
@@ -858,8 +858,57 @@ console.log('\n== 14. A REGENERATION DELETES NOBODY ELSE\'S RECORD =============
   claudeFails = false;
 }
 
+console.log('\n== 15. SCHEDULED CALLS - tallied by job, never charged or blocked =============\n');
+{
+  const D = '2027-01-08', capKey = `ratelimit:ai:global:${D}`;
+  const tallyOf = (kv, job) => JSON.parse(kv.raw[`claudetally:${D}:${job}`] || 'null')?.calls ?? null;
+  // The on-demand cap is already spent: scheduled work must neither care nor add to it.
+  let kv = memKV({ ...base(), [capKey]: '60' });
+  let f = await tick(kv, `${D}T06:00:00-08:00`);
+  row('06:00 with the 60/day cap spent: calls', f.calls, 2 + LIST.length);
+  row('...tallied under morning-briefing', tallyOf(kv, 'morning-briefing'), f.calls);
+  row('...on-demand counter untouched', kv.raw[capKey], '60');
+  // The printed before/after figure, at the docs' 40 names and the 60-name cap.
+  for (const n of [40, 60]) {
+    const names = Array.from({ length: n }, (_, i) => `A${String.fromCharCode(65 + Math.floor(i / 26))}${String.fromCharCode(65 + i % 26)}`);
+    kv = memKV({ ...base(), 'watchlist:tickers': JSON.stringify(names) });
+    f = await tick(kv, `${D}T06:00:00-08:00`);
+    row(`one briefing run at ${n} names: started / tallied / charged`,
+        `${f.calls}/${tallyOf(kv, 'morning-briefing')}/${kv.raw[capKey] ?? 0}`, `${n + 2}/${n + 2}/0`);
+  }
+  // Jobs sharing one firing keep separate tallies, and a later tick adds to its own.
+  kv = memKV(base()); claudeFails = true;
+  await tick(kv, `${D}T13:15:00-08:00`); await tick(kv, `${D}T13:30:00-08:00`);
+  claudeFails = false;
+  row('close recap tried twice: tally', tallyOf(kv, 'eod-summary'), 2);
+  await tick(kv, `${D}T11:30:00-08:00`);
+  row('midday pulse: its own key', tallyOf(kv, 'midday-pulse'), 1);
+  row('a job that made no call writes no key', Object.keys(kv.raw).filter(k => k.startsWith('claudetally:')).length, 2);
+  // A tally that cannot be written may not cost the job anything.
+  kv = memKV(base()); kv.failPut.add(`claudetally:${D}:morning-briefing`);
+  await tick(kv, `${D}T06:00:00-08:00`);
+  row('tally unwritable: the briefing is still stored', JSON.parse(kv.raw['daily:snapshot']).newsCards.length, 1);
+
+  // The read route.
+  kv = memKV({ ...base(), [capKey]: '7', [`claudetally:${D}:morning-briefing`]: '{"calls":42}', [`claudetally:${D}:eod-summary`]: '{"calls":1}',
+    'claudetally:2027-01-07:eod-summary': '{"calls":9}' });
+  NOW = at(`${D}T14:00:00-08:00`);
+  const get = (tok) => hit(kv, `/admin/claude-tally?date=${D}`, { headers: { Authorization: `Bearer ${tok}` } });
+  let r = await get('nope');
+  row('tally read, wrong token', r.status, 401);
+  r = await get('tok');
+  row('tally read: scheduled / on demand / cap', `${r.body.scheduled.calls}/${r.body.onDemand.calls}/${r.body.onDemand.limit}`, '43/7/60');
+  row('...that day\'s jobs only', Object.keys(r.body.scheduled.jobs).sort().join(','), 'eod-summary,morning-briefing');
+
+  // Every dispatch hands its job the metered env. A `() =>` here goes uncounted.
+  const sched = src.slice(src.indexOf('async scheduled(event, env, ctx)')).replace(/\/\*[\s\S]*?\*\//g, '');
+  const sites = (sched.match(/dispatchJob\(/g) || []).length;
+  row('dispatch sites in scheduled()', sites > 10, true);
+  row('...all of them pass env => job(env)', (sched.match(/dispatchJob\([^;]*?env => /g) || []).length, sites);
+}
+
 globalThis.Date = RealDate; globalThis.fetch = realFetch; globalThis.setTimeout = realTimeout;
 
 process.exit(reportVerdict({
-  label: 'daily slot merge', comparisons: t.comparisons, failures: t.failures, minComparisons: 242,
+  label: 'daily slot merge', comparisons: t.comparisons, failures: t.failures, minComparisons: 256,
 }));
