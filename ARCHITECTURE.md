@@ -1339,7 +1339,9 @@ GET  /api/daily                    Morning briefing + post-open + midday + EOD, 
                                    A read: never generates (2026-12-31). snapshotStale = over 12h
 GET  /api/market/snapshot          Index / futures / commodities strip, plus sectors[]: the eleven SPDR
                                    funds' moves with their session. The ONLY source for sector percents;
-                                   /market/sectors is written commentary
+                                   /market/sectors is written commentary. trend[]: SPY and QQQ with their
+                                   50- and 200-day simple averages, computed here from one year of
+                                   Yahoo spark daily closes, completed sessions only, never stored
 GET  /api/market/movers            Pre-market and day movers (≥ ±10%)
 GET  /api/market/ipos              Upcoming IPO calendar
 GET  /api/market/mood              Market Mood — KV read only, 0 fetches, no Claude

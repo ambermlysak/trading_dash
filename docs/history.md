@@ -26,7 +26,8 @@ Where to look for the other halves of the record:
 
 ## Contents
 
-- [The sector percents were a day old — 2027-01-01](#the-sector-percents-were-a-day-old-2027-01-01) *(newest, placed first)*
+- [SPY and QQQ against their averages — 2027-01-01](#spy-and-qqq-against-their-averages-2027-01-01) *(newest, placed first)*
+- [The sector percents were a day old — 2027-01-01](#the-sector-percents-were-a-day-old-2027-01-01)
 - [A page load never starts a Claude call — 2026-12-31](#a-page-load-never-starts-a-claude-call-2026-12-31)
 - [What the Channels board needs on every reading — 2026-12-31](#what-the-channels-board-needs-on-every-reading-2026-12-31)
 - [The channel scan reads the whole universe — the cap 200 → 1000, 2026-12-28](#the-channel-scan-reads-the-whole-universe-the-cap-200-1000-2026-12-28)
@@ -70,6 +71,24 @@ Where to look for the other halves of the record:
 - [Appendix — the pre-compaction wording of the rules that stayed](#appendix-the-pre-compaction-wording-of-the-rules-that-stayed)
 
 ---
+
+## SPY and QQQ against their averages — 2027-01-01
+
+Worker only, built and not deployed that day. `/api/market/snapshot` gained `trend`, two entries for the
+dashboard's market line.
+
+**Where the averages come from.** No existing payload carried them: the macro record holds only the gap
+between the two averages, as a percent. They are simple averages of Yahoo's daily closes, computed on
+each request from one year of spark data, and nothing is stored.
+
+**Why a second request (Amber's decision).** Widening the sector request to a year would have cost no
+added request, but one failure would then have blanked the heatmap and the market line together. So the
+sector request stays at five days and eleven funds, and a poll goes from 12 Yahoo requests to 13.
+
+**Empty daily bars (Amber's decision).** The bar is dropped, one older close keeps the count at 50 or
+200, and the date is listed in `droppedNoClose`. It is not rebuilt from hourly bars, which would cost
+another request. A price exactly at an average is not above it. `daily-slots.check.mjs` §17 drives all
+of this against averages worked out by hand.
 
 ## The sector percents were a day old — 2027-01-01
 

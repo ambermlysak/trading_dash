@@ -65,7 +65,18 @@ GET  /api/market/snapshot         Index + futures + commodities strip: 11 v8 cha
                                   before sessionDate, else null + reason; a quote with no time or not
                                   stamped in a regular session keeps its price, null percent and state.
                                   Request failed: eleven nulls + reason. About 1.8 KB. `_meta` covers
-                                  both halves (its note still counts the 11 index symbols)
+                                  the whole payload (its note still counts the 11 index symbols).
+                                  `trend[]` (2027-01-01) adds a SECOND spark request, SPY and QQQ at
+                                  range=1y, same cache: 13 Yahoo requests in all. symbol, price,
+                                  changePct, marketTime, sessionDate, sessionState (the sector rule),
+                                  sma50, sma200 (4dp), above50, above200, smaThrough, droppedNoClose[],
+                                  reason. Averages come from that response, completed sessions only
+                                  (today's bar from 16:00 ET), nothing in KV. An empty bar is dropped,
+                                  one older close replaces it, and its date is listed if it is newer
+                                  than the oldest of the 200 closes. above* compares the shipped
+                                  figures: equal = false, null when either is null. Too few closes:
+                                  null + reason. Request failed: two entries of nulls + reason, and
+                                  `sectors` is unaffected. About 0.5 KB
 GET  /api/market/movers           Pre-market / day gainers + losers (≥±10%)
 GET  /api/market/ipos             Upcoming IPO calendar (12h KV cache)
 GET  /api/watchlist               The saved list (read path for the adopt-on-empty bootstrap)
@@ -459,7 +470,7 @@ capCost ≈ 133–140** across all of them:
 | `/market/sectors` (revalidate, cold cache) | **~47** |
 | `/premium/batch` (22 symbols) | 22 |
 | `/long/batch` (22 symbols) | 22 |
-| `/market/snapshot` (one more since 2027-01-01, the sector spark) | 12 |
+| `/market/snapshot` (two more since 2027-01-01, the sector and trend sparks) | 13 |
 | `/market/movers` | 8 |
 | `/daily` | 4 |
 | `/market/ipos`, `/market/sectors?cached=1`, `/market/scanner` ×2 | 2 each |
@@ -1372,7 +1383,7 @@ because the deleted slot's own generator retries. **Making it race-free would ne
 a single key or a Durable Object**; neither is warranted for a window nothing
 currently writes into.
 
-Covered by `node daily-slots.check.mjs` (303 comparisons), which asserts sibling
+Covered by `node daily-slots.check.mjs` (366 comparisons), which asserts sibling
 survival on **raw stored bytes** rather than on a parsed object — a re-serialised
 record that compared deep-equal would still be a rewrite, and the incident was
 about restamping as much as deletion.
