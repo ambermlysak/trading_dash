@@ -3170,7 +3170,9 @@ async function yahooSparkCloses(symbols, range = '3y', concurrency = 4, { withTi
  * given, collects each failed chunk's message: the settle below only logs it, and
  * a caller that has to say WHY a quote is missing needs it.
  *
- * @returns {Promise<Map<string, {price, changePct, prevClose, marketTime, pairs}>>}
+ * `noClose` is the dates of the bars dropped from `pairs` for having no close.
+ *
+ * @returns {Promise<Map<string, {price, changePct, prevClose, marketTime, pairs, noClose}>>}
  */
 async function yahooSparkQuotes(symbols, range = '3mo', concurrency = 4, { cf = null, errors = null } = {}) {
   const out = new Map();
@@ -3198,12 +3200,14 @@ async function yahooSparkQuotes(symbols, range = '3mo', concurrency = 4, { cf = 
            `swingChannel`. Safe for DAILY bars only: Yahoo stamps them at the
            open (13:30Z under EDT, 14:30Z under EST), so the UTC day and the ET
            day cannot disagree. Do not reuse this on an intraday interval. */
-        const pairs = [];
+        const pairs = [], noClose = [];
         for (let k = 0; k < closes.length; k++) {
           const c = closes[k];
           const s = Array.isArray(stamps) ? stamps[k] : null;
-          if (c == null || s == null) continue;
-          pairs.push({ iso: new Date(s * 1000).toISOString().slice(0, 10), close: c });
+          if (s == null) continue;
+          const iso = new Date(s * 1000).toISOString().slice(0, 10);
+          if (c == null) { noClose.push(iso); continue; }
+          pairs.push({ iso, close: c });
         }
 
         out.set(item.symbol, {
@@ -3212,7 +3216,7 @@ async function yahooSparkQuotes(symbols, range = '3mo', concurrency = 4, { cf = 
                         ? Math.round(meta.regularMarketChangePercent * 100) / 100 : null,
           prevClose:  pairs.length >= 2 ? pairs[pairs.length - 2].close : null,
           marketTime: Number.isFinite(meta.regularMarketTime) ? meta.regularMarketTime * 1000 : null,
-          pairs,
+          pairs, noClose,
         });
       }
     }), `spark-quotes:${range}`);
@@ -14196,12 +14200,13 @@ function sectorSession(marketTime, nowMs) {
   return { date, state: etMinutesOfDay(nowMs) < ET_CLOSE_MIN ? 'current' : 'closed' };
 }
 
-/** One entry from one spark quote. A fund with no quote is nulls and a reason. */
-function snapshotSectorEntry(symbol, q, nowMs, failure = null) {
-  const entry = { symbol, name: SECTOR_ETFS[symbol], price: null, changePct: null,
+/** The price half of one entry (`sectors` and `trend`) from one spark quote. A fund
+ *  with no quote is nulls and a reason. `what` names the request that failed. */
+function snapshotMove(symbol, q, nowMs, failure, what) {
+  const entry = { price: null, changePct: null,
                   marketTime: null, sessionDate: null, sessionState: null, reason: null };
   if (!q || !Number.isFinite(q.price)) {
-    return { ...entry, reason: failure ? `the sector quote request failed: ${failure}` : `Yahoo returned no quote for ${symbol}` };
+    return { ...entry, reason: failure ? `the ${what} quote request failed: ${failure}` : `Yahoo returned no quote for ${symbol}` };
   }
   entry.price = Math.round(q.price * 100) / 100;
   const s = sectorSession(q.marketTime, nowMs);
@@ -14215,26 +14220,72 @@ function snapshotSectorEntry(symbol, q, nowMs, failure = null) {
   return { ...entry, changePct: Math.round((q.price - prev) / prev * 10000) / 100 };
 }
 
-/** All eleven entries, always. Never throws, so a failure here cannot fail the
- *  indexes. */
-async function snapshotSectors() {
-  const symbols = Object.keys(SECTOR_ETFS), errors = [];
+/** One spark request on the snapshot's 30s edge cache. Never throws, so a failure
+ *  here cannot fail the rest of the payload. */
+async function snapshotSpark(symbols, range) {
+  const errors = [];
   let quotes = new Map();
   try {
-    quotes = await yahooSparkQuotes(symbols, SNAPSHOT_SECTOR_RANGE, 1,
+    quotes = await yahooSparkQuotes(symbols, range, 1,
       { cf: { cacheTtl: 30, cacheEverything: true }, errors });
   } catch (e) { errors.push(e.message); }
-  const nowMs = Date.now();
-  return symbols.map(s => snapshotSectorEntry(s, quotes.get(s), nowMs, errors[0]));
+  return { quotes, failure: errors[0] ?? null, nowMs: Date.now() };
+}
+
+/** All eleven entries, always. */
+async function snapshotSectors() {
+  const symbols = Object.keys(SECTOR_ETFS);
+  const { quotes, failure, nowMs } = await snapshotSpark(symbols, SNAPSHOT_SECTOR_RANGE);
+  return symbols.map(symbol => ({
+    symbol, name: SECTOR_ETFS[symbol], ...snapshotMove(symbol, quotes.get(symbol), nowMs, failure, 'sector'),
+  }));
+}
+
+/* ── THE MARKET LINE: SPY AND QQQ AGAINST THEIR AVERAGES (2027-01-01) ─────────
+   Its OWN spark request (Amber's decision), so it and `sectors` cannot fail
+   together. One year is about 251 sessions, enough for 200 closes. */
+const SNAPSHOT_TREND_SYMBOLS = ['SPY', 'QQQ'];
+const SNAPSHOT_TREND_RANGE   = '1y';
+
+/** Simple averages of daily closes, COMPLETED sessions only: today's bar counts
+ *  from 16:00 ET. A bar with no close is dropped, one older close takes its place,
+ *  and its date is listed when it falls inside the 200 closes used.
+ *  `above*` compares the price and average AS SHIPPED, so the page cannot print
+ *  two figures that contradict it; a price exactly at an average is not above it. */
+function snapshotTrendEntry(symbol, q, nowMs, failure = null) {
+  const { reason, ...move } = snapshotMove(symbol, q, nowMs, failure, 'trend');
+  const today = postOpenEtIso(nowMs), closed = etMinutesOfDay(nowMs) >= ET_CLOSE_MIN;
+  const done  = iso => iso < today || (iso === today && closed);
+  const bars  = (q?.pairs ?? []).filter(p => done(p.iso));
+  const sma   = n => bars.length < n ? null
+    : Math.round(bars.slice(-n).reduce((a, b) => a + b.close, 0) / n * 10000) / 10000;
+  const above = avg => move.price == null || avg == null ? null : move.price > avg;
+  const sma50 = sma(50), sma200 = sma(200), oldest = bars.at(-200)?.iso ?? '';
+  const short = q && sma200 == null
+    ? `the ${sma50 == null ? '50-day and 200-day averages need 50 and 200' : '200-day average needs 200'} completed closes; Yahoo returned ${bars.length}`
+    : null;
+  return {
+    symbol, ...move, sma50, sma200, above50: above(sma50), above200: above(sma200),
+    smaThrough: sma50 == null ? null : bars.at(-1).iso,
+    droppedNoClose: (q?.noClose ?? []).filter(iso => iso > oldest && done(iso)),
+    reason: [reason, short].filter(Boolean).join('; ') || null,
+  };
+}
+
+/** Both entries, always. */
+async function snapshotTrend() {
+  const { quotes, failure, nowMs } = await snapshotSpark(SNAPSHOT_TREND_SYMBOLS, SNAPSHOT_TREND_RANGE);
+  return SNAPSHOT_TREND_SYMBOLS.map(s => snapshotTrendEntry(s, quotes.get(s), nowMs, failure));
 }
 
 async function handleMarketSnapshot(origin, env) {
   const tickers = Object.keys(SNAPSHOT_SYMBOLS);
-  const [results, sectors] = await Promise.all([
+  const [results, sectors, trend] = await Promise.all([
     Promise.allSettled(
       tickers.map(t => yahoo(`/v8/finance/chart/${encodeURIComponent(t)}`, '?range=1d&interval=1d')),
     ),
     snapshotSectors(),
+    snapshotTrend(),
   ]);
 
   const snapshot = tickers.map((ticker, i) => {
@@ -14260,7 +14311,7 @@ async function handleMarketSnapshot(origin, env) {
     _meta: srcMeta('Yahoo Finance', {
       delayed: true, ttlSeconds: TTL.quote, note: `${snapshot.length} symbols · ${YAHOO_DELAY_NOTE}`,
     }),
-    sectors,
+    sectors, trend,
   }, 200, origin);
 }
 

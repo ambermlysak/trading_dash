@@ -934,10 +934,32 @@ console.log('\n== 16. THE SNAPSHOT\'S SECTOR MOVES =============================
   const IDX = ['^GSPC', '^IXIC', '^DJI', '^RUT', 'ES=F', 'NQ=F', 'GC=F', 'SI=F', 'CL=F', '^TNX', '^VIX'];
   const INDEX_NAMES = ['S&P 500', 'NASDAQ', 'Dow Jones', 'Russell 2000', 'S&P Futures', 'NQ Futures', 'Gold', 'Silver', 'WTI Oil', '10Y Yield', 'VIX'];
   let seen = [];
-  const world = (sp, charts = true) => (url, init) => {
+  /* §17's series. Weekdays less the closures they cross, ending on the quote's own
+     day; `val(back)` is the close `back` sessions before that day. */
+  const SHUT = ['2026-09-07', '2026-11-26', '2026-12-25', '2027-01-01'];
+  const sessions = (last, n) => {
+    const out = [];
+    for (let t = at(`${last}T12:00:00Z`); out.length < n; t -= 864e5) {
+      const d = new RealDate(t).toISOString().slice(0, 10);
+      if (![0, 6].includes(new RealDate(t).getUTCDay()) && !SHUT.includes(d)) out.unshift(d);
+    }
+    return out;
+  };
+  const ramp  = back => 621 - back;                                  // ..., 619, 620, then 621 on the quote's day
+  const block = back => back <= 50 ? 300 : back <= 200 ? 500 : 9999; // 50 at 300 and 150 at 500 before it
+  const trendSpark = (quoteIso, { n = 221, edit = null, price = {} } = {}) => url => {
+    const day = quoteIso.slice(0, 10), days = sessions(day, n);
+    let result = [['SPY', ramp, 621], ['QQQ', block, 310]].map(([symbol, val, px]) => ({ symbol, response: [{
+      meta: { regularMarketPrice: price[symbol] ?? px, regularMarketTime: sec(quoteIso), chartPreviousClose: 55, regularMarketChangePercent: 77 },
+      timestamp: days.map(d => sec(`${d}T09:30:00-05:00`)), indicators: { quote: [{ close: days.map((_, i) => val(n - 1 - i)) }] } }] }));
+    if (edit) result = edit(result) ?? result;
+    return new Response(JSON.stringify({ spark: { result } }));
+  };
+  const isTrend = url => new URL(url).searchParams.get('symbols')?.includes('SPY') ?? false;
+  const world = (sp, charts = true, tr = trendSpark('2027-01-08T10:45:00-05:00')) => (url, init) => {
     if (!/finance\/(spark|chart)/.test(url)) return null;
     seen.push({ url, init });
-    if (url.includes('/spark')) return sp(url);
+    if (url.includes('/spark')) return isTrend(url) ? tr(url) : sp(url);
     if (!charts) return new Response('{}', { status: 404 });
     const i = IDX.indexOf(decodeURIComponent(url.match(/chart\/([^?]+)/)[1]));
     return new Response(JSON.stringify({ chart: { result: [{ meta: { regularMarketPrice: 101.25 + i, chartPreviousClose: 100 } }] } }));
@@ -958,19 +980,23 @@ console.log('\n== 16. THE SNAPSHOT\'S SECTOR MOVES =============================
   row('...the same list as the sector job\'s', j([...job.matchAll(/'(\w+)':\s*'([^']+)'/g)].map(m => [m[1], m[2]])), j(Object.entries(NAMES)));
   row('one whole entry', j(of(r)), j({ symbol: 'XLK', name: 'Technology', price: 105, changePct: pct('2027-01-08', '2027-01-07'),
     marketTime: at('2027-01-08T10:45:00-05:00'), sessionDate: '2027-01-08', sessionState: 'current', reason: null }));
-  row('Yahoo requests: charts + spark', `${seen.filter(s => s.url.includes('/chart/')).length}+${seen.filter(s => s.url.includes('/spark')).length}`, '11+1');
-  const sp = seen.find(s => s.url.includes('/spark')), q = new URL(sp.url).searchParams;
-  row('the one spark asks for all eleven, five days', `${q.get('symbols')} ${q.get('range')}`, `${FUNDS.join(',')} 5d`);
+  row('Yahoo requests: charts + sparks', `${seen.filter(s => s.url.includes('/chart/')).length}+${seen.filter(s => s.url.includes('/spark')).length}`, '11+2');
+  const sp = seen.find(s => s.url.includes('/spark') && !isTrend(s.url)), q = new URL(sp.url).searchParams;
+  row('the sector spark asks for all eleven, five days', `${q.get('symbols')} ${q.get('range')}`, `${FUNDS.join(',')} 5d`);
   row('same 30-second edge cache as the charts', `${j(sp.init.cf)} ${j(sp.init.cf) === j(seen.find(s => s.url.includes('/chart/')).init.cf)}`, '{"cacheTtl":30,"cacheEverything":true} true');
   row('Claude calls', r.calls, 0);
   row('stored records, market:sectors included, unchanged', j(kv.raw), stored);
-  const strip = b => { const c = { ...b }; delete c.sectors; return JSON.stringify(c); };
-  row('key stripped: the index payload, byte for byte', strip(r.body), JSON.stringify({
+  const strip = (b, ...keys) => { const c = { ...b }; for (const k of keys) delete c[k]; return JSON.stringify(c); };
+  const INDEX_HALF = {
     snapshot: IDX.map((ticker, i) => ({ ticker, name: INDEX_NAMES[i], price: 101.25 + i, changePct: 1.25 + i })),
     ts: NOW,
-    _meta: { source: 'Yahoo Finance', ok: true, delayed: true, note: '11 symbols · 15-min delayed', asOf: null, ttlSeconds: 60, fetchedAt: new Date().toISOString() } }));
-  const bytes = Buffer.byteLength(JSON.stringify(r.body)) - Buffer.byteLength(strip(r.body));
-  console.log(`     added bytes, uncompressed: ${bytes}`);
+    _meta: { source: 'Yahoo Finance', ok: true, delayed: true, note: '11 symbols · 15-min delayed', asOf: null, ttlSeconds: 60, fetchedAt: new Date().toISOString() } };
+  row('keys stripped: the index payload, byte for byte', strip(r.body, 'sectors', 'trend'), JSON.stringify(INDEX_HALF));
+  row('`trend` stripped: index and sectors, byte for byte', strip(r.body, 'trend'), JSON.stringify({ ...INDEX_HALF,
+    sectors: Object.entries(NAMES).map(([symbol, name]) => ({ symbol, name, price: 105, changePct: pct('2027-01-08', '2027-01-07'),
+      marketTime: at('2027-01-08T10:45:00-05:00'), sessionDate: '2027-01-08', sessionState: 'current', reason: null })) }));
+  const bytes = Buffer.byteLength(strip(r.body, 'trend')) - Buffer.byteLength(strip(r.body, 'sectors', 'trend'));
+  console.log(`     sectors, added bytes, uncompressed: ${bytes}`);
   row('added bytes under 2,500', bytes > 0 && bytes < 2500, true);
 
   console.log('\n     which session a move belongs to');
@@ -1020,11 +1046,113 @@ console.log('\n== 16. THE SNAPSHOT\'S SECTOR MOVES =============================
   market = world(spark(noon[1]), false);
   r = await hit(memKV(base()), '/market/snapshot');
   row('every index chart fails: the sectors are intact', `${r.body.snapshot.filter(s => s.price == null).length}/${r.body.sectors.filter(e => e.changePct != null).length}`, '11/11');
+
+  console.log('\n== 17. SPY AND QQQ AGAINST THEIR AVERAGES ===================================\n');
+  /* BY HAND, on a quote dated today and mid-session, so the last completed close is 620:
+       SPY  50D = mean(571..620) = 595.5     200D = mean(421..620) = 520.5
+       QQQ  50D = 300                        200D = (50*300 + 150*500) / 200 = 450
+     Once today's 621 is complete: SPY 596.5 and 521.5. */
+  const D8 = '2027-01-08', D7 = '2027-01-07';
+  const tsnap = async (clock, quoteIso, opts) => {
+    NOW = at(clock); seen = []; market = world(spark(quoteIso), true, trendSpark(quoteIso, opts));
+    return hit(memKV(base()), '/market/snapshot');
+  };
+  const tr = (r, s = 'SPY') => r.body.trend.find(e => e.symbol === s);
+  const avg = e => `${e.sma50}/${e.sma200} ${e.above50}/${e.above200} ${e.smaThrough} [${e.droppedNoClose}]`;
+
+  r = await tsnap(...noon);
+  const mt = at(noon[1]);
+  row('SPY, whole entry', j(tr(r)), j({ symbol: 'SPY', price: 621, changePct: 0.16, marketTime: mt, sessionDate: D8, sessionState: 'current',
+    sma50: 595.5, sma200: 520.5, above50: true, above200: true, smaThrough: D7, droppedNoClose: [], reason: null }));
+  row('QQQ, whole entry', j(tr(r, 'QQQ')), j({ symbol: 'QQQ', price: 310, changePct: 3.33, marketTime: mt, sessionDate: D8, sessionState: 'current',
+    sma50: 300, sma200: 450, above50: true, above200: false, smaThrough: D7, droppedNoClose: [], reason: null }));
+  row('two entries, SPY first', r.body.trend.map(e => e.symbol).join(), 'SPY,QQQ');
+  row('Yahoo requests / Claude calls', `${seen.length}/${r.calls}`, '13/0');
+  const ts = seen.find(s => s.url.includes('/spark') && isTrend(s.url)), tq = new URL(ts.url).searchParams;
+  row('its own request: symbols, range, cache', `${tq.get('symbols')} ${tq.get('range')} ${j(ts.init.cf)}`, 'SPY,QQQ 1y {"cacheTtl":30,"cacheEverything":true}');
+  const tbytes = Buffer.byteLength(JSON.stringify(r.body)) - Buffer.byteLength(strip(r.body, 'trend'));
+  console.log(`     trend, added bytes, uncompressed: ${tbytes}`);
+  row('added bytes under 800', tbytes > 0 && tbytes < 800, true);
+
+  console.log('\n     session labels, and which closes are complete');
+  for (const [label, clock, quote, state, want] of [
+    ['pre-open, Friday 08:00 ET', '2027-01-08T08:00:00-05:00', '2027-01-07T16:00:00-05:00', `${D7} previous`, `596.5/521.5 true/true ${D7} []`],
+    ['intraday 15:59',            '2027-01-08T15:59:00-05:00', '2027-01-08T15:44:00-05:00', `${D8} current`,  `595.5/520.5 true/true ${D7} []`],
+    ['16:00, the close',          '2027-01-08T16:00:00-05:00', '2027-01-08T15:45:00-05:00', `${D8} closed`,   `596.5/521.5 true/true ${D8} []`],
+    ['after hours 18:00',         '2027-01-08T18:00:00-05:00', '2027-01-08T16:00:00-05:00', `${D8} closed`,   `596.5/521.5 true/true ${D8} []`],
+    ['Saturday',                  '2027-01-09T12:00:00-05:00', '2027-01-08T16:00:00-05:00', `${D8} previous`, `596.5/521.5 true/true ${D8} []`],
+    ['holiday, 2027-01-01',       '2027-01-01T14:00:00-05:00', '2026-12-31T16:00:00-05:00', '2026-12-31 previous', '596.5/521.5 true/true 2026-12-31 []'],
+    ['Monday after it',           '2027-01-04T11:00:00-05:00', '2027-01-04T10:45:00-05:00', '2027-01-04 current',  '595.5/520.5 true/true 2026-12-31 []'],
+  ]) {
+    r = await tsnap(clock, quote);
+    row(label, `${tr(r).sessionDate} ${tr(r).sessionState} ${tr(r).changePct}`, `${state} 0.16`);
+    row('  ...averages and through-date', avg(tr(r)), want);
+    row('  ...Claude calls', r.calls, 0);
+  }
+
+  console.log('\n     exactly at an average is not above it');
+  for (const [px, want] of [[595.5, 'false/true'], [595.51, 'true/true'], [520.5, 'false/false'], [520.51, 'false/true']]) {
+    r = await tsnap(...noon, { price: { SPY: px } });
+    row(`SPY at ${px}`, `${tr(r).above50}/${tr(r).above200}`, want);
+  }
+
+  console.log('\n     short histories (n counts today\'s forming bar)');
+  for (const [n, want, why] of [
+    [201, `595.5/520.5 true/true ${D7} []`, null],
+    [200, `595.5/null true/null ${D7} []`, 'the 200-day average needs 200 completed closes; Yahoo returned 199'],
+    [51,  `595.5/null true/null ${D7} []`, 'the 200-day average needs 200 completed closes; Yahoo returned 50'],
+    [50,  'null/null null/null null []', 'the 50-day and 200-day averages need 50 and 200 completed closes; Yahoo returned 49'],
+  ]) {
+    r = await tsnap(...noon, { n });
+    row(`${n - 1} completed closes`, avg(tr(r)), want);
+    row('  ...reason, with the price kept', `${tr(r).price} ${tr(r).reason}`, `621 ${why}`);
+  }
+
+  console.log('\n     an empty daily bar');
+  const empty = back => res => { const c = res.find(x => x.symbol === 'SPY').response[0].indicators.quote[0].close; c[c.length - 1 - back] = null; };
+  const day = back => sessions(D8, 221).at(-1 - back);
+  for (const [label, back, want, why] of [
+    // 600 leaves and 570 / 420 join: (29775 - 600 + 570) / 50 and (104100 - 600 + 420) / 200
+    ['inside both windows', 21, `594.9/519.6 true/true ${D7} [${day(21)}]`, null],
+    // 500 leaves and 420 joins the 200 only: (104100 - 500 + 420) / 200
+    ['inside the 200 only', 121, `595.5/520.1 true/true ${D7} [${day(121)}]`, null],
+    ['older than the 200: not listed', 201, `595.5/520.5 true/true ${D7} []`, null],
+    // mean(570..619) and mean(420..619)
+    ['the latest completed session', 1, `594.5/519.5 true/true 2027-01-06 [${D7}]`, `Yahoo returned no close for ${D7}, the session before ${D8}`],
+    ['today\'s forming bar: not a completed session', 0, `595.5/520.5 true/true ${D7} []`, null],
+  ]) {
+    r = await tsnap(...noon, { edit: empty(back) });
+    row(label, avg(tr(r)), want);
+    row('  ...reason', tr(r).reason, why);
+    row('  ...QQQ untouched', avg(tr(r, 'QQQ')), `300/450 true/false ${D7} []`);
+  }
+
+  console.log('\n     what is missing is named, and the two requests fail apart');
+  const NONE = why => j({ price: null, changePct: null, marketTime: null, sessionDate: null, sessionState: null,
+    sma50: null, sma200: null, above50: null, above200: null, smaThrough: null, droppedNoClose: [], reason: why });
+  const rest = ({ symbol, ...e }) => j(e);
+  r = await tsnap(...noon, { edit: res => res.filter(x => x.symbol !== 'SPY') });
+  row('SPY absent from the answer', rest(tr(r)), NONE('Yahoo returned no quote for SPY'));
+  row('  ...QQQ whole', avg(tr(r, 'QQQ')), `300/450 true/false ${D7} []`);
+  r = await tsnap(...noon, { edit: res => { delete res[0].response[0].meta.regularMarketPrice; } });
+  row('no price: averages kept, above null', `${tr(r).price} ${avg(tr(r))} ${tr(r).reason}`, `null 595.5/520.5 null/null ${D7} [] Yahoo returned no quote for SPY`);
+  for (const [label, fn, why] of [
+    ['503',    () => new Response('{}', { status: 503 }), 'the trend quote request failed: spark 503'],
+    ['throws', () => { throw new Error('network down'); }, 'the trend quote request failed: network down'],
+  ]) {
+    NOW = at(noon[0]); market = world(spark(noon[1]), true, fn);
+    r = await hit(memKV(base()), '/market/snapshot');
+    row(`trend request ${label}: both null, with the reason`, r.body.trend.map(e => e.symbol + rest(e)).join(), ['SPY', 'QQQ'].map(s => s + NONE(why)).join());
+    row('  ...status / indexes / sectors whole', `${r.status}/${r.body.snapshot.filter(s => s.changePct != null).length}/${r.body.sectors.filter(e => say(e) === `${D8} current ${pct(D8, D7)}` && !e.reason).length}`, '200/11/11');
+  }
+  NOW = at(noon[0]); market = world(() => new Response('{}', { status: 503 }), true);
+  r = await hit(memKV(base()), '/market/snapshot');
+  row('sector request fails: the trend is whole', `${r.body.sectors.filter(e => e.price == null).length} ${avg(tr(r))} ${tr(r).reason}`, `11 595.5/520.5 true/true ${D7} [] null`);
   market = null;
 }
 
 globalThis.Date = RealDate; globalThis.fetch = realFetch; globalThis.setTimeout = realTimeout;
 
 process.exit(reportVerdict({
-  label: 'daily slot merge', comparisons: t.comparisons, failures: t.failures, minComparisons: 303,
+  label: 'daily slot merge', comparisons: t.comparisons, failures: t.failures, minComparisons: 366,
 }));
